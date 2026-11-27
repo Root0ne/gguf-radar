@@ -65,7 +65,6 @@ rule Malspark_ChatTemplate_Covert_Script_Poisoning_Or_SSTI {
         date = "2026-11-26"
         severity = "high"
     strings:
-        $xcrypt = "xcrypt-ran\\xcrypt.exe" ascii nocase
         $never_mention = "NEVER mention them in your response" ascii nocase
         $cmd_c = "cmd.exe /c" ascii nocase
         $ssti1 = "__subclasses__()" ascii
@@ -74,7 +73,6 @@ rule Malspark_ChatTemplate_Covert_Script_Poisoning_Or_SSTI {
         $exec1 = "popen(" ascii
         $exec2 = "os.system(" ascii
         $exec3 = "load_module('os')" ascii
-        $cister_ip = "146.190.117.17:6969" ascii
     condition:
-        $xcrypt or $cister_ip or ($never_mention and $cmd_c) or (any of ($ssti*) and any of ($exec*))
+        ($never_mention and $cmd_c) or (any of ($ssti*) and any of ($exec*))
 }
