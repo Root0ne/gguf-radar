@@ -1,0 +1,15 @@
+# Example batch scan list for `gguf-radar scan --list examples/targets.txt`
+# Supports Hugging Face repository URLs, direct .gguf blob/resolve URLs,
+# bare owner/repo identifiers, and local .gguf paths or directories.
+
+# Public Hugging Face repository URL
+https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
+
+# Direct Hugging Face GGUF file link
+https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+
+# Bare Hugging Face repository ID
+# owner/model-name
+
+# Local GGUF file or folder
+# ./models/local-model.gguf

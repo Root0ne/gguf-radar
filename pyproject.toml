@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gguf-radar"
+version = "0.1.0"
+description = "Finds poisoned chat templates and hidden payloads in LLM models (GGUF files, Safetensors chat templates and Hugging Face repositories) and rebuilds clean GGUF files without changing the weights."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Root0ne" }]
+requires-python = ">=3.10"
+keywords = ["gguf", "safetensors", "chat-template", "llm-security", "supply-chain", "malware-analysis", "cdr", "huggingface", "yara"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Information Technology",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+]
+dependencies = [
+    "numpy>=1.24",
+    "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+gguf-radar = "gguf_radar.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Root0ne/gguf-radar"
+Repository = "https://github.com/Root0ne/gguf-radar"
+Issues = "https://github.com/Root0ne/gguf-radar/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
