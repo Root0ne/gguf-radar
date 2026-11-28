@@ -14,10 +14,14 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - All tensors are scanned for zero-scale bytes. Before, the scan stopped after 128 tensors, so data in a later tensor was not seen. `scan_local_gguf` and `scan_dead_blocks` still accept a limit.
 - Tensors are read in pieces of 64 MiB, in the scan and in `sanitize`, so a tensor of several gigabytes no longer has to fit into memory. A program header or readable text that crosses the border between two pieces is still found, and the report does not depend on the size of the pieces.
 - A scale stored as negative zero is a finding only in `Q8_0` and `Q4_K`. The quantizers of `Q4_0`, `Q5_0`, `Q3_K` and `Q6_K` write negative zero themselves, so it counts there as an ordinary zero scale.
+- A scan of a local file now reads the whole file, so it takes about as long as reading the file once. Before, most of the weights were skipped.
+- Readable text in zero-scale bytes is reported only when it fills at least 128 bytes in consecutive blocks, uses at least 16 different characters and contains spaces or line breaks in the way that text does. [How the checks work](docs/how-it-works.md#zero-scale-blocks) lists the conditions. Text with few or no spaces, such as Base64 data, is no longer reported as text.
+- A tensor with more `MZ` markers than the scan can follow is reported as holding an excessive number of Windows program markers.
 - `sanitize` no longer scans the zero-scale blocks of the input a second time. It reads each tensor once.
 
 ### Fixed
 
+- A clean `Q4_K` model is no longer reported as `MALICIOUS` because its leftover bytes look like text. This happened in 0.1.1 with a real quantizer run on a tensor that held a tight group of very small positive weights and a few larger ones.
 - A Windows program hidden in zero-scale bytes is now found even when many `MZ` byte pairs that are not programs come before it.
 
 ## [0.1.1] - 2026-11-28

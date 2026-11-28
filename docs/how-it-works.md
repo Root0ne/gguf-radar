@@ -43,8 +43,20 @@ GGUF Radar therefore does not treat these bytes as a finding. It counts them, sh
 
 - **The quantizer cannot have written the block.** In the `Q8_0` format, the quantizer always maps the largest value of a block to 127 or -127, and it never writes -128. A zero-scale block that breaks this rule gives the verdict `SUSPICIOUS`. GGUF Radar uses no rule like this for the other formats, because none was found that holds for every quantizer setting and for every real file. For example, the largest 6-bit sub-scale of a `Q4_K` block is 63 in files that were quantized without an importance matrix, but 5 to 6.6 percent of the blocks in a file that was quantized with one do not follow this.
 - **The bytes are as flat as encrypted data.** Values written by the quantizer follow the bell shape of the weights, so some values are much more common than others. Encrypted and compressed data uses every value equally often. GGUF Radar measures this in windows of 4096 bytes, and a flat window gives the verdict `SUSPICIOUS`. The test is only used for the formats in the table below where real quantizer output was measured to be clearly apart from random bytes.
-- **The bytes are recognisable content.** If the zero-scale bytes contain a known file signature, such as a program or a ZIP archive, or if several of them form readable text, the verdict is `MALICIOUS`.
+- **The bytes are recognisable content.** If the zero-scale bytes contain a known file signature, such as a program or a ZIP archive, or if they form readable text, the verdict is `MALICIOUS`.
 - **A scale is stored as negative zero.** The `Q8_0` and `Q4_K` quantizers never write negative zero, so the verdict is `SUSPICIOUS`. The other quantizers take the scale from a signed value and write negative zero themselves when all weights of a block are very small, so a negative zero is not a finding there. It counts as a zero scale.
+
+Readable text needs extra care, because leftover bytes often look like letters. In a test with the real quantizer, small weights that all had the same sign left bytes such as `wgvf` in up to 72 percent of the blocks of a `Q4_0` tensor. GGUF Radar therefore reports text only when all of the following are true:
+
+- The printable bytes fill at least 128 bytes in consecutive blocks.
+- No more than a quarter of the bytes in a block repeat the byte before them. Weights that are mostly zero leave long rows of one byte behind, such as `PPPPPPPP`.
+- They use at least 16 different characters.
+- At least 8 percent of them are spaces, tabs or line breaks, and these are at least three times as common as the byte values next to them. Leftover values are spread smoothly, so a leftover byte that equals a space comes with about as many bytes that are one lower or one higher.
+- In every format except `Q8_0`, the bytes stop being printable when the two halves of each byte are swapped. The two halves of a byte hold bits of different weights there, and the quantizer treats these weights alike. Leftover bytes are therefore printable about as often after the swap as before it. Text is not.
+
+A `Q8_0` block that the quantizer cannot have written is not a leftover. It counts as text when it is filled with printable bytes.
+
+A Windows program starts with the letters `MZ` and stores the position of its header a little further on. GGUF Radar follows every `MZ` to that position. If a tensor holds millions of `MZ` markers that point to positions further on in the file, GGUF Radar cannot follow them all, and it reports an excessive number of Windows program markers. Leftover bytes hold about one `MZ` in 65536 bytes, so only a file that was built to hide a program among decoys reaches this number.
 
 These are the formats that GGUF Radar inspects, with the bytes that are unused when the scale is zero.
 
@@ -63,7 +75,7 @@ The flatness test is off for `Q5_K` and `Q5_0`, because the low four bits of a 5
 
 All the layouts follow the block definitions and the dequantization functions of llama.cpp. The `IQ` formats, `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K` and the other formats that are not in the table are not inspected. [Limitations](limitations.md) explains why.
 
-These checks read every tensor of the formats in the table. They read the file in pieces of 64 MiB, so a large tensor does not have to fit into memory, and the result does not depend on the size of the pieces. They need the whole file, so they run only on files on your disk.
+These checks read every tensor of the formats in the table, so a scan takes about as long as reading the file once. They read the file in pieces of 64 MiB, so a large tensor does not have to fit into memory, and the result does not depend on the size of the pieces. They need the whole file, so they run only on files on your disk.
 
 ## Rebuilding a clean copy
 

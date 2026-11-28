@@ -28,7 +28,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Info** shows the GGUF version, the model architecture, the file size and the alignment value.
 - **Overlay** means there are bytes after the point where the model data should end. The number shows how many, and the entropy value shows how random they look. Values close to 8 mean compressed or encrypted data.
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
-- **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature or readable text, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
+- **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature, readable text or an excessive number of Windows program markers, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
 - **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why.
 - **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
 
@@ -68,7 +68,7 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `slack_nonzero_bytes` | How many padding bytes are not zero. |
 | `zero_scale_data_blocks` | How many zero-scale blocks hold unused bytes that are not zero. For a format with two scales, this includes the blocks where only the first scale is zero. This number alone does not change the verdict. |
 | `dead_block_payloads` | How many of those blocks hold bytes that do not look like quantizer output. |
-| `zero_scale_content` | Recognised content in zero-scale bytes, such as a file signature or readable text. |
+| `zero_scale_content` | Recognised content in zero-scale bytes: the name of a file signature, `readable text` or `an excessive number of Windows program markers`. |
 | `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. |
 | `neg_zero_scales` | How many scales are stored as negative zero in the formats where the quantizer never writes one. |
 | `duplicate_keys` | Metadata keys that appear more than once. |

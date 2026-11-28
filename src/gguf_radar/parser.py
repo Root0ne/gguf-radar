@@ -624,15 +624,31 @@ ZERO_SCALE_FLAT_WINDOW_BYTES = 4096
 # Q2_K, 0.051 for Q3_K, 0.066 for Q6_K and 0.100 for Q4_0. For Q5_K and Q5_0 the lowest windows
 # were 0.0068 and 0.0035, so these types are not tested.
 ZERO_SCALE_FLAT_MAX = 0.01
+# A block is text-like when this share of its unused bytes is printable, and when no more than the
+# second share of them repeat the byte before them.
 ZERO_SCALE_TEXT_MIN_RATIO = 0.9
+ZERO_SCALE_TEXT_MAX_REPEATS = 0.25
+# Text in blocks that the Q8_0 quantizer cannot have written must use this many different byte values.
 ZERO_SCALE_TEXT_MIN_DISTINCT = 8
-ZERO_SCALE_TEXT_MIN_WHITESPACE = 0.03
-ZERO_SCALE_TEXT_MIN_RUN = 4
+# Text in all other blocks must pass the conditions below. `_ZeroScaleContent` explains them.
+# It must fill consecutive blocks that hold this many unused bytes together.
+ZERO_SCALE_TEXT_MIN_RUN_BYTES = 128
+# It must use this many different characters.
+ZERO_SCALE_TEXT_MIN_CHARACTERS = 16
+# This share of it must be spaces, tabs or line breaks.
+ZERO_SCALE_TEXT_MIN_WHITESPACE = 0.08
+# These must be this many times more common than the byte values next to them.
+ZERO_SCALE_TEXT_WHITESPACE_FACTOR = 3
+# And it must be this many times larger than the text found when the two halves of every byte are swapped.
+ZERO_SCALE_TEXT_SWAP_FACTOR = 4
 _IS_TEXT_BYTE = np.zeros(256, dtype=bool)
 _IS_TEXT_BYTE[0x20:0x7F] = True
 _IS_TEXT_BYTE[[0x09, 0x0A, 0x0D]] = True
 _IS_WHITESPACE_BYTE = np.zeros(256, dtype=bool)
 _IS_WHITESPACE_BYTE[[0x09, 0x0A, 0x0D, 0x20]] = True
+# The byte values directly below and above a tab, a line break and a space.
+_IS_WHITESPACE_NEIGHBOUR = np.zeros(256, dtype=bool)
+_IS_WHITESPACE_NEIGHBOUR[[0x08, 0x0B, 0x0C, 0x0E, 0x1F, 0x21]] = True
 
 
 def _windows_are_flat(windows: np.ndarray) -> np.ndarray:
@@ -729,11 +745,27 @@ class ZeroScaleLayout:
     negative_zero_is_finding: bool = False
     # Whether the quantizer always writes 127 or -127 and never -128 (Q8_0).
     peak_rule: bool = False
+    # Whether one byte holds bits of several weights. This is so in every type except Q8_0.
+    byte_holds_several_weights: bool = True
+
+    @property
+    def text_min_run(self) -> int:
+        """How many consecutive blocks a text must fill to reach `ZERO_SCALE_TEXT_MIN_RUN_BYTES`."""
+        row_bytes = self.unused_values.stop - self.unused_values.start
+        return -(-ZERO_SCALE_TEXT_MIN_RUN_BYTES // row_bytes)
 
 
 ZERO_SCALE_LAYOUTS: dict[int, ZeroScaleLayout] = {
     GGMLQuantType.Q8_0: ZeroScaleLayout(
-        34, 0, None, slice(2, 34), slice(2, 34), flat=slice(2, 34), negative_zero_is_finding=True, peak_rule=True
+        34,
+        0,
+        None,
+        slice(2, 34),
+        slice(2, 34),
+        flat=slice(2, 34),
+        negative_zero_is_finding=True,
+        peak_rule=True,
+        byte_holds_several_weights=False,
     ),
     GGMLQuantType.Q4_K: ZeroScaleLayout(
         144, 0, 2, slice(4, 144), slice(16, 144), flat=slice(16, 144), negative_zero_is_finding=True
@@ -793,8 +825,10 @@ class _WindowsProgramFinder:
     works on all candidates at once, so a file full of decoys cannot slow the scan down.
 
     A header can be found no matter where the pieces end. The last 64 bytes are kept, and so are the
-    positions where a "PE" header is still expected. At most a few million such positions are kept.
-    If more arrive, the ones that lie nearest are kept, so that the memory use stays bounded.
+    positions where a "PE" header is still expected. At most a few million such positions are kept,
+    so that the memory use stays bounded. Leftover bytes hold about one "MZ" in 65536 bytes, so a
+    clean tensor stays far below this number. A tensor that goes above it was built to hide a header
+    behind decoys, and `flooded` reports it.
     """
 
     MAX_PENDING = 1 << 22
@@ -802,6 +836,7 @@ class _WindowsProgramFinder:
     def __init__(self) -> None:
         self.total = 0
         self.hit = False
+        self.flooded = False
         self.tail = np.zeros(0, dtype=np.uint8)
         self.pending = np.zeros(0, dtype=np.int64)
 
@@ -839,6 +874,8 @@ class _WindowsProgramFinder:
                 self.hit = True
                 return
             waiting = np.unique(np.concatenate([self.pending, target[~ready]]))
+            if waiting.size > self.MAX_PENDING:
+                self.flooded = True
             self.pending = waiting[: self.MAX_PENDING]
         self.tail = ext[-64:].copy()
 
@@ -860,6 +897,71 @@ _ANY_OFFSET_SIGNATURES: list[tuple[re.Pattern[bytes], str]] = [
 _SIGNATURE_OVERLAP = 16
 
 
+class _TextRuns:
+    """Adds up the text-like blocks of one tensor that form stretches of consecutive blocks.
+
+    A stretch counts when it has at least `min_run` blocks. The blocks arrive in chunks, and a
+    stretch can go on from one chunk into the next.
+    """
+
+    def __init__(self, min_run: int) -> None:
+        self.min_run = min_run
+        self.last = -2
+        self.length = 0
+        # The numbers of the open stretch while it is too short to count.
+        self.held: tuple[np.ndarray, int, int, int] | None = None
+        # The numbers of all stretches that count: the byte values seen, the spaces, tabs and line
+        # breaks, the byte values next to those, and all bytes.
+        self.seen = np.zeros(256, dtype=bool)
+        self.whitespace = 0
+        self.neighbours = 0
+        self.total = 0
+
+    def feed(self, text_rows: np.ndarray, idx: np.ndarray) -> None:
+        """Takes the text-like blocks of one chunk and their block numbers."""
+        if idx.size == 0:
+            return
+        # Give every stretch of consecutive blocks its own number. The first one may continue the
+        # stretch that was open at the end of the previous chunk.
+        starts = np.diff(idx, prepend=self.last) != 1
+        stretch = np.cumsum(starts) - int(starts[0])
+        continues = not starts[0]
+        length = np.bincount(stretch)
+        if continues:
+            length[0] += self.length
+        long_enough = (length >= self.min_run)[stretch]
+        if np.any(long_enough):
+            self._count(*self._stats(text_rows[long_enough]))
+        if continues and length[0] >= self.min_run and self.held is not None:
+            self._count(*self.held)
+        # Keep the last stretch, because the next chunk may continue it.
+        run = int(length[-1])
+        held = None
+        if run < self.min_run:
+            held = self._stats(text_rows[stretch == stretch[-1]])
+            if continues and stretch[-1] == 0 and self.held is not None:
+                before = self.held
+                held = (held[0] | before[0], held[1] + before[1], held[2] + before[2], held[3] + before[3])
+        self.last, self.length, self.held = int(idx[-1]), run, held
+
+    @staticmethod
+    def _stats(rows: np.ndarray) -> tuple[np.ndarray, int, int, int]:
+        seen = np.zeros(256, dtype=bool)
+        seen[np.unique(rows)] = True
+        return (
+            seen,
+            int(_IS_WHITESPACE_BYTE[rows].sum()),
+            int(_IS_WHITESPACE_NEIGHBOUR[rows].sum()),
+            int(rows.size),
+        )
+
+    def _count(self, seen: np.ndarray, whitespace: int, neighbours: int, total: int) -> None:
+        self.seen |= seen
+        self.whitespace += whitespace
+        self.neighbours += neighbours
+        self.total += total
+
+
 class _ZeroScaleContent:
     """Looks for recognisable content in the unused bytes of one tensor, a chunk of blocks at a time.
 
@@ -869,6 +971,28 @@ class _ZeroScaleContent:
     and scripts are also looked for at every offset, with a stricter check. Readable text is looked
     for as well. The state that crosses the border between two chunks is kept, so the result does
     not depend on the chunk size.
+
+    Readable text needs care, because leftover bytes are often printable. Small weights of one sign
+    leave bytes such as "wgvf" behind in Q4_0, and in one test model 72 percent of the blocks of a
+    tensor were filled with them. A tight group of small weights with a few larger ones does the
+    same in Q4_K. Text is therefore reported only when all of these hold:
+
+    - It fills consecutive blocks that hold at least 128 unused bytes together.
+    - No more than a quarter of the bytes of a block repeat the byte before them. Weights that are
+      mostly zero leave rows of one byte behind.
+    - It uses at least 16 different characters. Weights that take only a few different values
+      leave only a few different bytes.
+    - At least 8 percent of it are spaces, tabs or line breaks, and these are at least 3 times as
+      common as the byte values next to them. Leftover values are spread smoothly, so a leftover
+      value of 32, which is a space, comes with about as many values of 31 and 33. In stretches of
+      128 leftover bytes, the share of such bytes went up to 5 percent by chance.
+    - In every type except Q8_0, one byte holds bits of two or more weights, and the quantizer
+      treats these weights alike. Leftover bytes are therefore as often printable with their two
+      halves swapped as they are without. Text is not. The text must be at least 4 times larger
+      than the text that is found after the swap.
+
+    A Q8_0 block that the quantizer cannot have written is not a leftover, so none of this applies
+    to it. It counts as text when it is filled with printable bytes.
     """
 
     def __init__(self, layout: ZeroScaleLayout) -> None:
@@ -880,14 +1004,8 @@ class _ZeroScaleContent:
         self.program = _WindowsProgramFinder()
         self.text_bytes = np.zeros(256, dtype=bool)
         self.text_rows = 0
-        # Text in blocks that follow the Q8_0 rule: the stretch of text blocks that is still open, with
-        # the numbers of its blocks that are not yet counted, and the numbers of the counted ones.
-        self.peak_last = -2
-        self.peak_run = 0
-        self.peak_held: tuple[np.ndarray, int, int] | None = None
-        self.peak_bytes = np.zeros(256, dtype=bool)
-        self.peak_whitespace = 0
-        self.peak_total = 0
+        self.runs = _TextRuns(layout.text_min_run)
+        self.swapped_runs = _TextRuns(layout.text_min_run) if layout.byte_holds_several_weights else None
 
     def feed(self, sub: np.ndarray, only_d: np.ndarray, block_index: np.ndarray, rule_breaker: np.ndarray) -> None:
         """Takes the zero-scale blocks with data of one chunk, the global block numbers and the Q8_0 rule result."""
@@ -902,11 +1020,9 @@ class _ZeroScaleContent:
             self._start_signatures(rows, run_start[sel])
             if layout.peak_rule:
                 self._pool_text(rows[rule_breaker[sel]])
-            else:
-                self._pool_text(rows)
-        if layout.peak_rule:
-            keep = ~rule_breaker
-            self._feed_peak_text(sub[keep][:, layout.unused_all], block_index[keep])
+        # The values are unused in every zero-scale block, so text is looked for in them.
+        keep = ~rule_breaker
+        self._feed_run_text(sub[keep][:, layout.unused_values], block_index[keep])
         if np.any(only_d):
             where = np.zeros(sub.shape, dtype=bool)
             where[~only_d, layout.unused_all] = True
@@ -944,59 +1060,29 @@ class _ZeroScaleContent:
             self.text_rows += text_rows.shape[0]
             self.text_bytes[np.unique(text_rows)] = True
 
-    def _feed_peak_text(self, rows: np.ndarray, block_index: np.ndarray) -> None:
-        """Looks for readable text in Q8_0 blocks that follow the quantizer's rule.
+    def _feed_run_text(self, rows: np.ndarray, block_index: np.ndarray) -> None:
+        """Looks for text-like blocks, as they are and with the two halves of every byte swapped."""
+        if rows.shape[0] == 0:
+            return
+        self.runs.feed(*self._text_like(rows, block_index))
+        if self.swapped_runs is not None:
+            self.swapped_runs.feed(*self._text_like((rows << 4) | (rows >> 4), block_index))
 
-        Such a block holds at least one 127 or -127. Text with one of these bytes added to every block
-        follows the rule too, so these bytes are left out of the count. Small weights of one sign are
-        printable bytes as well, and now and then a single block of them passes as text. Three more
-        conditions keep them apart from real text: the text must fill several blocks in a row, it must
-        contain spaces or line breaks, and it must use several different characters.
+    def _text_like(self, rows: np.ndarray, block_index: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Returns the blocks that are filled with printable bytes, and their block numbers.
+
+        A Q8_0 block that follows the quantizer's rule holds at least one 127 or -127. Text with one
+        of these bytes added to every block follows the rule too, so these bytes are left out of the
+        count.
         """
-        if rows.shape[0] == 0:
-            return
-        counted = rows.shape[1] - np.sum((rows == 0x7F) | (rows == 0x81), axis=1)
+        counted = rows.shape[1]
+        if self.layout.peak_rule:
+            counted = counted - np.sum((rows == 0x7F) | (rows == 0x81), axis=1)
         text_like = _IS_TEXT_BYTE[rows].sum(axis=1) >= ZERO_SCALE_TEXT_MIN_RATIO * np.maximum(counted, 1)
-        idx = block_index[text_like]
-        if idx.size == 0:
-            return
-        text_rows = rows[text_like]
-        # Give every stretch of consecutive blocks its own number. The first one may continue the
-        # stretch that was open at the end of the previous chunk.
-        starts = np.diff(idx, prepend=self.peak_last) != 1
-        stretch = np.cumsum(starts) - int(starts[0])
-        continues = not starts[0]
-        length = np.bincount(stretch)
-        if continues:
-            length[0] += self.peak_run
-        long_enough = (length >= ZERO_SCALE_TEXT_MIN_RUN)[stretch]
-        self._count_peak_rows(text_rows[long_enough])
-        if continues and length[0] >= ZERO_SCALE_TEXT_MIN_RUN and self.peak_held is not None:
-            self._count_peak_stats(*self.peak_held)
-        # Keep the last stretch, because the next chunk may continue it.
-        in_last = stretch == stretch[-1]
-        last_rows = text_rows[in_last]
-        run = int(length[-1])
-        held = None
-        if run < ZERO_SCALE_TEXT_MIN_RUN:
-            seen = np.zeros(256, dtype=bool)
-            seen[np.unique(last_rows)] = True
-            held = (seen, int(_IS_WHITESPACE_BYTE[last_rows].sum()), int(last_rows.size))
-            if continues and stretch[-1] == 0 and self.peak_held is not None:
-                held = (held[0] | self.peak_held[0], held[1] + self.peak_held[1], held[2] + self.peak_held[2])
-        self.peak_last, self.peak_run, self.peak_held = int(idx[-1]), run, held
-
-    def _count_peak_rows(self, rows: np.ndarray) -> None:
-        if rows.shape[0] == 0:
-            return
-        seen = np.zeros(256, dtype=bool)
-        seen[np.unique(rows)] = True
-        self._count_peak_stats(seen, int(_IS_WHITESPACE_BYTE[rows].sum()), int(rows.size))
-
-    def _count_peak_stats(self, seen: np.ndarray, whitespace: int, total: int) -> None:
-        self.peak_bytes |= seen
-        self.peak_whitespace += whitespace
-        self.peak_total += total
+        # Weights that are mostly zero leave long rows of one byte behind, such as "PPPPPPPP". Text does not.
+        repeats = (rows[:, 1:] == rows[:, :-1]).sum(axis=1)
+        text_like &= repeats <= ZERO_SCALE_TEXT_MAX_REPEATS * (rows.shape[1] - 1)
+        return rows[text_like], block_index[text_like]
 
     def labels(self) -> list[str]:
         """Names what was found, in a fixed order."""
@@ -1009,14 +1095,19 @@ class _ZeroScaleContent:
                 hits.append(label)
         if not any("PE/MZ" in h for h in hits) and self.program.found:
             hits.append("Windows PE/MZ Executable")
+        if self.program.flooded:
+            hits.append("an excessive number of Windows program markers")
         # One repeated printable byte is what a block of equal values looks like. It is not text.
         plain_text = self.text_rows > 0 and int(self.text_bytes.sum()) >= ZERO_SCALE_TEXT_MIN_DISTINCT
-        peak_text = (
-            self.peak_total > 0
-            and int(self.peak_bytes.sum()) >= ZERO_SCALE_TEXT_MIN_DISTINCT
-            and self.peak_whitespace / self.peak_total >= ZERO_SCALE_TEXT_MIN_WHITESPACE
+        runs, swapped = self.runs, self.swapped_runs
+        run_text = (
+            runs.total > 0
+            and int((runs.seen & _IS_TEXT_BYTE).sum()) >= ZERO_SCALE_TEXT_MIN_CHARACTERS
+            and runs.whitespace >= ZERO_SCALE_TEXT_MIN_WHITESPACE * runs.total
+            and runs.whitespace >= ZERO_SCALE_TEXT_WHITESPACE_FACTOR * runs.neighbours
+            and (swapped is None or runs.total >= ZERO_SCALE_TEXT_SWAP_FACTOR * swapped.total)
         )
-        if plain_text or peak_text:
+        if plain_text or run_text:
             hits.append("readable text")
         return hits
 
