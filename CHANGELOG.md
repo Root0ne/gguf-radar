@@ -12,7 +12,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Changed
 
-- Zero-scale bytes now give `MALICIOUS` only when a block starts with a known file signature or is filled with readable text. They give `SUSPICIOUS` when a `Q8_0` block cannot have been written by the quantizer or when a stretch of 4096 bytes is as flat as encrypted data.
+- Zero-scale bytes now give `MALICIOUS` only when they contain a known file signature or readable text. They give `SUSPICIOUS` when a `Q8_0` block cannot have been written by the quantizer or when a stretch of 4096 bytes is as flat as encrypted data.
 - The JSON report has the new fields `zero_scale_data_blocks`, `zero_scale_content` and `zero_scale_tensors`. The field `dead_block_payloads` now counts only the blocks whose bytes do not look like quantizer output.
 - The template rule in `rules/gguf_supply_chain_threats.yar` no longer contains two indicators from test repositories.
 - The rebuild code now checks that the lists it pairs up have the same length.

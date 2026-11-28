@@ -320,6 +320,43 @@ def test_small_weights_of_one_sign_are_not_text() -> None:
     assert rep.content_evidence == []
 
 
+def test_program_at_an_offset_inside_q4_k_zero_scale_blocks_is_recognised() -> None:
+    # The program does not start at the start of a block, and it is not flat like encrypted data.
+    rng = np.random.default_rng(43)
+    elf_header = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00\x3e\x00\x01\x00\x00\x00"
+    body = bytes(rng.integers(0, 16, size=4 * 140 - 37 - len(elf_header), dtype=np.uint8))
+    stream = bytes(rng.integers(1, 16, size=37, dtype=np.uint8)) + elf_header + body
+    blocks = np.zeros((4, 144), dtype=np.uint8)
+    blocks[:, 4:] = np.frombuffer(stream, dtype=np.uint8).reshape(4, 140)
+    rep = _scan_blocks(blocks, GGMLQuantType.Q4_K)
+    assert rep.content_evidence == ["Linux ELF Executable"]
+
+
+def test_flatness_is_tested_across_tensor_borders_without_keeping_all_blocks() -> None:
+    # 100 Q4_K blocks per tensor are three windows of 32 blocks and four blocks more.
+    # The four blocks are tested together with the blocks of the next tensor.
+    rng = np.random.default_rng(47)
+    blocks = np.zeros((300, 144), dtype=np.uint8)
+    blocks[:, 4:16] = rng.integers(0, 256, size=(300, 12), dtype=np.uint8)
+    blocks[:, 16:] = _q4_k_like_values(rng, 300)
+    blocks[96:104, 16:] = rng.integers(0, 256, size=(8, 128), dtype=np.uint8)
+    rep = _scan_blocks(blocks, GGMLQuantType.Q4_K, n_tensors=3)
+    assert rep.zero_scale_data_blocks == 300
+    assert rep.nonzero_payload_in_dead_blocks == 0
+
+    blocks[90:160, 16:] = rng.integers(0, 256, size=(70, 128), dtype=np.uint8)
+    rep = _scan_blocks(blocks, GGMLQuantType.Q4_K, n_tensors=3)
+    flat = [t["flat_blocks"] for t in rep.suspicious_tensors]
+    assert flat[0] > 0 and flat[1] > 0 and flat[2] == 0
+    assert rep.nonzero_payload_in_dead_blocks == sum(flat)
+
+    # The last blocks of the file are tested together with the end of the window before them.
+    tail = np.zeros((40, 144), dtype=np.uint8)
+    tail[:, 4:] = rng.integers(0, 256, size=(40, 140), dtype=np.uint8)
+    rep = _scan_blocks(tail, GGMLQuantType.Q4_K)
+    assert rep.nonzero_payload_in_dead_blocks == 40
+
+
 def test_content_inside_zero_scale_blocks_is_recognised() -> None:
     rng = np.random.default_rng(31)
 

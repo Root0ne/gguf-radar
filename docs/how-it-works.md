@@ -41,7 +41,7 @@ GGUF Radar therefore does not treat these bytes as a finding. It counts them, sh
 
 - **The quantizer cannot have written the block.** In the `Q8_0` format, the quantizer always maps the largest value of a block to 127 or -127, and it never writes -128. A zero-scale block that breaks this rule gives the verdict `SUSPICIOUS`.
 - **The bytes are as flat as encrypted data.** Values written by the quantizer follow the bell shape of the weights, so some values are much more common than others. Encrypted and compressed data uses every value equally often. GGUF Radar measures this in windows of 4096 bytes, and a flat window gives the verdict `SUSPICIOUS`.
-- **The bytes are recognisable content.** If a zero-scale block starts with a known file signature, such as a program or a ZIP archive, or if it is filled with readable text, the verdict is `MALICIOUS`.
+- **The bytes are recognisable content.** If the zero-scale bytes contain a known file signature, such as a program or a ZIP archive, or if several of them form readable text, the verdict is `MALICIOUS`.
 - **A scale is stored as negative zero.** The quantizer never writes negative zero, so the verdict is `SUSPICIOUS`.
 
 These checks cover the `Q8_0` and `Q4_K` block types. They need the whole file, so they run only on files on your disk.

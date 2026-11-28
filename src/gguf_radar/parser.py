@@ -624,7 +624,7 @@ ZERO_SCALE_TEXT_MIN_RATIO = 0.9
 ZERO_SCALE_TEXT_MIN_DISTINCT = 8
 ZERO_SCALE_TEXT_MIN_WHITESPACE = 0.03
 ZERO_SCALE_TEXT_MIN_RUN = 4
-ZERO_SCALE_MAX_PE_CANDIDATES = 64
+ZERO_SCALE_MAX_PE_CANDIDATES = 4096
 _IS_TEXT_BYTE = np.zeros(256, dtype=bool)
 _IS_TEXT_BYTE[0x20:0x7F] = True
 _IS_TEXT_BYTE[[0x09, 0x0A, 0x0D]] = True
@@ -632,37 +632,92 @@ _IS_WHITESPACE_BYTE = np.zeros(256, dtype=bool)
 _IS_WHITESPACE_BYTE[[0x09, 0x0A, 0x0D, 0x20]] = True
 
 
-def _flat_rows(rows: np.ndarray) -> np.ndarray:
-    """Marks the rows that lie in a window whose bytes are as flat as encrypted or compressed data.
+def _windows_are_flat(windows: np.ndarray) -> np.ndarray:
+    """Says for each row of bytes whether it is as flat as encrypted or compressed data.
 
     Values written by the quantizer follow the bell shape of the weights, so some 4-bit values are
     much more common than others. Encrypted and compressed data uses all of them equally often.
     """
-    n_rows, width = rows.shape
-    window = max(1, ZERO_SCALE_FLAT_WINDOW_BYTES // width)
-    flat = np.zeros(n_rows, dtype=bool)
-    if n_rows < window:
-        return flat
-    starts = list(range(0, n_rows - window + 1, window))
-    if n_rows % window:
-        starts.append(n_rows - window)
-    for begin in range(0, len(starts), 1024):
-        chunk = starts[begin : begin + 1024]
-        body = np.stack([rows[i : i + window] for i in chunk]).reshape(len(chunk), -1)
-        low, high = body & 0x0F, body >> 4
-        hist = np.stack([(low == v).sum(axis=1) + (high == v).sum(axis=1) for v in range(16)], axis=1)
-        prob = hist / hist.sum(axis=1, keepdims=True)
-        non_uniformity = 16.0 * (prob * prob).sum(axis=1) - 1.0
-        for i in np.flatnonzero(non_uniformity < ZERO_SCALE_FLAT_MAX):
-            flat[chunk[i] : chunk[i] + window] = True
-    return flat
+    low, high = windows & 0x0F, windows >> 4
+    hist = np.stack([(low == v).sum(axis=1) + (high == v).sum(axis=1) for v in range(16)], axis=1)
+    prob = hist / hist.sum(axis=1, keepdims=True)
+    return (16.0 * (prob * prob).sum(axis=1) - 1.0) < ZERO_SCALE_FLAT_MAX
+
+
+class _FlatnessStream:
+    """Tests the zero-scale blocks of all tensors of one type as one sequence of windows.
+
+    Data split into small pieces across many tensors is still seen this way. Only the blocks of an
+    unfinished window are kept between tensors, so memory use does not grow with the file.
+    """
+
+    def __init__(self, width: int) -> None:
+        self.window = max(1, ZERO_SCALE_FLAT_WINDOW_BYTES // width)
+        self.rows = np.zeros((0, width), dtype=np.uint8)
+        # The tensors that the kept blocks belong to: report entry and rule result per block.
+        self.owners: list[tuple[dict[str, Any], np.ndarray]] = []
+        self.last_window: np.ndarray | None = None
+        self.unusual_blocks = 0
+
+    def _settle(self, flat: np.ndarray, n_rows: int) -> None:
+        """Books the first `n_rows` kept blocks with their flatness result and forgets them."""
+        pos = 0
+        remaining: list[tuple[dict[str, Any], np.ndarray]] = []
+        for entry, rule_breaker in self.owners:
+            take = min(rule_breaker.shape[0], max(0, n_rows - pos))
+            if take:
+                flat_here = flat[pos : pos + take]
+                entry["flat_blocks"] += int(np.sum(flat_here))
+                self.unusual_blocks += int(np.sum(rule_breaker[:take] | flat_here))
+                pos += take
+            if take < rule_breaker.shape[0]:
+                remaining.append((entry, rule_breaker[take:]))
+        self.owners = remaining
+        self.rows = self.rows[n_rows:]
+
+    def feed(self, entry: dict[str, Any], rows: np.ndarray, rule_breaker: np.ndarray) -> None:
+        self.rows = np.concatenate([self.rows, rows])
+        self.owners.append((entry, rule_breaker))
+        n_windows = self.rows.shape[0] // self.window
+        if n_windows == 0:
+            return
+        n_full = n_windows * self.window
+        flat = np.zeros(n_full, dtype=bool)
+        for begin in range(0, n_windows, 1024):
+            end = min(begin + 1024, n_windows)
+            body = self.rows[begin * self.window : end * self.window].reshape(end - begin, -1)
+            flat[begin * self.window : end * self.window] = np.repeat(_windows_are_flat(body), self.window)
+        self.last_window = self.rows[n_full - self.window : n_full].copy()
+        self._settle(flat, n_full)
+
+    def finish(self) -> None:
+        n_left = self.rows.shape[0]
+        if n_left == 0:
+            return
+        flat = np.zeros(n_left, dtype=bool)
+        if self.last_window is not None:
+            # Test the last blocks together with the end of the window before them.
+            tail = np.concatenate([self.last_window[n_left:], self.rows]).reshape(1, -1)
+            flat[:] = bool(_windows_are_flat(tail)[0])
+        self._settle(flat, n_left)
+
+
+# Signatures that are looked for at every offset of the zero-scale bytes. Each one is checked
+# against more than its first four bytes, so that it does not match leftover bytes by chance.
+_ANY_OFFSET_SIGNATURES: list[tuple[re.Pattern[bytes], str]] = [
+    (re.compile(rb"\x7fELF[\x01\x02][\x01\x02]\x01"), "Linux ELF Executable"),
+    (re.compile(rb"PK\x03\x04[\x00-\x3f]\x00"), "ZIP/Wheel/JAR Local File Header"),
+    (re.compile(rb"#!/bin/"), "Unix Shell Script Shebang"),
+    (re.compile(rb"#!/usr/bin/env"), "Unix Env Script Shebang"),
+]
 
 
 def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
-    """Names known file signatures at the start of zero-scale blocks.
+    """Names known file signatures in the bytes of zero-scale blocks.
 
-    Signatures of four bytes or more are looked for at the start of every block. Shorter ones match
+    Every signature is looked for at the start of a block. Signatures shorter than four bytes match
     by chance too easily, so they are looked for only where a stretch of zero-scale blocks begins.
+    Programs, ZIP archives and scripts are also looked for at every offset, with a stricter check.
     """
     hits: list[str] = []
     for sig, label in EMBEDDED_MAGIC_SIGNATURES:
@@ -670,15 +725,19 @@ def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
         if where.shape[0] and bool(np.any(np.all(where[:, : len(sig)] == np.frombuffer(sig, dtype=np.uint8), axis=1))):
             if label not in hits:
                 hits.append(label)
+    stream = rows.tobytes()
+    for pattern, label in _ANY_OFFSET_SIGNATURES:
+        if label not in hits and pattern.search(stream):
+            hits.append(label)
     if not any("PE/MZ" in h for h in hits):
-        candidates = np.flatnonzero(run_start & (rows[:, 0] == 0x4D) & (rows[:, 1] == 0x5A))
-        for i in candidates[:ZERO_SCALE_MAX_PE_CANDIDATES]:
-            data = rows[i : i + max(1, 4096 // rows.shape[1])].tobytes()
-            if len(data) >= 64:
-                pe_rel = struct.unpack_from("<I", data, 60)[0]
-                if 0 < pe_rel < len(data) - 4 and data[pe_rel : pe_rel + 4] == b"PE\x00\x00":
-                    hits.append("Windows PE/MZ Executable")
-                    break
+        # A Windows program starts with "MZ" and points to a "PE" header further on.
+        for n_seen, m in enumerate(re.finditer(rb"MZ", stream)):
+            if n_seen >= ZERO_SCALE_MAX_PE_CANDIDATES or m.start() + 64 > len(stream):
+                break
+            pe_at = m.start() + struct.unpack_from("<I", stream, m.start() + 60)[0]
+            if m.start() < pe_at <= len(stream) - 4 and stream[pe_at : pe_at + 4] == b"PE\x00\x00":
+                hits.append("Windows PE/MZ Executable")
+                break
     return hits
 
 
@@ -735,8 +794,7 @@ def scan_dead_blocks(
     - A scale stored as negative zero, which the quantizer never writes.
     """
     rep = DeadBlockStegoReport()
-    # Per quantization type: the report entry, the value bytes and the rule result of every tensor.
-    pooled: dict[int, list[tuple[dict[str, Any], np.ndarray, np.ndarray]]] = {}
+    flatness: dict[int, _FlatnessStream] = {}
     candidates = [t for t in tensors if t.ggml_type in (GGMLQuantType.Q8_0, GGMLQuantType.Q4_K)]
     for te in candidates[:max_tensors]:
         if te.byte_size == 0:
@@ -812,16 +870,13 @@ def scan_dead_blocks(
             }
             rep.suspicious_tensors.append(entry)
             if n_data > 0:
-                pooled.setdefault(te.ggml_type, []).append((entry, values[data_idx], rule_breaker))
+                if te.ggml_type not in flatness:
+                    flatness[te.ggml_type] = _FlatnessStream(values.shape[1])
+                flatness[te.ggml_type].feed(entry, values[data_idx], rule_breaker)
 
-    for parts in pooled.values():
-        flat = _flat_rows(np.concatenate([vals for _, vals, _ in parts]))
-        pos = 0
-        for entry, vals, rule_breaker in parts:
-            flat_here = flat[pos : pos + vals.shape[0]]
-            pos += vals.shape[0]
-            entry["flat_blocks"] = int(np.sum(flat_here))
-            rep.nonzero_payload_in_dead_blocks += int(np.sum(rule_breaker | flat_here))
+    for stream in flatness.values():
+        stream.finish()
+        rep.nonzero_payload_in_dead_blocks += stream.unusual_blocks
     return rep
 
 
