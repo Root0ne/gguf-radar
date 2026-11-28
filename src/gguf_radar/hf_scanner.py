@@ -99,6 +99,7 @@ class RemoteTargetResult:
     repo_id: str | None = None
     verdict: str = "CLEAN"
     files: list[FileScanResult] = field(default_factory=list)
+    files_not_scanned: list[str] = field(default_factory=list)  # GGUF files that a limit left out
     error: str | None = None
 
 
@@ -300,6 +301,62 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
     return res
 
 
+def _remote_gguf_url(repo_id: str, filename: str, revision: str) -> str:
+    encoded_file = urllib.parse.quote(filename, safe="/")
+    return f"https://{HF_HOST}/{repo_id}/resolve/{urllib.parse.quote(revision, safe='')}/{encoded_file}"
+
+
+def _fetch_gguf_header(
+    url: str,
+    name: str,
+    token: str | None = None,
+    timeout: int = 30,
+) -> tuple[Any, int, int | None]:
+    """Reads the start of a remote GGUF file with Range requests until the tensor
+    table is complete. Returns the parsed header, the bytes fetched and the file size.
+    The header is None when it does not fit into the Range budget."""
+    # Adaptive header Range budget up to 32 MB for very large vocabularies
+    chunk_targets = [512 * 1024, 2 * 1024 * 1024, 6 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024]
+    buf = b""
+    total_sz: int | None = None
+    rep = None
+
+    for target_end in chunk_targets:
+        start_off = len(buf)
+        if total_sz is not None and start_off >= total_sz:
+            break
+        req_end = target_end - 1 if total_sz is None else min(target_end - 1, total_sz - 1)
+        chunk, t_sz = _http_fetch_range(url, start_off, req_end, token=token, timeout=timeout)
+        buf += chunk
+        if t_sz is not None:
+            total_sz = t_sz
+        try:
+            parsed = parse_gguf_partial_bytes(buf, source_name=name, total_file_size=total_sz)
+            if parsed.tensor_dir_complete or (total_sz is not None and len(buf) >= total_sz):
+                rep = parsed
+                break
+        except IncompleteBufferError:
+            if total_sz is not None and len(buf) >= total_sz:
+                break
+            continue
+    return rep, len(buf), total_sz
+
+
+def read_remote_gguf_metadata(
+    repo_id: str,
+    filename: str,
+    revision: str = "main",
+    token: str | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Returns the metadata of a remote `.gguf` file, read with Range requests."""
+    url = _remote_gguf_url(repo_id, filename, revision)
+    rep, _, _ = _fetch_gguf_header(url, f"{repo_id}/{filename}", token=token, timeout=timeout)
+    if rep is None:
+        raise ValueError("GGUF header exceeded 32 MB adaptive Range budget")
+    return rep.get_kv_dict_last_wins()
+
+
 def scan_remote_gguf_file(
     repo_id: str,
     filename: str,
@@ -308,38 +365,12 @@ def scan_remote_gguf_file(
     timeout: int = 30,
 ) -> FileScanResult:
     """Scans a remote Hugging Face `.gguf` file using zero-download HTTP Range requests."""
-    encoded_file = urllib.parse.quote(filename, safe="/")
-    url = f"https://{HF_HOST}/{repo_id}/resolve/{urllib.parse.quote(revision, safe='')}/{encoded_file}"
+    url = _remote_gguf_url(repo_id, filename, revision)
     res = FileScanResult(target=f"{repo_id}/{filename}", source_type="hf_gguf")
 
     try:
-        # Adaptive header Range budget up to 32 MB for very large vocabularies
-        chunk_targets = [512 * 1024, 2 * 1024 * 1024, 6 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024]
-        buf = b""
-        total_sz: int | None = None
-        rep = None
-
-        for target_end in chunk_targets:
-            start_off = len(buf)
-            if total_sz is not None and start_off >= total_sz:
-                break
-            req_end = target_end - 1 if total_sz is None else min(target_end - 1, total_sz - 1)
-            chunk, t_sz = _http_fetch_range(url, start_off, req_end, token=token, timeout=timeout)
-            buf += chunk
-            res.bytes_inspected = len(buf)
-            if t_sz is not None:
-                total_sz = t_sz
-            try:
-                parsed = parse_gguf_partial_bytes(
-                    buf, source_name=res.target, total_file_size=total_sz
-                )
-                if parsed.tensor_dir_complete or (total_sz is not None and len(buf) >= total_sz):
-                    rep = parsed
-                    break
-            except IncompleteBufferError:
-                if total_sz is not None and len(buf) >= total_sz:
-                    break
-                continue
+        rep, buf_len, total_sz = _fetch_gguf_header(url, res.target, token=token, timeout=timeout)
+        res.bytes_inspected = buf_len
 
         if rep is None:
             res.error = "GGUF header exceeded 32 MB adaptive Range budget"
@@ -359,7 +390,7 @@ def scan_remote_gguf_file(
 
         # If header-to-data alignment gap extends beyond our initial header buffer, sample it remotely
         gap_len = rep.data_section_offset - rep.tensor_dir_end_offset
-        if rep.tensor_dir_complete and gap_len > 0 and len(buf) < rep.data_section_offset:
+        if rep.tensor_dir_complete and gap_len > 0 and buf_len < rep.data_section_offset:
             sample_end = min(rep.data_section_offset, rep.tensor_dir_end_offset + 1024 * 1024) - 1
             if sample_end >= rep.tensor_dir_end_offset:
                 gap_chunk, _ = _http_fetch_range(
@@ -466,6 +497,37 @@ def scan_local_template_file(path: str | Path) -> FileScanResult:
     return res
 
 
+def list_repo_files(
+    repo_id: str,
+    revision: str = "main",
+    token: str | None = None,
+    timeout: int = 30,
+) -> list[str]:
+    """Lists the file names of a Hugging Face repository through the Hub API."""
+    api_url = f"{HF_API_BASE}/{repo_id}"
+    if revision != "main":
+        api_url += f"/revision/{urllib.parse.quote(revision, safe='')}"
+    meta = _http_get_json(api_url, token=token, timeout=timeout)
+    return [s["rfilename"] for s in meta.get("siblings") or [] if s.get("rfilename")]
+
+
+def read_repo_file(
+    repo_id: str,
+    filename: str,
+    revision: str = "main",
+    token: str | None = None,
+    timeout: int = 20,
+    max_bytes: int = 4 * 1024 * 1024,
+) -> bytes:
+    """Reads the first `max_bytes` of a file in a Hugging Face repository. Raises
+    `urllib.error.HTTPError` when the file is missing or cannot be read."""
+    url = (f"https://{HF_HOST}/{repo_id}/resolve/{urllib.parse.quote(revision, safe='')}/"
+           f"{urllib.parse.quote(filename, safe='/')}")
+    req = urllib.request.Request(url, headers=_build_headers(token))
+    with _OPENER.open(req, timeout=timeout) as resp:
+        return resp.read(max_bytes)
+
+
 def _scan_remote_template_file(
     repo_id: str,
     filename: str = "tokenizer_config.json",
@@ -475,13 +537,9 @@ def _scan_remote_template_file(
 ) -> FileScanResult | None:
     """Audits the chat template in a repository's template file. A file that
     cannot be read is an ERROR, never CLEAN: a gated repository answers 401."""
-    url = (f"https://{HF_HOST}/{repo_id}/resolve/{urllib.parse.quote(revision, safe='')}/"
-           f"{urllib.parse.quote(filename, safe='/')}")
     res = FileScanResult(target=f"{repo_id}/{filename}", source_type="hf_template")
     try:
-        req = urllib.request.Request(url, headers=_build_headers(token))
-        with _OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(4 * 1024 * 1024)
+        raw = read_repo_file(repo_id, filename, revision, token, timeout)
         res.file_size = len(raw)
         res.bytes_inspected = len(raw)
         if _audit_template_text(res, filename, raw.decode("utf-8", errors="replace")) is None:
@@ -503,7 +561,7 @@ def _scan_remote_template_file(
 def scan_hf_target(
     raw_target: str,
     token: str | None = None,
-    max_files_per_repo: int = 20,
+    max_files_per_repo: int | None = None,
     include_tokenizer_config: bool = True,
     timeout: int = 30,
 ) -> RemoteTargetResult:
@@ -561,13 +619,9 @@ def scan_hf_target(
 
     siblings = meta.get("siblings") or []
     rfilenames = [s.get("rfilename", "") for s in siblings if s.get("rfilename")]
-    gguf_files = [
-        fn
-        for fn in rfilenames
-        if fn.lower().endswith(".gguf") and "-00002-of-" not in fn.lower() and "-00003-of-" not in fn.lower()
-    ]
-    if not gguf_files:
-        gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
+    # Every GGUF file is scanned. A file name says nothing about what a file holds, and a later
+    # shard of a split model is a GGUF file with its own header and its own end.
+    gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
 
     tmpl_files = [fn for fn in TEMPLATE_FILES if fn in rfilenames]
 
@@ -576,7 +630,9 @@ def scan_hf_target(
         out.verdict = "CLEAN"
         return out
 
-    for fn in gguf_files[:max_files_per_repo]:
+    limit = len(gguf_files) if max_files_per_repo is None else max(0, max_files_per_repo)
+    out.files_not_scanned = [f"{parsed.repo_id}/{fn}" for fn in gguf_files[limit:]]
+    for fn in gguf_files[:limit]:
         out.files.append(
             scan_remote_gguf_file(
                 parsed.repo_id, fn, revision=parsed.revision, token=token, timeout=timeout
@@ -592,6 +648,13 @@ def scan_hf_target(
                 out.files.append(t_res)
 
     out.verdict = _combine_verdicts([f.verdict for f in out.files])
+    if out.files_not_scanned and out.verdict == "CLEAN":
+        # The target was not read completely, so it is reported like a target that could not be read.
+        out.verdict = "ERROR"
+        out.error = (
+            f"{len(out.files_not_scanned)} GGUF file(s) were not scanned because of --max-files, "
+            "so the repository was not checked completely"
+        )
     return out
 
 
@@ -611,7 +674,7 @@ def scan_targets(
     targets: list[str],
     token: str | None = None,
     workers: int = 4,
-    max_files_per_repo: int = 20,
+    max_files_per_repo: int | None = None,
     timeout: int = 30,
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""

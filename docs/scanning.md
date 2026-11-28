@@ -41,7 +41,9 @@ gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217
 
 GGUF Radar does not download the whole model. It reads only the beginning of each GGUF file, where the metadata and the chat template are stored, and the end of the file, where hidden data is usually appended. A scan of a model that is many gigabytes in size downloads only a few megabytes.
 
-For a repository, GGUF Radar checks up to 20 GGUF files. Use `--max-files` to change this number.
+GGUF Radar checks every GGUF file in a repository, whatever the file is called. A later part of a split model is a GGUF file with its own header and its own end, so it is checked too.
+
+Use `--max-files` to limit the number of files that are checked in one repository. When the limit leaves files out, the output lists how many and which files were not checked, and the JSON report lists them in `files_not_scanned`. The repository is then reported as `ERROR`, with exit code 1, and never as `CLEAN`, because it was not checked completely. A finding in the files that were checked still gives `SUSPICIOUS` or `MALICIOUS`.
 
 ## Many targets at once
 
@@ -93,5 +95,7 @@ Use `--json -` to print only the JSON to the terminal. [Understanding the result
 | --- | --- |
 | `--timeout` | Sets how many seconds to wait for each request to Hugging Face. The default is 30. |
 | `--no-color` | Turns off colored output. |
+
+GGUF Radar writes control characters from model files and repositories, such as the escape character, in a visible form like `\x1b`. This applies to file names, errors, findings and metadata values, so that a file cannot change what your terminal shows. The JSON report escapes all non-ASCII characters, so it stays valid and unambiguous.
 
 Run `gguf-radar scan --help` to see every option.

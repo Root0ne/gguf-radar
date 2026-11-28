@@ -50,6 +50,12 @@ Build a clean copy of a file:
 gguf-radar sanitize suspicious.gguf -o clean.gguf
 ```
 
+Compare the chat template of a GGUF file with the template of the original model:
+
+```bash
+gguf-radar compare-template ./model.gguf --base Qwen/Qwen2.5-0.5B-Instruct
+```
+
 ## Results
 
 Every scan ends with one of four verdicts.
@@ -68,6 +74,7 @@ The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`
 - [Getting started](docs/getting-started.md)
 - [Scanning files and Hugging Face models](docs/scanning.md)
 - [Building a clean copy](docs/sanitizing.md)
+- [Comparing a chat template with the original model](docs/comparing-templates.md)
 - [Understanding the results](docs/results.md)
 - [How the checks work](docs/how-it-works.md)
 - [Using GGUF Radar in CI and in Python](docs/ci-and-python.md)
