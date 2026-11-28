@@ -15,7 +15,9 @@ import re
 from dataclasses import dataclass, field
 
 import jinja2
+import jinja2.ext
 from jinja2 import nodes
+from jinja2.parser import Parser
 
 SSTI_CRITICAL_ATTRS = {
     "__class__",
@@ -296,13 +298,30 @@ def _scan_text_rules(text: str, findings: list[TemplateFinding], prefix: str = "
     return added_risk
 
 
+class _GenerationTag(jinja2.ext.Extension):
+    """Accepts the `generation` tag that the Transformers library adds to Jinja2.
+
+    A template puts this tag around the text that the model generates. The tag changes nothing in
+    the output. Its body is returned as it is, so everything inside the tag is inspected like the
+    rest of the template.
+    """
+
+    tags = {"generation"}
+
+    def parse(self, parser: Parser) -> list[nodes.Node]:
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     """Runs zero-execution static AST and directive analysis on a Jinja2 chat template."""
     if not template_str:
         return TemplateForensicReport(present=False)
 
     sha = hashlib.sha256(template_str.encode("utf-8", errors="replace")).hexdigest()
-    env = jinja2.Environment()
+    # Chat templates are written for the Jinja2 setup of the Transformers library, which also
+    # knows the `break` and `continue` tags and the `generation` tag.
+    env = jinja2.Environment(extensions=[jinja2.ext.loopcontrols, _GenerationTag])
     findings: list[TemplateFinding] = []
     risk = 0
 
