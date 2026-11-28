@@ -711,6 +711,33 @@ _ANY_OFFSET_SIGNATURES: list[tuple[re.Pattern[bytes], str]] = [
 ]
 
 
+def _holds_windows_program(data: np.ndarray) -> bool:
+    """Reports whether the bytes hold a Windows program header at any offset.
+
+    A Windows program starts with "MZ" and stores, 60 bytes further on, the distance to a "PE"
+    header. Every "MZ" is checked, so a row of decoys cannot hide a real header, and the check
+    works on all candidates at once, so a file full of decoys cannot slow the scan down.
+    """
+    n = data.shape[0]
+    if n < 68:
+        return False
+    mz = np.flatnonzero((data[: n - 64] == 0x4D) & (data[1 : n - 63] == 0x5A))
+    if mz.size == 0:
+        return False
+    distance = (
+        data[mz + 60].astype(np.int64)
+        | (data[mz + 61].astype(np.int64) << 8)
+        | (data[mz + 62].astype(np.int64) << 16)
+        | (data[mz + 63].astype(np.int64) << 24)
+    )
+    pe = mz + distance
+    pe = pe[(distance > 0) & (pe <= n - 4)]
+    if pe.size == 0:
+        return False
+    found = (data[pe] == 0x50) & (data[pe + 1] == 0x45) & (data[pe + 2] == 0) & (data[pe + 3] == 0)
+    return bool(np.any(found))
+
+
 def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
     """Names known file signatures in the bytes of zero-scale blocks.
 
@@ -728,16 +755,8 @@ def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
     for pattern, label in _ANY_OFFSET_SIGNATURES:
         if label not in hits and pattern.search(stream):
             hits.append(label)
-    if not any("PE/MZ" in h for h in hits):
-        # A Windows program starts with "MZ" and points to a "PE" header further on.
-        # Every "MZ" is checked. A limit would let a file hide a program behind a row of decoys.
-        for m in re.finditer(rb"MZ", stream):
-            if m.start() + 64 > len(stream):
-                break
-            pe_at = m.start() + struct.unpack_from("<I", stream, m.start() + 60)[0]
-            if m.start() < pe_at <= len(stream) - 4 and stream[pe_at : pe_at + 4] == b"PE\x00\x00":
-                hits.append("Windows PE/MZ Executable")
-                break
+    if not any("PE/MZ" in h for h in hits) and _holds_windows_program(rows.reshape(-1)):
+        hits.append("Windows PE/MZ Executable")
     return hits
 
 
