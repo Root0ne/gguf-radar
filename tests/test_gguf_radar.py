@@ -357,6 +357,18 @@ def test_flatness_is_tested_across_tensor_borders_without_keeping_all_blocks() -
     assert rep.nonzero_payload_in_dead_blocks == 40
 
 
+def test_windows_program_behind_many_decoys_is_recognised() -> None:
+    # 6000 "MZ" pairs that are not programs come first. The real program header follows them.
+    decoys = b"MZ\x01" * 6000
+    program = b"MZ" + bytes(58) + (128).to_bytes(4, "little") + bytes(64) + b"PE\x00\x00" + bytes(60)
+    stream = decoys + program
+    stream = stream.ljust(-(-len(stream) // 140) * 140, b"\x01")
+    blocks = np.zeros((len(stream) // 140, 144), dtype=np.uint8)
+    blocks[:, 4:] = np.frombuffer(stream, dtype=np.uint8).reshape(-1, 140)
+    rep = _scan_blocks(blocks, GGMLQuantType.Q4_K)
+    assert rep.content_evidence == ["Windows PE/MZ Executable"]
+
+
 def test_content_inside_zero_scale_blocks_is_recognised() -> None:
     rng = np.random.default_rng(31)
 
