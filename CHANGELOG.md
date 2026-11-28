@@ -4,8 +4,16 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
+### Fixed
+
+- Clean models are no longer reported as `MALICIOUS` because of bytes under zero scales. The quantizer leaves such bytes behind when a very small scale rounds to zero, which happens in models with pruned, untrained or very small weights. These blocks are now counted and shown as a note, and they do not change the verdict. Thanks to @zachisfine for the report and the analysis in #1.
+
 ### Changed
 
+- Zero-scale bytes now give `MALICIOUS` only when they contain a known file signature or readable text. They give `SUSPICIOUS` when a `Q8_0` block cannot have been written by the quantizer or when a stretch of 4096 bytes is as flat as encrypted data.
+- The JSON report has the new fields `zero_scale_data_blocks`, `zero_scale_content` and `zero_scale_tensors`. The field `dead_block_payloads` now counts only the blocks whose bytes do not look like quantizer output.
 - The template rule in `rules/gguf_supply_chain_threats.yar` no longer contains two indicators from test repositories.
 - The rebuild code now checks that the lists it pairs up have the same length.
 
@@ -25,5 +33,6 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Root0ne/gguf-radar/releases/tag/v0.1.0

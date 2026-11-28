@@ -32,7 +32,8 @@ from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.1.0"
+USER_AGENT = "gguf-radar/0.1.1"
+MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
 class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -79,7 +80,10 @@ class FileScanResult:
     overlay_magic: list[str] = field(default_factory=list)
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
+    zero_scale_data_blocks: int = 0
     dead_block_payloads: int = 0
+    zero_scale_content: list[str] = field(default_factory=list)
+    zero_scale_tensors: list[dict[str, Any]] = field(default_factory=list)
     neg_zero_scales: int = 0
     duplicate_keys: list[str] = field(default_factory=list)
     anomalies: list[str] = field(default_factory=list)
@@ -219,13 +223,16 @@ def compute_verdict(res: FileScanResult) -> str:
         return "MALICIOUS"
     if res.slack_nonzero_bytes > 0:
         return "MALICIOUS"
-    if res.dead_block_payloads > 0:
+    if res.zero_scale_content:
         return "MALICIOUS"
 
+    # Bytes under a zero scale are normal quantizer output unless something about them says otherwise,
+    # so zero_scale_data_blocks alone does not change the verdict.
     if (
         "HIGH" in severities
         or "MEDIUM" in severities
         or res.overlay_bytes > 0
+        or res.dead_block_payloads > 0
         or res.neg_zero_scales > 0
         or res.duplicate_keys
         or res.anomalies
@@ -275,7 +282,10 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int = 128) -> File
                 res.slack_nonzero_bytes += sf.nonzero_bytes
 
         if rep.dead_block_report is not None:
+            res.zero_scale_data_blocks = rep.dead_block_report.zero_scale_data_blocks
             res.dead_block_payloads = rep.dead_block_report.nonzero_payload_in_dead_blocks
+            res.zero_scale_content = list(rep.dead_block_report.content_evidence)
+            res.zero_scale_tensors = list(rep.dead_block_report.suspicious_tensors[:MAX_ZERO_SCALE_TENSORS_REPORTED])
             res.neg_zero_scales = rep.dead_block_report.neg_zero_scale_blocks
 
         tmpl = kv.get("tokenizer.chat_template")

@@ -78,17 +78,26 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
         )
     if f.slack_nonzero_bytes > 0:
         print(f"      Alignment slack: {f.slack_nonzero_bytes:,} non-zero hidden bytes")
-    if f.dead_block_payloads > 0 or f.neg_zero_scales > 0:
+    if f.zero_scale_content:
+        print(f"      Zero-scale blocks: hidden content found ({', '.join(f.zero_scale_content)})")
+    if f.dead_block_payloads > 0:
         print(
-            f"      Dead blocks: {f.dead_block_payloads} payload block(s), "
-            f"{f.neg_zero_scales} negative-zero (0x8000) scale(s)"
+            f"      Zero-scale blocks: {f.dead_block_payloads:,} block(s) hold bytes "
+            "that do not look like quantizer output"
+        )
+    if f.neg_zero_scales > 0:
+        print(f"      Zero-scale blocks: {f.neg_zero_scales:,} scale(s) are stored as negative zero")
+    if f.zero_scale_data_blocks > 0 and not f.zero_scale_content and f.dead_block_payloads == 0:
+        print(
+            f"      Note: {f.zero_scale_data_blocks:,} zero-scale block(s) hold unused bytes. "
+            "This is normal quantizer output and does not affect the verdict."
         )
     if f.template_findings:
         print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
         for tf in f.template_findings:
             print(f"        - [{tf.severity}] {tf.category}: {tf.description}")
     for anom in f.anomalies:
-        if "Trailing EOF overlay" not in anom and "Dead-block" not in anom and "Non-zero hidden bytes" not in anom:
+        if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
             print(f"      Anomaly: {anom}")
 
 

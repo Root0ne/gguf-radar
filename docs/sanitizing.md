@@ -14,7 +14,7 @@ The new file is rebuilt from its parts in a standard layout:
 
 - Everything after the last block of weights is dropped.
 - The padding between the metadata and the weights is filled with zeros.
-- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero.
+- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero, including the ordinary leftover bytes that a scan reports only as a note.
 - Scales stored as negative zero are rewritten as ordinary zero.
 - If a metadata key appears twice, only the first copy is kept. Use `--keep-last-duplicate` to keep the last copy instead.
 
