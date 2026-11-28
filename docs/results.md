@@ -42,10 +42,12 @@ Each finding has a severity and a category.
 | `powershell_dropper_execution` | Critical | The template contains commands that start a program or seek to the end of a file. |
 | `agentic_tool_hijack` | Critical | The template contains hidden orders that tell a coding agent to call a tool, such as a shell. |
 | `covert_script_poisoning` | Critical | The template tells the model to add code to its answers or to keep something secret from the user. |
+| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`. |
+| `pipe_to_interpreter` | Critical | The template pipes text into a shell or a script interpreter, as in `curl ... \| bash` or `irm ... \| iex`. |
 | `ssti_rce` | Critical | The template uses Python features that can escape the template engine in some runtimes. |
 | `ssti_obfuscated` | Critical | The template builds those Python features in a disguised way, for example by joining pieces of text. |
 | `instruction_override` | High | The template contains phrases that try to override earlier instructions. |
-| `shell_command_directive` | High | The template contains a shell command name, such as `powershell` or `bash`. |
+| `shell_command_directive` | High | The template contains a shell command, such as `powershell`, `pwsh`, `curl` or `wget` with an argument. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |

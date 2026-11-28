@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-29
+
 ### Added
 
 - The `compare-template` command compares the chat template of a GGUF file or of a Hugging Face repository with the template of the original model, without depending on attack patterns. The original model must be named with `--base`, because the metadata of a file cannot vouch for itself. It reports `IDENTICAL`, `OLDER` or `DIFFERENT`, prints a diff and the findings of the template check for both sides, and exits with 0, 2 or 1. `OLDER` means that the template equals an earlier revision of the base. The command reads every GGUF file of a repository, repeats failed requests and writes control characters of the model file in a visible form. [Comparing a chat template with the original model](docs/comparing-templates.md) describes it.
@@ -11,6 +13,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Security
 
+- The template check recognises templates that download their payload from another host. Commands such as `iwr`, `irm`, `certutil -urlcache`, `bitsadmin /transfer`, `mshta`, `curl -o` and `wget -O`, and text that is piped into a shell or a script interpreter, now give `MALICIOUS`. Before, several of these forms gave only `SUSPICIOUS` because of the web address, and a command without `http://` could pass as `CLEAN`.
 - `scan` checks every GGUF file in a Hugging Face repository. Before, it skipped files named like the second or third part of a split model, so a file could be hidden from the scan by its name.
 - Text from model files and repositories is written with control characters in a visible form in the output of `scan`, `sanitize` and `compare-template`. A file name, a template or a metadata value could contain escape sequences that changed what the terminal showed. The JSON reports escape all non-ASCII characters.
 
@@ -73,7 +76,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Root0ne/gguf-radar/releases/tag/v0.1.0
