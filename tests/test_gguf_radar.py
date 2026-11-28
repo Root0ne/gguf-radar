@@ -368,6 +368,15 @@ def test_windows_program_behind_many_decoys_is_recognised() -> None:
     rep = _scan_blocks(blocks, GGMLQuantType.Q4_K)
     assert rep.content_evidence == ["Windows PE/MZ Executable"]
 
+    # Decoys alone are not a program, and neither is a header whose distance points past the end.
+    only_decoys = np.zeros((200, 144), dtype=np.uint8)
+    only_decoys[:, 4:] = np.frombuffer((b"MZ\x01" * 10000)[: 200 * 140], dtype=np.uint8).reshape(200, 140)
+    assert _scan_blocks(only_decoys, GGMLQuantType.Q4_K).content_evidence == []
+    far = b"MZ" + bytes(58) + (10**6).to_bytes(4, "little") + b"PE\x00\x00" + bytes(72)
+    far_blocks = np.zeros((1, 144), dtype=np.uint8)
+    far_blocks[:, 4:] = np.frombuffer(far.ljust(140, b"\x01"), dtype=np.uint8)
+    assert _scan_blocks(far_blocks, GGMLQuantType.Q4_K).content_evidence == []
+
 
 def test_content_inside_zero_scale_blocks_is_recognised() -> None:
     rng = np.random.default_rng(31)
