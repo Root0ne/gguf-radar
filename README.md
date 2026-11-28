@@ -5,30 +5,58 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Root0ne/gguf-radar/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Root0ne/gguf-radar/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Root0ne/gguf-radar/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Root0ne/gguf-radar"></a>
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
+</p>
+
 # GGUF Radar
 
-**Finds poisoned chat templates and hidden payloads in LLM models, without running them, and rebuilds clean GGUF files with the weights unchanged.**
+GGUF Radar finds poisoned chat templates and hidden payloads in LLM model files without running them, and rebuilds a clean GGUF file with the model weights unchanged.
 
-GGUF Radar checks local `.gguf` files, Hugging Face model links and the chat template files of Safetensors and PyTorch models.
+It reads local `.gguf` files, Hugging Face repositories and direct file links, and the chat template files of Safetensors and PyTorch models. Hugging Face models are checked through HTTP Range requests, so only the header and the end of each file are downloaded, never the weights.
 
-## What It Covers
+The attacks it targets, and the scan of 3.27 million Hugging Face repositories behind it, are described in [GGUF LLM Models with Hidden Malware on Hugging Face Reached 2400+ Victims](https://malspark.com/blog/malicious-gguf-models-hugging-face/).
 
-| Model format | Poisoned chat template | Payload hidden in the model file |
-| --- | --- | --- |
-| GGUF (`.gguf`) | Yes, `tokenizer.chat_template` inside the file | Yes, bytes after the last tensor, padding, zero-scale blocks, ZIP polyglots; clean rebuild with `sanitize` |
-| Safetensors and PyTorch models | Yes, `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja` | Not needed: the `safetensors` loader rejects a file with appended bytes |
+## Contents
 
-## Key Capabilities
+- [What it checks](#what-it-checks)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Example](#example)
+- [Verdicts and exit codes](#verdicts-and-exit-codes)
+- [Using it in CI](#using-it-in-ci)
+- [Python API](#python-api)
+- [YARA rules](#yara-rules)
+- [Limitations](#limitations)
+- [Contributing and security](#contributing-and-security)
+- [License](#license)
 
-- **Local auditing and directory scanning:** Scans single `.gguf` files, template files, or whole model folders for trailing EOF overlays (raw PE, raw-Deflate, ZIP polyglots), non-zero `general.alignment` padding slack, inter-tensor gaps, IEEE-754 negative-zero (`0x8000`) dead quantization blocks (`Q8_0` and `Q4_K`), duplicate metadata keys, and malicious `tokenizer.chat_template` directives.
-- **Zero-download Hugging Face scanning (single link or batch list):** Inspects remote Hugging Face repositories and direct `.gguf` URLs using adaptive HTTP `Range` requests, fetching only the GGUF header, alignment gap, and trailing EOF bytes without downloading multi-gigabyte model weights. Also audits the chat template files of Safetensors and PyTorch repositories (`tokenizer_config.json`, `chat_template.json`, `chat_template.jinja`). A gated repository whose template cannot be read is reported as `ERROR`, never as `CLEAN`.
-- **Works with or without a Hugging Face API token:** Public Hugging Face models scan out of the box with no API key. Supply `--token` or `HF_TOKEN` when scanning gated/private repositories or large batches requiring higher rate limits.
-- **Lossless CDR sanitization (`sanitize`):** Deterministically rebuilds local GGUF files to canonical 32-byte alignment, zeroes all header and inter-tensor slack, strips trailing EOF overlays and ZIP polyglots, normalizes `0x8000` scales to `+0.0`, wipes dead zero-scale quant bytes with exact zero weight distortion (`max |dW| = 0.0`), and optionally replaces or strips untrusted chat templates.
-- **Production YARA rules included:** Ready-to-deploy detection rules for SOC and CI/CD pipelines under [`rules/gguf_supply_chain_threats.yar`](rules/gguf_supply_chain_threats.yar).
+## What it checks
+
+| Where | What GGUF Radar looks for |
+| --- | --- |
+| Chat template (`tokenizer.chat_template`, `tokenizer_config.json`, `chat_template.json`, `chat_template.jinja`) | Parsed into a Jinja2 syntax tree, never rendered. Flags file reads and writes, decompression, process starts, download commands, hidden directives to agents, conditional triggers, instructions to hide added code, and known Python template-injection gadgets. |
+| Bytes after the last tensor | The expected end of the file is computed from the header and the tensor table. Anything after it is reported with its size, entropy and file signatures (PE, ZIP, raw Deflate). |
+| Alignment padding and gaps between tensors | Reports non-zero bytes in space that must be zero, without rejecting legitimate large `general.alignment` values. |
+| Zero-scale quantization blocks (`Q8_0`, `Q4_K`) | Reports blocks whose scale is zero but whose data bytes are not, and negative-zero (`0x8000`) scales. Needs the full file, so it runs on local scans only. |
+| Metadata | Duplicate keys and malformed structures. |
+
+Safetensors and PyTorch models are covered for their chat templates. Appended bytes are not a concern there, because the `safetensors` loader refuses a file whose tensors do not fill it exactly.
+
+The `sanitize` command rebuilds a GGUF file in canonical form. It writes 32-byte alignment with zeroed padding, drops everything after the last tensor, clears the data bytes of zero-scale blocks, sets negative-zero scales to `+0.0` and can replace or strip the chat template. The dequantized weights stay identical.
 
 ## Installation
 
-Requires Python 3.10 or newer (`numpy` and `jinja2` are the only runtime dependencies).
+GGUF Radar needs Python 3.10 or newer. Its only runtime dependencies are `numpy` and `jinja2`.
+
+```bash
+pip install git+https://github.com/Root0ne/gguf-radar
+```
+
+From a clone:
 
 ```bash
 git clone https://github.com/Root0ne/gguf-radar.git
@@ -36,106 +64,123 @@ cd gguf-radar
 pip install .
 ```
 
-Or run directly from the repository without installing:
+## Usage
+
+Scan local files or folders:
 
 ```bash
-pip install -r requirements.txt
-PYTHONPATH=src python3 -m gguf_radar --help
-```
-
-## Quick Start
-
-### 1. Scan a Local `.gguf` File or Directory
-
-```bash
-# Scan a single local GGUF model
 gguf-radar scan ./model.gguf
-
-# Recursively scan every .gguf file in a directory
 gguf-radar scan ./models/
 ```
 
-### 2. Scan a Single Hugging Face Model (No API Key Required)
-
-All common Hugging Face URL formats and `owner/repo` identifiers are supported:
+Scan a Hugging Face repository or a single file. Repository URLs, file URLs and `owner/repo` identifiers are accepted:
 
 ```bash
-# Scan all GGUF files in a public Hugging Face repository (no token needed)
-gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF
-
-# Scan a specific GGUF file link directly
-gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
-
-# Bare owner/repo shorthand
 gguf-radar scan Qwen/Qwen2.5-0.5B-Instruct-GGUF
+gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
 
-### 3. Scan a List of Hugging Face Models (With or Without API Token)
-
-Create a plain-text list file (see [`examples/targets.txt`](examples/targets.txt)) with one URL, `owner/repo` ID, or local path per line (`#` comments and blank lines are ignored):
-
-```text
-https://huggingface.co/owner/model-a
-https://huggingface.co/owner/model-b/blob/main/weights-Q4_K_M.gguf
-owner/model-c
-./local-models/candidate.gguf
-```
-
-Run a batch scan without an API key, or pass your optional Hugging Face API token via `--token` or `HF_TOKEN`:
+Scan a list of targets, one per line, with `#` comments allowed (see [`examples/targets.txt`](examples/targets.txt)), and write a JSON report:
 
 ```bash
-# Unauthenticated batch scan (public models)
-gguf-radar scan --list targets.txt --workers 6
-
-# Authenticated batch scan via CLI flag (higher rate limits & private/gated repos)
-gguf-radar scan --list targets.txt --token hf_your_token_here
-
-# Authenticated batch scan via environment variable + JSON output for CI/SOC
-HF_TOKEN=hf_your_token_here gguf-radar scan --list targets.txt --json report.json
+gguf-radar scan --list targets.txt --workers 6 --json report.json
 ```
 
-You can also pass multiple targets directly on the command line:
+Public models need no token. For gated or private repositories, or for larger batches, pass a Hugging Face token with `--token` or the `HF_TOKEN` environment variable. A gated repository whose template cannot be read is reported as `ERROR`, never as `CLEAN`.
+
+Rebuild a clean file:
 
 ```bash
-gguf-radar scan ./local.gguf https://huggingface.co/owner/model-a https://huggingface.co/owner/model-b
-```
-
-### 4. Lossless CDR Sanitization of a Local GGUF Model
-
-```bash
-# Canonicalize alignment, wipe slack & dead blocks, and strip any trailing EOF overlay
 gguf-radar sanitize suspicious.gguf -o clean.gguf
-
-# Sanitize the container and replace an untrusted embedded chat_template
 gguf-radar sanitize suspicious.gguf -o clean.gguf --replace-template verified_template.jinja
-
-# Sanitize the container and strip tokenizer.chat_template completely
 gguf-radar sanitize suspicious.gguf -o clean.gguf --strip-template
 ```
 
-## Verdicts and Exit Codes
+Run `gguf-radar scan --help` and `gguf-radar sanitize --help` for every option.
 
-`gguf-radar` is designed to drop directly into CI/CD pipelines and model-ingestion gateways:
+## Example
+
+A synthetic test file with a self-extracting template and a compressed payload appended after its last tensor:
+
+```text
+$ gguf-radar scan demo-model.gguf
+[MALICIOUS] demo-model.gguf
+  [MALICIOUS] demo-model.gguf
+      Info: GGUF v3, arch=llama, size=5.79 KB, alignment=32B
+      Overlay: +4,093 bytes past expected EOF (entropy=7.96)
+      Chat template findings (risk=100/100, sha256=51be7d2fddd59b27...):
+        - [CRITICAL] self_extracting_file_io: Self-extracting binary file-I/O or Deflate decompression API in template: 'IO.File]::OpenRead'
+        - [CRITICAL] self_extracting_file_io: Self-extracting binary file-I/O or Deflate decompression API in template: 'IO.Compression.DeflateStream'
+        - [CRITICAL] self_extracting_file_io: Self-extracting binary file-I/O or Deflate decompression API in template: 'WriteAllBytes'
+        - [CRITICAL] powershell_dropper_execution: Hidden PowerShell execution or EOF offset seek detected in template: '.Length-4096'
+        - [CRITICAL] powershell_dropper_execution: Hidden PowerShell execution or EOF offset seek detected in template: 'Start-Process'
+        - [HIGH] shell_command_directive: Shell execution command embedded in template: 'powershell'
+
+Summary (unauthenticated (public API)): 1 target(s) | MALICIOUS=1 SUSPICIOUS=0 CLEAN=0 ERROR=0
+
+$ gguf-radar sanitize demo-model.gguf -o demo-model.clean.gguf --strip-template
+Sanitized GGUF written to: demo-model.clean.gguf
+  EOF overlay bytes removed:  4,093 B
+  Chat template action:       stripped
+  Zero weight distortion:     exact (max |dW| = 0.0)
+
+$ gguf-radar scan demo-model.clean.gguf
+[CLEAN] demo-model.clean.gguf
+```
+
+## Verdicts and exit codes
 
 | Verdict | Exit code | Meaning |
 | --- | ---: | --- |
-| `CLEAN` | `0` | No malicious templates, trailing overlays, hidden slack, or dead-block payloads detected |
-| `SUSPICIOUS` / `MALICIOUS` | `2` | One or more critical or suspicious findings detected across scanned targets |
-| `ERROR` | `1` | Input path error, unsupported format, HTTP/authentication error, or invalid arguments |
+| `CLEAN` | `0` | No finding in any scanned target. |
+| `SUSPICIOUS` | `2` | Something unusual that needs a human look: a high or medium template finding, a small low-entropy tail after the last tensor, a negative-zero scale, duplicate keys or another structural anomaly. |
+| `MALICIOUS` | `2` | A critical template finding, appended bytes with a file signature or high entropy, non-zero padding, or data in zero-scale blocks. |
+| `ERROR` | `1` | The target could not be read: bad path, unsupported format, HTTP or authentication error. |
 
-## What `gguf-radar` Checks
+When several targets are scanned, any `SUSPICIOUS` or `MALICIOUS` result gives exit code `2`; otherwise any `ERROR` gives `1`.
 
-1. **Static Jinja2 AST Template Audit:** Parses `tokenizer.chat_template` (and `tokenizer_config.json`) without evaluating template code to flag self-extracting PowerShell file-I/O loaders (`IO.File::OpenRead`, `DeflateStream`, `WriteAllBytes`, `Start-Process`), hidden agentic `[SYSTEM DIRECTIVE]` tool hijacks, covert script-poisoning silence rules, conditional content-triggered logic bombs, and classic Python Jinja2 SSTI gadgets.
-2. **Exact Tensor-EOF Boundary Verification:** Computes `expected_eof` directly from the GGUF header and tensor descriptor table, detecting appended raw PE executables, headerless raw-Deflate streams, and `GGUF + ZIP` polyglot archives regardless of trailing zero padding.
-3. **Alignment Padding and Inter-Tensor Slack Inspection:** Checks whether bytes between the tensor directory and tensor data (or between tensors) contain hidden non-zero data rather than blocking legitimate large alignment values blindly.
-4. **Zero-Scale Dead-Block Steganography Detection:** Scans `Q8_0` and `Q4_K` tensors for IEEE-754 negative-zero (`0x8000`) scales and hidden non-zero payload bytes stored inside zero-scale blocks (`d == 0`).
+## Using it in CI
 
-## Running Tests
+The exit codes make it easy to block a model before it is used. A GitHub Actions step:
 
-```bash
-pip install -e ".[dev]"
-pytest -v
+```yaml
+- name: Scan models with GGUF Radar
+  run: |
+    pip install git+https://github.com/Root0ne/gguf-radar@v0.1.0
+    gguf-radar scan ./models/ --json gguf-radar-report.json
 ```
+
+## Python API
+
+```python
+from gguf_radar import sanitize_gguf_file
+from gguf_radar.hf_scanner import scan_local_gguf
+
+result = scan_local_gguf("model.gguf")
+print(result.verdict)          # CLEAN, SUSPICIOUS, MALICIOUS or ERROR
+for finding in result.template_findings:
+    print(finding.severity, finding.category, finding.description)
+
+if result.verdict != "CLEAN":
+    report = sanitize_gguf_file("model.gguf", "model.clean.gguf", strip_template=True)
+    print(report.eof_overlay_bytes_removed)
+```
+
+## YARA rules
+
+[`rules/gguf_supply_chain_threats.yar`](rules/gguf_supply_chain_threats.yar) contains rules for the samples and templates described in the blog post: the recovered Windows implant, templates that unpack data from the end of a GGUF file, agent-hijacking templates and Python template-injection gadgets.
+
+## Limitations
+
+GGUF Radar is a static scanner. It does not run the model or the template, so it cannot see what a template does at runtime beyond what its syntax tree shows. The template checks are pattern-based: a template written to avoid them can pass, and a harmless template can trip one. Treat `SUSPICIOUS` as a reason to look, not as proof.
+
+The zero-scale block check needs the whole file and runs only on local scans. A zero scale can also be a normal rounding result for blocks of very small weights, while GGUF Radar currently reports any data in such a block as `MALICIOUS`. A verdict that rests on this check alone deserves a closer look. `sanitize` clears those bytes either way, which does not change the weights.
+
+## Contributing and security
+
+Bug reports, false positives and false negatives are welcome as [issues](https://github.com/Root0ne/gguf-radar/issues/new/choose). See [`CONTRIBUTING.md`](CONTRIBUTING.md) before opening a pull request. Please report vulnerabilities in GGUF Radar itself privately, as described in [`SECURITY.md`](SECURITY.md).
+
+Changes are listed in [`CHANGELOG.md`](CHANGELOG.md). If you use GGUF Radar in research, [`CITATION.cff`](CITATION.cff) has the citation details.
 
 ## License
 

@@ -195,7 +195,7 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
         print(f"  Chat template action:       {res.template_action}")
-        print(f"  Zero weight distortion:     exact (max |dW| = 0.0)")
+        print("  Zero weight distortion:     exact (max |dW| = 0.0)")
     return 0
 
 

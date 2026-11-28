@@ -23,11 +23,11 @@ from typing import Any
 import numpy as np
 
 from .parser import (
-    GGMLQuantType,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
-    GGUFValueType,
     SCALAR_FORMATS,
+    GGMLQuantType,
+    GGUFValueType,
     align_offset,
     parse_gguf_stream,
 )
@@ -201,7 +201,7 @@ def sanitize_gguf_file(
         header_buf.extend(struct.pack("<IQQ", 3, len(rep.tensors), len(clean_kvs)))
         for k, vt, val, et in clean_kvs:
             header_buf.extend(_pack_kv(k, vt, val, et))
-        for te, nrel in zip(rep.tensors, new_rel_offsets):
+        for te, nrel in zip(rep.tensors, new_rel_offsets, strict=True):
             header_buf.extend(_pack_tensor_info(te.name, te.dims, te.ggml_type, nrel))
 
         data_start = align_offset(len(header_buf), GGUF_DEFAULT_ALIGNMENT)
@@ -213,7 +213,7 @@ def sanitize_gguf_file(
         with out_p.open("wb") as f_out:
             f_out.write(header_buf)
             cur_written = 0
-            for te, nrel in zip(rep.tensors, new_rel_offsets):
+            for te, nrel in zip(rep.tensors, new_rel_offsets, strict=True):
                 if nrel > cur_written:
                     f_out.write(b"\x00" * (nrel - cur_written))
                     cur_written = nrel
@@ -299,7 +299,7 @@ def build_test_gguf(
     buf.extend(struct.pack("<IQQ", 3, len(tensors_meta), len(kvs)))
     for k, vt, v in kvs:
         buf.extend(_pack_kv(k, vt, v))
-    for (tname, dims, gtype, _), roff in zip(tensors_meta, rel_offsets):
+    for (tname, dims, gtype, _), roff in zip(tensors_meta, rel_offsets, strict=True):
         buf.extend(_pack_tensor_info(tname, dims, gtype, roff))
 
     hdr_end = len(buf)
@@ -312,7 +312,7 @@ def build_test_gguf(
             buf.extend(b"\x00" * gap_len)
 
     written = 0
-    for (_, _, _, raw_b), roff in zip(tensors_meta, rel_offsets):
+    for (_, _, _, raw_b), roff in zip(tensors_meta, rel_offsets, strict=True):
         if roff > written:
             buf.extend(b"\x00" * (roff - written))
             written = roff

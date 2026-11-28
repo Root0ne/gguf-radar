@@ -1,0 +1,40 @@
+name: False positive or false negative
+description: A clean model was flagged, or a malicious one was missed.
+labels: [detection]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Type
+      options:
+        - False positive (clean model flagged)
+        - False negative (malicious model missed)
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Model
+      description: Hugging Face repository or file link, if the model is public.
+  - type: input
+    id: sha256
+    attributes:
+      label: SHA-256 of the file
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: GGUF Radar output
+      description: Output of `gguf-radar scan` for the file, or the relevant part of the JSON report.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why you think the verdict is wrong
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach malware samples or paste payloads into this issue. A hash, a public link and the scanner output are enough to start.
