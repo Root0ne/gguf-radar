@@ -5,7 +5,7 @@ abstract: "GGUF Radar checks LLM model files for hidden malware and poisoned cha
 type: software
 authors:
   - alias: Root0ne
-version: 0.1.1
+version: 0.1.2
 date-released: 2026-11-28
 license: MIT
 repository-code: "https://github.com/Root0ne/gguf-radar"

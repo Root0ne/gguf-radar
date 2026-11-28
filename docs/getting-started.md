@@ -11,7 +11,7 @@ pip install git+https://github.com/Root0ne/gguf-radar
 To install a specific release, add its tag to the address:
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar@v0.1.1
+pip install git+https://github.com/Root0ne/gguf-radar@v0.1.2
 ```
 
 Check that the installation worked:

@@ -32,7 +32,7 @@ from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.1.1"
+USER_AGENT = "gguf-radar/0.1.2"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
@@ -251,7 +251,7 @@ def _combine_verdicts(verdicts: list[str]) -> str:
     return max(verdicts, key=lambda v: order.get(v, 0))
 
 
-def scan_local_gguf(path: str | Path, max_dead_block_tensors: int = 128) -> FileScanResult:
+def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None) -> FileScanResult:
     """Scans a single local `.gguf` file without executing any template or payload."""
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local")

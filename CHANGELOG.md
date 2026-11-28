@@ -4,8 +4,26 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-11-28
+
+### Added
+
+- Zero-scale blocks are now checked and cleaned in `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q5_K` and `Q6_K` tensors, as well as in `Q8_0` and `Q4_K` tensors. File signatures and readable text are looked for in all of them. The flatness test is used for `Q2_K`, `Q3_K`, `Q4_0` and `Q6_K`, where real quantizer output was measured to be clearly apart from random bytes. It is not used for `Q5_K` and `Q5_0`, where it was not.
+- In `Q2_K`, `Q4_K` and `Q5_K`, a block with a zero `d` and a non-zero `dmin` is now counted, checked and cleaned. Its values are unused, and in a test model with very small weights most of the affected `Q4_K` blocks were of this kind.
+
+### Changed
+
+- All tensors are scanned for zero-scale bytes. Before, the scan stopped after 128 tensors, so data in a later tensor was not seen. `scan_local_gguf` and `scan_dead_blocks` still accept a limit.
+- Tensors are read in pieces of 64 MiB, in the scan and in `sanitize`, so a tensor of several gigabytes no longer has to fit into memory. A program header or readable text that crosses the border between two pieces is still found, and the report does not depend on the size of the pieces.
+- A scale stored as negative zero is a finding only in `Q8_0` and `Q4_K`. The quantizers of `Q4_0`, `Q5_0`, `Q3_K` and `Q6_K` write negative zero themselves, so it counts there as an ordinary zero scale.
+- A scan of a local file now reads the whole file, so it takes about as long as reading the file once. Before, most of the weights were skipped.
+- Readable text in zero-scale bytes is reported only when it fills at least 128 bytes in consecutive blocks, uses at least 16 different characters and contains spaces or line breaks in the way that text does. [How the checks work](docs/how-it-works.md#zero-scale-blocks) lists the conditions. Text with few or no spaces, such as Base64 data, is no longer reported as text, except in a `Q8_0` block that the quantizer cannot have written.
+- A tensor with more `MZ` markers than the scan can follow is reported as holding an excessive number of Windows program markers.
+- `sanitize` no longer scans the zero-scale blocks of the input a second time. It reads each tensor once.
+
 ### Fixed
 
+- A clean `Q4_K` model is no longer reported as `MALICIOUS` because its leftover bytes look like text. This happened in 0.1.1 with a real quantizer run on a tensor that held a tight group of very small positive weights and a few larger ones.
 - A Windows program hidden in zero-scale bytes is now found even when many `MZ` byte pairs that are not programs come before it.
 
 ## [0.1.1] - 2026-11-28
@@ -37,6 +55,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Root0ne/gguf-radar/releases/tag/v0.1.0
