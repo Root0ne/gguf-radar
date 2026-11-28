@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gguf-radar"
-version = "0.1.2"
+version = "0.1.3"
 description = "Checks LLM model files for hidden malware and poisoned chat templates without running them, and builds clean copies of GGUF files."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-29
+
 ### Added
 
 - The `compare-template` command compares the chat template of a GGUF file or of a Hugging Face repository with the template of the original model, without depending on attack patterns. The original model must be named with `--base`, because the metadata of a file cannot vouch for itself. It reports `IDENTICAL`, `OLDER` or `DIFFERENT`, prints a diff and the findings of the template check for both sides, and exits with 0, 2 or 1. `OLDER` means that the template equals an earlier revision of the base. The command reads every GGUF file of a repository, repeats failed requests and writes control characters of the model file in a visible form. [Comparing a chat template with the original model](docs/comparing-templates.md) describes it.
@@ -74,7 +76,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Root0ne/gguf-radar/releases/tag/v0.1.0
