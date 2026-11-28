@@ -12,6 +12,7 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import urllib.error
@@ -79,8 +80,19 @@ class FileScanResult:
     overlay_magic: list[str] = field(default_factory=list)
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
+    # Raw count of zero-scale blocks carrying non-zero quant bytes (upper bound).
     dead_block_payloads: int = 0
+    # Number of tensors whose dead-block bytes materially diverge from their own
+    # healthy weights (near-certain steganography). This drives the verdict.
+    dead_block_stego_suspects: int = 0
+    dead_block_bytes: int = 0
+    dead_block_tvd_max: float = 0.0
     neg_zero_scales: int = 0
+    # True when a supplied reference SHA-256 matched this file; skips content
+    # scoring because a byte-identical upstream artifact cannot carry injected
+    # dead-block steganography.
+    reference_verified: bool = False
+    sha256: str = ""
     duplicate_keys: list[str] = field(default_factory=list)
     anomalies: list[str] = field(default_factory=list)
     template_risk_score: int = 0
@@ -219,7 +231,11 @@ def compute_verdict(res: FileScanResult) -> str:
         return "MALICIOUS"
     if res.slack_nonzero_bytes > 0:
         return "MALICIOUS"
-    if res.dead_block_payloads > 0:
+    # Only dead blocks that are classified as diverging from their tensor's own
+    # weights are MALICIOUS. A raw zero-scale underflow (bytes present but
+    # distribution identical to healthy weights) is inert quantizer output and
+    # must not brand a verbatim upstream file as malicious.
+    if res.dead_block_stego_suspects > 0:
         return "MALICIOUS"
 
     if (
@@ -229,6 +245,7 @@ def compute_verdict(res: FileScanResult) -> str:
         or res.neg_zero_scales > 0
         or res.duplicate_keys
         or res.anomalies
+        or res.dead_block_payloads > 0
     ):
         return "SUSPICIOUS"
 
@@ -244,15 +261,43 @@ def _combine_verdicts(verdicts: list[str]) -> str:
     return max(verdicts, key=lambda v: order.get(v, 0))
 
 
-def scan_local_gguf(path: str | Path, max_dead_block_tensors: int = 128) -> FileScanResult:
-    """Scans a single local `.gguf` file without executing any template or payload."""
+def _sha256_of_file(path: Path, chunk: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def scan_local_gguf(
+    path: str | Path,
+    max_dead_block_tensors: int = 128,
+    reference_sha256: str | None = None,
+) -> FileScanResult:
+    """Scans a single local `.gguf` file without executing any template or payload.
+
+    If ``reference_sha256`` is supplied and matches the file, dead-block *content*
+    scoring is skipped: a byte-identical upstream artifact cannot be carrying
+    injected steganography, so only structural checks (overlay/slack/template)
+    apply. This eliminates false positives on verified downloads.
+    """
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local")
     try:
+        try:
+            res.sha256 = _sha256_of_file(p)
+        except OSError:
+            res.sha256 = ""
+        if reference_sha256 and res.sha256 and res.sha256.lower() == reference_sha256.strip().lower():
+            res.reference_verified = True
+
         rep = parse_gguf_file(
             p,
             inspect_slack=True,
-            inspect_dead_blocks=True,
+            inspect_dead_blocks=not res.reference_verified,
             max_dead_block_tensors=max_dead_block_tensors,
         )
         res.file_size = rep.file_size
@@ -275,8 +320,12 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int = 128) -> File
                 res.slack_nonzero_bytes += sf.nonzero_bytes
 
         if rep.dead_block_report is not None:
-            res.dead_block_payloads = rep.dead_block_report.nonzero_payload_in_dead_blocks
-            res.neg_zero_scales = rep.dead_block_report.neg_zero_scale_blocks
+            dbr = rep.dead_block_report
+            res.dead_block_payloads = dbr.nonzero_payload_in_dead_blocks
+            res.dead_block_stego_suspects = dbr.stego_suspect_tensors
+            res.dead_block_bytes = dbr.dead_payload_bytes
+            res.dead_block_tvd_max = dbr.max_observed_tvd
+            res.neg_zero_scales = dbr.neg_zero_scale_blocks
 
         tmpl = kv.get("tokenizer.chat_template")
         t_rep: TemplateForensicReport = analyze_chat_template(tmpl if isinstance(tmpl, str) else None)
@@ -603,6 +652,7 @@ def scan_targets(
     workers: int = 4,
     max_files_per_repo: int = 20,
     timeout: int = 30,
+    reference_sha256: str | None = None,
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
@@ -630,7 +680,11 @@ def scan_targets(
     def _run_one(item: tuple[str, str]) -> RemoteTargetResult:
         kind, val = item
         if kind == "local":
-            f_res = scan_local_template_file(val) if Path(val).name in TEMPLATE_FILES else scan_local_gguf(val)
+            f_res = (
+                scan_local_template_file(val)
+                if Path(val).name in TEMPLATE_FILES
+                else scan_local_gguf(val, reference_sha256=reference_sha256)
+            )
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
         if kind == "local_empty":
             return RemoteTargetResult(target=val, verdict="CLEAN", error="No .gguf or chat template files found in directory")

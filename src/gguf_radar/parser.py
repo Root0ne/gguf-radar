@@ -216,7 +216,23 @@ class DeadBlockStegoReport:
     total_blocks_scanned: int = 0
     zero_scale_blocks: int = 0
     neg_zero_scale_blocks: int = 0
+    # Raw count of zero-scale blocks that still carry non-zero quant bytes. This
+    # is an *upper bound* on concealed data, not a verdict: a regular quantizer
+    # can legitimately emit non-zero quant bytes next to a scale that underflowed
+    # to zero. Use ``stego_suspect_tensors`` for the classified judgement.
     nonzero_payload_in_dead_blocks: int = 0
+    dead_payload_bytes: int = 0
+    # Number of tensors whose dead-block byte distribution materially diverges
+    # from the same tensor's healthy (non-dead) blocks, and/or looks like text or
+    # packed data. Only these are treated as near-certain steganography.
+    stego_suspect_tensors: int = 0
+    # Names of stego-suspect tensors, for callers that only need the set.
+    stego_suspect_names: list[str] = field(default_factory=list)
+    suspect_tvd: dict[str, float] = field(default_factory=dict)
+    # Highest TVD (dead vs healthy byte histogram) measured across all tensors
+    # that had enough data to classify, suspect or not. This is the evidence
+    # value that justifies (or rules out) a stego verdict.
+    max_observed_tvd: float = 0.0
     suspicious_tensors: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -569,10 +585,19 @@ def parse_gguf_stream(
     dead_report: DeadBlockStegoReport | None = None
     if inspect_dead_blocks and not is_partial_buffer and tensor_dir_complete:
         dead_report = scan_dead_blocks(reader, tensors, max_tensors=max_dead_block_tensors)
-        if dead_report.nonzero_payload_in_dead_blocks > 0:
+        if dead_report.stego_suspect_tensors > 0:
             anomalies.append(
-                f"Dead-block steganography detected: {dead_report.nonzero_payload_in_dead_blocks} "
-                f"zero-scale block(s) carry non-zero hidden payload bytes"
+                f"Dead-block steganography detected: {dead_report.stego_suspect_tensors} tensor(s) "
+                f"carry zero-scale blocks whose byte distribution diverges from their weights "
+                f"({dead_report.nonzero_payload_in_dead_blocks} raw dead block(s), "
+                f"{dead_report.dead_payload_bytes} hidden byte(s))"
+            )
+        elif dead_report.nonzero_payload_in_dead_blocks > 0:
+            anomalies.append(
+                f"Dead-block bytes present but not stego-classified: "
+                f"{dead_report.nonzero_payload_in_dead_blocks} zero-scale block(s) carry non-zero "
+                f"quant bytes whose distribution matches this tensor's healthy weights "
+                f"(typical quantizer zero-scale underflow; mathematically inert)"
             )
         if dead_report.neg_zero_scale_blocks > 0:
             anomalies.append(
@@ -606,7 +631,17 @@ def parse_gguf_stream(
 def scan_dead_blocks(
     reader: _SafeReader, tensors: list[TensorEntry], max_tensors: int = 64
 ) -> DeadBlockStegoReport:
-    """Scans Q8_0 and Q4_K tensors for zero-scale dead-block steganography and 0x8000 scales."""
+    """Scans Q8_0 and Q4_K tensors for zero-scale dead-block steganography and 0x8000 scales.
+
+    A zero scale with non-zero quant bytes is *not* by itself evidence of
+    concealment. Quantizers routinely write non-zero quant bytes next to a scale
+    that underflowed to zero (e.g. requantized tiles), and those bytes are
+    mathematically inert because the dequantizer multiplies by the zero scale.
+    To avoid branding verbatim upstream weights as malicious we compare the
+    dead-block byte distribution against the same tensor's healthy blocks and
+    only raise a stego-suspect flag when the two materially diverge (or the dead
+    bytes look like text / packed data). See `_classify_dead_payload`.
+    """
     rep = DeadBlockStegoReport()
     candidates = [t for t in tensors if t.ggml_type in (GGMLQuantType.Q8_0, GGMLQuantType.Q4_K)]
     for te in candidates[:max_tensors]:
@@ -616,21 +651,27 @@ def scan_dead_blocks(
         reader.seek(te.abs_offset)
         raw = reader.read_exact(te.byte_size)
         if te.ggml_type == GGMLQuantType.Q8_0:
+            if len(raw) % 34 != 0:
+                continue
             blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
             scales_u16 = blocks[:, 0].astype(np.uint16) | (blocks[:, 1].astype(np.uint16) << 8)
-            qs_nonzero = np.any(blocks[:, 2:] != 0, axis=1)
+            quant_i8 = blocks[:, 2:].view(np.int8)
+            qs_nonzero = np.any(quant_i8 != 0, axis=1)
             is_pos_zero = scales_u16 == 0x0000
             is_neg_zero = scales_u16 == 0x8000
             is_zero = is_pos_zero | is_neg_zero
-            dead_payload = is_zero & qs_nonzero
         else:
+            if len(raw) % 144 != 0:
+                continue
             blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 144)
             d_u16 = blocks[:, 0].astype(np.uint16) | (blocks[:, 1].astype(np.uint16) << 8)
             dmin_u16 = blocks[:, 2].astype(np.uint16) | (blocks[:, 3].astype(np.uint16) << 8)
+            # Q4_K packs nibbles; treat raw bytes as the payload sample.
+            quant_i8 = blocks[:, 4:].view(np.int8)
+            qs_nonzero = np.any(blocks[:, 4:] != 0, axis=1)
             is_neg_zero = (d_u16 == 0x8000) | (dmin_u16 == 0x8000)
             is_zero = ((d_u16 & 0x7FFF) == 0) & ((dmin_u16 & 0x7FFF) == 0)
-            qs_nonzero = np.any(blocks[:, 4:] != 0, axis=1)
-            dead_payload = is_zero & qs_nonzero
+        dead_payload = is_zero & qs_nonzero
 
         n_blks = int(blocks.shape[0])
         n_zero = int(np.sum(is_zero))
@@ -641,6 +682,27 @@ def scan_dead_blocks(
         rep.zero_scale_blocks += n_zero
         rep.neg_zero_scale_blocks += n_neg_zero
         rep.nonzero_payload_in_dead_blocks += n_dead_payload
+
+        tvd = 0.0
+        ascii_pct = 0.0
+        suspect = False
+        payload_bytes = 0
+        if n_dead_payload > 0:
+            dead_vals = quant_i8[dead_payload].ravel()
+            healthy_mask = (~is_zero) & qs_nonzero
+            healthy_vals = quant_i8[healthy_mask].ravel()
+            payload_bytes = int(dead_vals.size)
+            rep.dead_payload_bytes += payload_bytes
+            verdict = _classify_dead_payload(dead_vals, healthy_vals)
+            tvd = verdict["tvd"]
+            ascii_pct = verdict["ascii_pct"]
+            suspect = verdict["suspect"]
+            rep.max_observed_tvd = max(rep.max_observed_tvd, tvd)
+            if suspect:
+                rep.stego_suspect_tensors += 1
+                rep.stego_suspect_names.append(te.name)
+                rep.suspect_tvd[te.name] = round(tvd, 4)
+
         if n_dead_payload > 0 or n_neg_zero > 0:
             rep.suspicious_tensors.append(
                 {
@@ -650,9 +712,66 @@ def scan_dead_blocks(
                     "zero_scale_blocks": n_zero,
                     "neg_zero_scale_blocks": n_neg_zero,
                     "dead_payload_blocks": n_dead_payload,
+                    "dead_payload_bytes": payload_bytes,
+                    "tvd_vs_healthy": round(tvd, 4),
+                    "ascii_pct": round(ascii_pct, 4),
+                    "stego_suspect": suspect,
                 }
             )
     return rep
+
+
+# A dead-block sample must carry at least this many non-zero bytes before we
+# bother classifying it; tiny underflows are treated as quantizer noise.
+_DEAD_PAYLOAD_MIN_BYTES = 256
+# Both the dead and healthy samples must exceed this before the total-variation
+# distance is considered meaningful. Below it, sampling noise alone can push TVD
+# well above threshold for two draws from the *same* distribution.
+_MIN_HIST_BYTES = 2048
+# Total-variation distance above which the dead-block byte histogram is
+# considered materially different from the tensor's healthy weights.
+_DEAD_BLOCK_TVD_THRESHOLD = 0.30
+# Fraction of dead-block bytes in printable-ASCII range that indicates text.
+_DEAD_BLOCK_ASCII_THRESHOLD = 0.50
+
+
+def _byte_histogram(vals: np.ndarray) -> np.ndarray:
+    hist = np.bincount(vals.astype(np.int64) + 128, minlength=256).astype(np.float64)
+    total = hist.sum()
+    return hist / total if total else hist
+
+
+def _classify_dead_payload(dead_vals: np.ndarray, healthy_vals: np.ndarray) -> dict[str, Any]:
+    """Classify non-zero bytes carried inside zero-scale blocks.
+
+    Returns ``suspect`` True only when there is *material* evidence of hidden
+    data beyond a benign zero-scale underflow: enough bytes, and either a byte
+    distribution that clearly diverges from the tensor's own healthy weights, a
+    strongly text-like byte mix, or a saturated/constant fill (packed payload).
+    """
+    n = int(dead_vals.size)
+    if n == 0:
+        return {"suspect": False, "tvd": 0.0, "ascii_pct": 0.0}
+    ascii_pct = float(np.mean((dead_vals >= 32) & (dead_vals < 127)))
+    if n < _DEAD_PAYLOAD_MIN_BYTES:
+        return {"suspect": False, "tvd": 0.0, "ascii_pct": ascii_pct}
+
+    # Only trust the histogram divergence once both samples are large enough that
+    # sampling noise cannot masquerade as a distribution difference.
+    tvd = 0.0
+    if healthy_vals.size >= _MIN_HIST_BYTES and n >= _MIN_HIST_BYTES:
+        tvd = float(0.5 * np.abs(_byte_histogram(dead_vals) - _byte_histogram(healthy_vals)).sum())
+
+    saturated = float(np.mean(np.abs(dead_vals.astype(np.int16)) >= 127))
+    # Near-perfectly text-like: a classic marker/script payload.
+    text_like = ascii_pct >= _DEAD_BLOCK_ASCII_THRESHOLD
+    # Distribution clearly unlike real weights.
+    diverged = tvd >= _DEAD_BLOCK_TVD_THRESHOLD
+    # Packed/constant fill: almost every byte pinned at the extremes.
+    packed = saturated >= 0.90 and ascii_pct < 0.10
+
+    suspect = bool(text_like or diverged or packed)
+    return {"suspect": suspect, "tvd": tvd, "ascii_pct": ascii_pct}
 
 
 def parse_gguf_file(

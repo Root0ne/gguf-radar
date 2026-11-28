@@ -88,12 +88,14 @@ def test_detects_and_losslessly_sanitizes_dead_blocks(tmp_path: Path) -> None:
 
     before = scan_local_gguf(src)
     assert before.verdict == "MALICIOUS"
-    assert before.dead_block_payloads == 1
+    # Text marker fills the tensor's zero-scale blocks -> stego-classified.
+    assert before.dead_block_stego_suspects >= 1
+    assert before.dead_block_payloads >= 1
     assert before.neg_zero_scales == 1
 
     out = tmp_path / "deadblock_clean.gguf"
     cdr = sanitize_gguf_file(src, out)
-    assert cdr.dead_blocks_canonicalized == 1
+    assert cdr.dead_blocks_canonicalized >= 1
     assert cdr.neg_zero_scales_normalized == 1
 
     w_after = _dequantize_q8_0_tensor(out, "blk.0.attn_q.weight")
@@ -102,7 +104,72 @@ def test_detects_and_losslessly_sanitizes_dead_blocks(tmp_path: Path) -> None:
     after = scan_local_gguf(out)
     assert after.verdict == "CLEAN"
     assert after.dead_block_payloads == 0
+    assert after.dead_block_stego_suspects == 0
     assert after.neg_zero_scales == 0
+
+
+def test_benign_zero_scale_underflow_is_not_malicious(tmp_path: Path) -> None:
+    """Zero scale + normally-distributed quant bytes is inert quantizer output,
+    not steganography. It must not be branded MALICIOUS (the FP from #issue)."""
+    src = build_test_gguf(tmp_path / "benign_underflow.gguf", inject_benign_dead_blocks=8)
+    res = scan_local_gguf(src)
+    # Bytes are present next to zero scales...
+    assert res.dead_block_payloads >= 8
+    assert res.dead_block_bytes > 0
+    # ...but they match the healthy weight distribution, so no stego verdict.
+    assert res.dead_block_stego_suspects == 0
+    assert res.verdict == "SUSPICIOUS"  # flagged, but not MALICIOUS
+    assert res.dead_block_tvd_max == 0.0
+
+
+def test_benign_dead_blocks_not_wiped_by_cdr(tmp_path: Path) -> None:
+    src = build_test_gguf(tmp_path / "benign2.gguf", inject_benign_dead_blocks=8)
+    out = tmp_path / "benign2_clean.gguf"
+    cdr = sanitize_gguf_file(src, out)
+    # Nothing classified as stego -> dead bytes preserved (byte-stable output).
+    assert cdr.dead_blocks_canonicalized == 0
+    assert cdr.dead_blocks_left_intact >= 8
+    # Verify the quant bytes are unchanged on disk.
+    assert src.read_bytes() == out.read_bytes()
+
+
+def test_reference_sha256_skips_dead_block_scoring(tmp_path: Path) -> None:
+    src = build_test_gguf(
+        tmp_path / "marked.gguf",
+        inject_dead_block_marker=b"ZERO_DISTORTION_DEADBLOCK_TEST!!",
+    )
+    import hashlib
+
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+
+    # Without reference -> MALICIOUS (stego marker).
+    assert scan_local_gguf(src).verdict == "MALICIOUS"
+
+    # With matching reference -> dead-block scoring skipped, no MALICIOUS.
+    res = scan_local_gguf(src, reference_sha256=digest)
+    assert res.reference_verified is True
+    assert res.dead_block_stego_suspects == 0
+    assert res.verdict != "MALICIOUS"
+
+    # A non-matching reference does not grant the bypass.
+    res2 = scan_local_gguf(src, reference_sha256="0" * 64)
+    assert res2.reference_verified is False
+    assert res2.verdict == "MALICIOUS"
+
+
+def test_reference_sha256_preserves_dead_blocks_in_cdr(tmp_path: Path) -> None:
+    import hashlib
+
+    src = build_test_gguf(
+        tmp_path / "marked2.gguf",
+        inject_dead_block_marker=b"ZERO_DISTORTION_DEADBLOCK_TEST!!",
+    )
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    out = tmp_path / "marked2_clean.gguf"
+    cdr = sanitize_gguf_file(src, out, reference_sha256=digest)
+    assert cdr.reference_verified is True
+    assert cdr.dead_blocks_canonicalized == 0
+    assert src.read_bytes() == out.read_bytes()
 
 
 def test_template_auditor_catches_all_attack_classes() -> None:

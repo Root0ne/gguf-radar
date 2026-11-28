@@ -13,6 +13,7 @@ network weights (`max |W - W'| == 0.0`):
 
 from __future__ import annotations
 
+import hashlib
 import io
 import struct
 import zipfile
@@ -48,6 +49,8 @@ class CDRSanitizationResult:
     neg_zero_scales_normalized: int
     template_action: str
     tensor_sha256_preserved: bool
+    dead_blocks_left_intact: int = 0
+    reference_verified: bool = False
 
 
 def _pack_string(s: str) -> bytes:
@@ -89,8 +92,17 @@ def _pack_tensor_info(name: str, dims: tuple[int, ...], ggml_type: int, rel_offs
     return bytes(buf)
 
 
-def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, int]:
-    """Zeroes unused payload bytes inside zero-scale blocks and normalizes -0.0 scales to +0.0."""
+def canonicalize_tensor_bytes(
+    raw: bytes, ggml_type: int, zero_dead_blocks: bool = True
+) -> tuple[bytes, int, int]:
+    """Normalizes -0.0 scales to +0.0 and optionally zeroes dead-block payload bytes.
+
+    ``zero_dead_blocks=False`` preserves the non-zero quant bytes that sit next to
+    a zero scale. Those bytes are inert (the dequantizer multiplies by the zero
+    scale) and are routinely produced by legitimate requantization, so wiping
+    them is only warranted when they are classified as steganographic. This keeps
+    the CDR output byte-comparable to verified upstream artifacts.
+    """
     if ggml_type == GGMLQuantType.Q8_0:
         arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, 34)
         scales_u16 = arr[:, 0].astype(np.uint16) | (arr[:, 1].astype(np.uint16) << 8)
@@ -103,9 +115,9 @@ def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, i
         if n_neg > 0:
             arr[neg_zero_mask, 0] = 0
             arr[neg_zero_mask, 1] = 0
-        if n_dead > 0:
+        if n_dead > 0 and zero_dead_blocks:
             arr[zero_mask, 2:] = 0
-        return arr.tobytes(), n_dead, n_neg
+        return arr.tobytes(), (n_dead if zero_dead_blocks else 0), n_neg
 
     if ggml_type == GGMLQuantType.Q4_K:
         arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, 144)
@@ -129,12 +141,34 @@ def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, i
     return raw, 0, 0
 
 
+def _count_dead_blocks(raw: bytes, ggml_type: int) -> int:
+    """Counts zero-scale blocks that still carry non-zero quant bytes (no mutation)."""
+    if ggml_type == GGMLQuantType.Q8_0:
+        if len(raw) % 34 != 0:
+            return 0
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
+        scales = arr[:, 0].astype(np.uint16) | (arr[:, 1].astype(np.uint16) << 8)
+        zero = (scales & 0x7FFF) == 0
+        return int(np.sum(zero & np.any(arr[:, 2:] != 0, axis=1)))
+    if ggml_type == GGMLQuantType.Q4_K:
+        if len(raw) % 144 != 0:
+            return 0
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 144)
+        d = arr[:, 0].astype(np.uint16) | (arr[:, 1].astype(np.uint16) << 8)
+        dmin = arr[:, 2].astype(np.uint16) | (arr[:, 3].astype(np.uint16) << 8)
+        zero = ((d & 0x7FFF) == 0) & ((dmin & 0x7FFF) == 0)
+        return int(np.sum(zero & np.any(arr[:, 4:] != 0, axis=1)))
+    return 0
+
+
 def sanitize_gguf_file(
     input_path: str | Path,
     output_path: str | Path,
     keep_first_on_duplicate: bool = True,
     replace_template: str | None = None,
     strip_template: bool = False,
+    canonicalize_dead_blocks: bool = True,
+    reference_sha256: str | None = None,
 ) -> CDRSanitizationResult:
     """Performs lossless Content Disarm & Reconstruction (CDR) on a local GGUF file."""
     in_p = Path(input_path)
@@ -142,6 +176,14 @@ def sanitize_gguf_file(
     if in_p.resolve() == out_p.resolve():
         raise ValueError("Output path must differ from input path to prevent in-place corruption.")
     in_size = in_p.stat().st_size
+
+    reference_verified = False
+    if reference_sha256:
+        h = hashlib.sha256()
+        with in_p.open("rb") as f_hash:
+            for block in iter(lambda: f_hash.read(8 * 1024 * 1024), b""):
+                h.update(block)
+        reference_verified = h.hexdigest().lower() == reference_sha256.strip().lower()
 
     with in_p.open("rb") as f_in:
         rep = parse_gguf_stream(
@@ -207,7 +249,19 @@ def sanitize_gguf_file(
         data_start = align_offset(len(header_buf), GGUF_DEFAULT_ALIGNMENT)
         header_buf.extend(b"\x00" * (data_start - len(header_buf)))
 
+        # Dead-block wiping is driven by classification, not by raw counts.
+        # - A verified upstream artifact is never wiped (it cannot carry injected
+        #   stego, and wiping would break hash comparability with HF).
+        # - Otherwise only tensors whose dead-block bytes were classified as
+        #   steganographic are wiped. Inert zero-scale underflow bytes (the normal
+        #   quantizer artifact) are preserved so benign files stay byte-stable.
+        # - `canonicalize_dead_blocks=False` disables dead-block wiping entirely.
+        stego_suspect = set()
+        if rep.dead_block_report is not None and canonicalize_dead_blocks and not reference_verified:
+            stego_suspect = set(rep.dead_block_report.stego_suspect_names)
+
         total_dead_fixed = 0
+        total_dead_intact = 0
         total_neg_zero_fixed = 0
         out_p.parent.mkdir(parents=True, exist_ok=True)
         with out_p.open("wb") as f_out:
@@ -219,8 +273,19 @@ def sanitize_gguf_file(
                     cur_written = nrel
                 f_in.seek(te.abs_offset)
                 raw_t = f_in.read(te.byte_size)
-                clean_t, nd, nn = canonicalize_tensor_bytes(raw_t, te.ggml_type)
+                if reference_verified:
+                    # Preserve every tensor byte so the output stays comparable to
+                    # the verified upstream artifact (no dead-block or -0.0 edits).
+                    f_out.write(raw_t)
+                    cur_written += len(raw_t)
+                    continue
+                wipe_this = te.name in stego_suspect
+                clean_t, nd, nn = canonicalize_tensor_bytes(raw_t, te.ggml_type, wipe_this)
                 total_dead_fixed += nd
+                if not wipe_this:
+                    total_dead_intact += (
+                        _count_dead_blocks(raw_t, te.ggml_type) if canonicalize_dead_blocks else 0
+                    )
                 total_neg_zero_fixed += nn
                 f_out.write(clean_t)
                 cur_written += len(clean_t)
@@ -243,6 +308,8 @@ def sanitize_gguf_file(
         neg_zero_scales_normalized=total_neg_zero_fixed,
         template_action=template_action,
         tensor_sha256_preserved=(total_dead_fixed == 0 and total_neg_zero_fixed == 0),
+        dead_blocks_left_intact=total_dead_intact,
+        reference_verified=reference_verified,
     )
 
 
@@ -253,9 +320,19 @@ def build_test_gguf(
     slack_fill_bytes: bytes | None = None,
     trailing_overlay_bytes: bytes | None = None,
     inject_dead_block_marker: bytes | None = None,
+    inject_benign_dead_blocks: int = 0,
+    n_blocks: int = 16,
     rng_seed: int = 42,
 ) -> Path:
-    """Builds a compact valid GGUF v3 fixture for unit tests and scanner validation."""
+    """Builds a compact valid GGUF v3 fixture for unit tests and scanner validation.
+
+    Dead-block fixtures:
+    - ``inject_dead_block_marker`` fills a tensor's zero-scale blocks with a repeated
+      text marker (classic steganography: text-like bytes with a zero scale).
+    - ``inject_benign_dead_blocks`` zeroes the scale of N blocks while leaving their
+      quant bytes drawn from the normal weight distribution (benign quantizer
+      underflow, *not* stego).
+    """
     rng = np.random.default_rng(rng_seed)
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", int(GGUFValueType.STRING), "llama"),
@@ -265,7 +342,6 @@ def build_test_gguf(
     if alignment != GGUF_DEFAULT_ALIGNMENT:
         kvs.append(("general.alignment", int(GGUFValueType.UINT32), alignment))
 
-    n_blocks = 16
     q8_bytes_list: list[bytes] = []
     for t_i in range(2):
         blks = np.zeros((n_blocks, 34), dtype=np.uint8)
@@ -274,12 +350,23 @@ def build_test_gguf(
         blks[:, 2:] = rng.integers(-120, 121, size=(n_blocks, 32), dtype=np.int8).view(np.uint8)
 
         if inject_dead_block_marker and t_i == 0:
-            blks[0, 0:2] = 0
-            marker_padded = inject_dead_block_marker[:32].ljust(32, b"\x00")
-            blks[0, 2:] = np.frombuffer(marker_padded, dtype=np.uint8)
-            blks[1, 0] = 0x00
-            blks[1, 1] = 0x80  # IEEE-754 binary16 -0.0 = 0x8000
-            blks[1, 2:] = 0
+            # Fill every block of this tensor with the repeated text marker under a
+            # zero scale -> classic stego signature (many blocks, 100% text-like).
+            repeats = (n_blocks * 32) // len(inject_dead_block_marker) + 1
+            marker = (inject_dead_block_marker * repeats)[: n_blocks * 32]
+            blks[:, 0:2] = 0
+            blks[:, 2:] = np.frombuffer(marker, dtype=np.uint8).reshape(n_blocks, 32)
+            # One block carries an IEEE-754 binary16 -0.0 (0x8000) scale, zero payload.
+            blks[0, 0] = 0x00
+            blks[0, 1] = 0x80
+            blks[0, 2:] = 0
+
+        if inject_benign_dead_blocks and t_i == 0:
+            # Zero the scale but keep the normally-distributed quant bytes: inert,
+            # benign zero-scale underflow that must NOT be flagged as stego.
+            k = min(inject_benign_dead_blocks, n_blocks)
+            blks[:k, 0:2] = 0
+
         q8_bytes_list.append(blks.tobytes())
 
     tensors_meta = [

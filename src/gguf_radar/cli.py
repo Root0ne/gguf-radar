@@ -78,11 +78,22 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
         )
     if f.slack_nonzero_bytes > 0:
         print(f"      Alignment slack: {f.slack_nonzero_bytes:,} non-zero hidden bytes")
-    if f.dead_block_payloads > 0 or f.neg_zero_scales > 0:
+    if f.reference_verified:
+        print(f"      Reference SHA-256 verified ({f.sha256[:16]}...): dead-block scoring skipped")
+    if f.dead_block_stego_suspects > 0:
         print(
-            f"      Dead blocks: {f.dead_block_payloads} payload block(s), "
-            f"{f.neg_zero_scales} negative-zero (0x8000) scale(s)"
+            f"      Dead blocks: STEGO-SUSPECT in {f.dead_block_stego_suspects} tensor(s) "
+            f"(max TVD vs healthy weights={f.dead_block_tvd_max:.3f}, "
+            f"{f.dead_block_payloads} block(s), {f.dead_block_bytes:,} byte(s))"
         )
+    elif f.dead_block_payloads > 0:
+        print(
+            f"      Dead blocks: {f.dead_block_payloads} zero-scale block(s) carry "
+            f"{f.dead_block_bytes:,} inert byte(s) whose distribution matches this "
+            f"tensor's healthy weights (benign underflow, not stego)"
+        )
+    if f.neg_zero_scales > 0:
+        print(f"      0x8000 negative-zero scales: {f.neg_zero_scales}")
     if f.template_findings:
         print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
         for tf in f.template_findings:
@@ -112,6 +123,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         workers=args.workers,
         max_files_per_repo=args.max_files,
         timeout=args.timeout,
+        reference_sha256=getattr(args, "reference_sha256", None),
     )
 
     payload = {
@@ -172,6 +184,8 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
             keep_first_on_duplicate=not args.keep_last_duplicate,
             replace_template=replace_tmpl,
             strip_template=args.strip_template,
+            canonicalize_dead_blocks=not getattr(args, "keep_dead_blocks", False),
+            reference_sha256=getattr(args, "reference_sha256", None),
         )
     except Exception as exc:
         print(f"Sanitization failed: {exc}", file=sys.stderr)
@@ -192,6 +206,10 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  Slack non-zero bytes wiped: {res.slack_nonzero_bytes_wiped:,} B")
         print(f"  EOF overlay bytes removed:  {res.eof_overlay_bytes_removed:,} B")
         print(f"  Dead blocks canonicalized:  {res.dead_blocks_canonicalized}")
+        if res.dead_blocks_left_intact:
+            print(f"  Dead blocks left intact:    {res.dead_blocks_left_intact} (benign zero-scale underflow)")
+        if res.reference_verified:
+            print(f"  Reference SHA-256 verified: yes (dead blocks preserved)")
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
         print(f"  Chat template action:       {res.template_action}")
@@ -255,6 +273,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-request HTTP timeout in seconds (default: 30).",
     )
     p_scan.add_argument(
+        "--reference-sha256",
+        help=(
+            "Expected SHA-256 of the file (e.g. from the HF LFS pointer). When it matches, "
+            "dead-block content scoring is skipped: a byte-identical upstream artifact cannot "
+            "carry injected dead-block steganography. Eliminates false positives on verified downloads."
+        ),
+    )
+    p_scan.add_argument(
         "--json",
         help="Write full machine-readable JSON report to path (use '-' to print JSON only to stdout).",
     )
@@ -281,6 +307,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--keep-last-duplicate",
         action="store_true",
         help="When duplicate metadata keys exist, keep the last occurrence instead of the first.",
+    )
+    p_san.add_argument(
+        "--reference-sha256",
+        help=(
+            "Expected SHA-256 of the input (e.g. from the HF LFS pointer). When it matches, "
+            "dead blocks are left byte-intact so the output stays comparable to the verified upstream artifact."
+        ),
+    )
+    p_san.add_argument(
+        "--keep-dead-blocks",
+        action="store_true",
+        help="Never wipe zero-scale block bytes, even when classified as steganographic (structural-only CDR).",
     )
     p_san.add_argument("--json", help="Write JSON sanitization summary to path (or '-' for stdout).")
     p_san.set_defaults(func=_cmd_sanitize)
