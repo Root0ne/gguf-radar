@@ -7,7 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
-from gguf_radar.cdr import build_benign_zip_overlay, build_test_gguf, sanitize_gguf_file
+from gguf_radar.cdr import (
+    build_benign_zip_overlay,
+    build_test_gguf,
+    canonicalize_tensor_bytes,
+    sanitize_gguf_file,
+)
 from gguf_radar.hf_scanner import load_target_list, parse_hf_target, scan_local_gguf
 from gguf_radar.parser import GGMLQuantType, parse_gguf_file
 from gguf_radar.template_ast import analyze_chat_template
@@ -170,6 +175,27 @@ def test_reference_sha256_preserves_dead_blocks_in_cdr(tmp_path: Path) -> None:
     assert cdr.reference_verified is True
     assert cdr.dead_blocks_canonicalized == 0
     assert src.read_bytes() == out.read_bytes()
+
+
+def test_canonicalize_respects_zero_dead_blocks_for_q4_k() -> None:
+    """Both Q8_0 and Q4_K must honor zero_dead_blocks=False (keep bytes intact)."""
+    rng = np.random.default_rng(7)
+
+    # Q8_0: one block with zero scale and non-zero quant bytes.
+    q8 = np.zeros((1, 34), dtype=np.uint8)
+    q8[0, 2:] = rng.integers(1, 120, size=32, dtype=np.uint8)
+    out_keep, nd_keep, _ = canonicalize_tensor_bytes(q8.tobytes(), int(GGMLQuantType.Q8_0), False)
+    out_wipe, nd_wipe, _ = canonicalize_tensor_bytes(q8.tobytes(), int(GGMLQuantType.Q8_0), True)
+    assert nd_keep == 0 and out_keep == q8.tobytes()
+    assert nd_wipe == 1 and out_wipe != q8.tobytes()
+
+    # Q4_K: one block with zero d and dmin scales and non-zero packed bytes.
+    q4 = np.zeros((1, 144), dtype=np.uint8)
+    q4[0, 4:] = rng.integers(1, 120, size=140, dtype=np.uint8)
+    out_keep, nd_keep, _ = canonicalize_tensor_bytes(q4.tobytes(), int(GGMLQuantType.Q4_K), False)
+    out_wipe, nd_wipe, _ = canonicalize_tensor_bytes(q4.tobytes(), int(GGMLQuantType.Q4_K), True)
+    assert nd_keep == 0 and out_keep == q4.tobytes(), "Q4_K ignored zero_dead_blocks=False"
+    assert nd_wipe == 1 and out_wipe != q4.tobytes()
 
 
 def test_template_auditor_catches_all_attack_classes() -> None:

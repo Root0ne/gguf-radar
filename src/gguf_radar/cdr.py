@@ -134,9 +134,9 @@ def canonicalize_tensor_bytes(
             arr[neg_d, 0:2] = 0
         if np.any(neg_dmin):
             arr[neg_dmin, 2:4] = 0
-        if n_dead > 0:
+        if n_dead > 0 and zero_dead_blocks:
             arr[both_zero, 4:] = 0
-        return arr.tobytes(), n_dead, n_neg
+        return arr.tobytes(), (n_dead if zero_dead_blocks else 0), n_neg
 
     return raw, 0, 0
 
