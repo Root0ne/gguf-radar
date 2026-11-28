@@ -300,7 +300,9 @@ def load_base_templates(base: BaseChoice, hub: HubClient) -> tuple[dict[str, str
     Returns the templates and the name of the file that held them."""
     if base.local_path:
         try:
-            text = Path(base.local_path).read_text(encoding="utf-8", newline="")
+            # `Path.read_text` has no `newline` argument before Python 3.13.
+            with open(base.local_path, encoding="utf-8", newline="") as fh:
+                text = fh.read()
         except (OSError, UnicodeDecodeError) as exc:
             raise CompareError(f"Cannot read the base file {base.local_path}: {exc}") from exc
         if not text.strip():
