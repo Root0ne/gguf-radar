@@ -624,7 +624,6 @@ ZERO_SCALE_TEXT_MIN_RATIO = 0.9
 ZERO_SCALE_TEXT_MIN_DISTINCT = 8
 ZERO_SCALE_TEXT_MIN_WHITESPACE = 0.03
 ZERO_SCALE_TEXT_MIN_RUN = 4
-ZERO_SCALE_MAX_PE_CANDIDATES = 4096
 _IS_TEXT_BYTE = np.zeros(256, dtype=bool)
 _IS_TEXT_BYTE[0x20:0x7F] = True
 _IS_TEXT_BYTE[[0x09, 0x0A, 0x0D]] = True
@@ -731,8 +730,9 @@ def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
             hits.append(label)
     if not any("PE/MZ" in h for h in hits):
         # A Windows program starts with "MZ" and points to a "PE" header further on.
-        for n_seen, m in enumerate(re.finditer(rb"MZ", stream)):
-            if n_seen >= ZERO_SCALE_MAX_PE_CANDIDATES or m.start() + 64 > len(stream):
+        # Every "MZ" is checked. A limit would let a file hide a program behind a row of decoys.
+        for m in re.finditer(rb"MZ", stream):
+            if m.start() + 64 > len(stream):
                 break
             pe_at = m.start() + struct.unpack_from("<I", stream, m.start() + 60)[0]
             if m.start() < pe_at <= len(stream) - 4 and stream[pe_at : pe_at + 4] == b"PE\x00\x00":

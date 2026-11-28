@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- A Windows program hidden in zero-scale bytes is now found even when many `MZ` byte pairs that are not programs come before it.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed
