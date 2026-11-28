@@ -2,7 +2,7 @@
 
 GGUF Radar checks the structure of a model file and the text of its chat template. It never runs either of them. This keeps your machine safe, but it also means that some problems are out of its reach.
 
-**The template check looks for known patterns.** A template written carefully to avoid those patterns can pass, and a harmless template can sometimes match one. Treat a `SUSPICIOUS` verdict as a reason to read the template, not as proof of an attack.
+**The template check looks for known patterns.** A template written carefully to avoid those patterns can pass, and a harmless template can sometimes match one. Treat a `SUSPICIOUS` verdict as a reason to read the template, not as proof of an attack. A template that changes the model only in some situations, for example only when tools are part of the prompt, passes the check unless it contains a known pattern. The [`compare-template`](comparing-templates.md) command does not depend on patterns. It compares the template with the one of the original model. It cannot help when the original repository is itself malicious or when the metadata of the file names a false base, because then the comparison says nothing. It also reports every change, including harmless ones, so a person still has to read the difference.
 
 **GGUF Radar does not check what the model has learned.** A model can be trained to give harmful answers without any change to its file structure or its template. Finding that kind of change needs different tools.
 

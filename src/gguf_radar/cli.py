@@ -5,6 +5,8 @@ Supports:
   single Hugging Face URLs/repo IDs, or batch target lists (`--list`), with or
   without a Hugging Face API token (`--token` / `HF_TOKEN`).
 - `gguf-radar sanitize <input.gguf> -o <clean.gguf>` for lossless CDR canonicalization.
+- `gguf-radar compare-template <target>` to compare the chat template of a GGUF file with the
+  template of the original model.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from .cdr import sanitize_gguf_file
+from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
 from .hf_scanner import (
     FileScanResult,
     RemoteTargetResult,
@@ -169,6 +172,90 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_findings(label: str, findings: list[dict[str, str]]) -> None:
+    if not findings:
+        print(f"  {label}: none")
+        return
+    print(f"  {label}:")
+    for f in findings:
+        print(f"    - [{f['severity']}] {f['category']}: {f['description']}")
+
+
+def _print_compare_group(g: GroupResult) -> None:
+    print(f"Files ({len(g.files)}):")
+    for name in g.files:
+        print(f"  {name}")
+    if g.base is not None:
+        print(f"Base: {g.base.local_path or g.base.repo_id}"
+              + (f" at revision {g.base.revision}" if g.base.repo_id and g.base.revision != "main" else ""))
+        print(f"Why this base: {g.base.reason}")
+    if g.base_template_source:
+        print(f"Base template read from: {g.base_template_source}")
+    if g.error:
+        print(f"Could not compare: {g.error}")
+        return
+    for c in g.comparisons:
+        label = f'Template "{c.name}"'
+        if c.status == "IDENTICAL":
+            note = "" if c.exact else " after the allowed normalization of line endings and one final newline"
+            print(f"{label}: identical{note}")
+            continue
+        what = {
+            "DIFFERENT": "differs from the base",
+            "ONLY_IN_TARGET": "exists only in the target",
+            "ONLY_IN_BASE": "exists only in the base",
+        }[c.status]
+        print(f"{label}: {what}")
+        for line in c.diff:
+            print(line)
+        _print_findings("Findings of the template check in the base", c.base_findings)
+        _print_findings("Findings of the template check in the target", c.target_findings)
+        if c.target_findings:
+            if c.findings_only_in_target:
+                print("  These findings appear only in the target:")
+                for f in c.findings_only_in_target:
+                    print(f"    - [{f['severity']}] {f['category']}: {f['description']}")
+            else:
+                print("  No finding appears only in the target.")
+        else:
+            print("  The template check finds nothing in the target, so the difference needs a manual look.")
+
+
+def _cmd_compare_template(args: argparse.Namespace) -> int:
+    token = None if args.no_token else resolve_hf_token(args.token)
+    hub = make_hub_client(token=token, timeout=args.timeout)
+    res: CompareResult = compare_target(args.target, args.base, hub, max_files=args.max_files)
+
+    if args.json:
+        payload = {"tool": "gguf-radar", "version": __version__, "authenticated": bool(token), **asdict(res)}
+        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.json == "-":
+            print(text)
+        else:
+            out_path = Path(args.json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(text + "\n", encoding="utf-8")
+
+    if args.json != "-":
+        if res.error:
+            print(f"Error: {res.error}", file=sys.stderr)
+        else:
+            print(res.result)
+            print(f"Target: {res.target}")
+            for i, g in enumerate(res.groups, 1):
+                print()
+                if len(res.groups) > 1:
+                    print(f"Group {i} of {len(res.groups)}: {g.result}")
+                _print_compare_group(g)
+            if res.skipped_files:
+                print()
+                print(f"{len(res.skipped_files)} more GGUF file(s) were not compared. Raise --max-files to include them.")
+        if args.json:
+            print(f"JSON report written to: {args.json}")
+
+    return {"IDENTICAL": 0, "DIFFERENT": 2}.get(res.result, 1)
+
+
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     replace_tmpl: str | None = None
     if args.replace_template:
@@ -269,6 +356,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_scan.add_argument("--no-color", action="store_true", help="Turn off colored output.")
     p_scan.set_defaults(func=_cmd_scan)
+
+    # `compare-template` subcommand
+    p_cmp = sub.add_parser(
+        "compare-template",
+        help="Compare the chat template of a GGUF file with the template of the original model.",
+    )
+    p_cmp.add_argument(
+        "target",
+        help="A .gguf file, or a GGUF file or repository on Hugging Face.",
+    )
+    p_cmp.add_argument(
+        "--base",
+        help=(
+            "The original model: a Hugging Face repository, or a local file with the template text. "
+            "Without it, the command reads the name of the base from the GGUF metadata."
+        ),
+    )
+    p_cmp.add_argument(
+        "-t",
+        "--token",
+        help="Hugging Face token for private or gated models. You can also set HF_TOKEN.",
+    )
+    p_cmp.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Run without a token even if HF_TOKEN is set.",
+    )
+    p_cmp.add_argument(
+        "--max-files",
+        type=int,
+        default=20,
+        help="The most GGUF files to compare in one Hugging Face repository. The default is 20.",
+    )
+    p_cmp.add_argument(
+        "--timeout",
+        type=int,
+        default=30,
+        help="Seconds to wait for each request to Hugging Face. The default is 30.",
+    )
+    p_cmp.add_argument(
+        "--json",
+        help="Save the full report as JSON to this file. Use - to print only the JSON.",
+    )
+    p_cmp.set_defaults(func=_cmd_compare_template)
 
     # `sanitize` subcommand
     p_san = sub.add_parser(
