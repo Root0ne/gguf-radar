@@ -1,0 +1,32 @@
+name: Clean models
+
+# Scans known clean public models and fails if any of them is not CLEAN. This is a separate
+# workflow, so that a network problem on Hugging Face never blocks an ordinary pull request.
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "scripts/check_clean_models.py"
+      - "scripts/clean_models_remote.txt"
+      - "scripts/clean_models_files.txt"
+      - ".github/workflows/clean-models.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  clean-models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Scan the clean models
+        run: python scripts/check_clean_models.py --cache-dir "$RUNNER_TEMP/clean-models"

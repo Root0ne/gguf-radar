@@ -1,0 +1,22 @@
+# Single GGUF files that are downloaded completely and scanned as local files.
+# Only a scan of a local file runs the zero-scale block check, which reads every tensor.
+# Columns: SHA-256, size in bytes, repository, commit, file name.
+# Together the files hold tensors of all eight block types that the check inspects:
+# Q8_0, Q4_0, Q5_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K.
+# The files come from four publishers, so that the output of more than one quantizer run is tested.
+# The total size must stay below 4 GB.
+
+# Q2_K, Q3_K and Q6_K tensors.
+26d035ea15c4a2853e8d20ffc56a76f6164e17dbb6c9e532c5766700c404519d 296238784 unsloth/Qwen3-0.6B-GGUF 50968a4468ef4233ed78cd7c3de230dd1d61a56b Qwen3-0.6B-Q2_K.gguf
+# Q2_K, Q3_K and Q6_K tensors, written by an older version of llama.cpp.
+030a469a63576d59f601ef5608846b7718eaa884dd820e9aa7493efec1788afa 483116416 TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF 52e7645ba7c309695bec7ac98f4f005b139cf465 tinyllama-1.1b-chat-v1.0.Q2_K.gguf
+# Q4_0 and Q8_0 tensors.
+7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed 428730208 Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q4_0.gguf
+# Q5_0 tensors.
+925946ab27801fea3eead42933f857b6449c6d299f062e374cee2ac48426f2a5 490475360 Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q5_0.gguf
+# Q4_K and Q6_K tensors.
+74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db 491400032 Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q4_k_m.gguf
+# Q5_K and Q6_K tensors.
+041474553fcabfc2a2d67903f9d2c2e50bd92528e670da4f33b5d0ce6e59fd55 522186592 Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q5_k_m.gguf
+# Q8_0 tensors only.
+48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201 386404992 HuggingFaceTB/SmolLM2-360M-Instruct-GGUF 593b5a2e04c8f3e4ee880263f93e0bd2901ad47f smollm2-360m-instruct-q8_0.gguf

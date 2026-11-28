@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- A check against clean public models. `scripts/check_clean_models.py` scans 18 pinned Hugging Face repositories without a download and 7 pinned GGUF files that it downloads completely, and it fails if any of them is not `CLEAN`. The `Clean models` workflow runs it every week and in pull requests that change `src/`. [Contributing](CONTRIBUTING.md#check-against-clean-public-models) describes how to run it.
+
 ## [0.1.2] - 2026-11-28
 
 ### Added

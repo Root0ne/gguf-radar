@@ -33,6 +33,12 @@ gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/blob/main
 gguf-radar scan Qwen/Qwen2.5-0.5B-Instruct-GGUF
 ```
 
+To scan one fixed version of a repository, put a branch name, a tag or a commit hash after `tree/`:
+
+```bash
+gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217f5db79a29953eb74d5343926648285ec7e67
+```
+
 GGUF Radar does not download the whole model. It reads only the beginning of each GGUF file, where the metadata and the chat template are stored, and the end of the file, where hidden data is usually appended. A scan of a model that is many gigabytes in size downloads only a few megabytes.
 
 For a repository, GGUF Radar checks up to 20 GGUF files. Use `--max-files` to change this number.

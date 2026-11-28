@@ -24,6 +24,25 @@ ruff check src tests
 - If a change affects how GGUF Radar is used or what it reports, update the matching page in `docs/`.
 - Add a line to `CHANGELOG.md` under "Unreleased".
 
+## Check against clean public models
+
+The unit tests use small synthetic files. Both false positives that reached a release were found only with the output of real quantizers, so a second check scans known clean public models and fails if any of them is not `CLEAN`.
+
+- `scripts/clean_models_remote.txt` lists Hugging Face repositories, each pinned to a commit. They are scanned without a download, which covers the chat template check, the data after the last tensor and the padding.
+- `scripts/clean_models_files.txt` lists single GGUF files, each pinned to a commit and a SHA-256 hash. They are downloaded completely and scanned as local files, which also runs the zero-scale block check. The files together hold all eight block types that this check inspects.
+
+Run it from the repository root, after `pip install -e .`:
+
+```bash
+python scripts/check_clean_models.py --cache-dir /path/with/3GB/free
+```
+
+The download is about 3 GB. A file that is already in the cache directory with the right hash is not downloaded again. `--skip-remote` and `--skip-files` run only one of the two parts. The script prints one line for each target and the findings of every target that is not `CLEAN`. It exits with code 1 if any target is not `CLEAN` or cannot be read.
+
+The `Clean models` workflow runs the script every week, on request and in pull requests that change `src/` or these files. It is a separate workflow, so a network problem on Hugging Face does not block an ordinary pull request. If a model on the list is reported as not `CLEAN`, treat it as a possible false positive. Open an issue with the output instead of removing the model from the list.
+
+To add a model, scan it first, use the hash of the commit that you scanned and add it only if the result is `CLEAN`. Use only public repositories that need no token.
+
 ## Pull requests
 
 Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.
