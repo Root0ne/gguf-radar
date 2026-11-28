@@ -6,8 +6,8 @@ network weights (`max |W - W'| == 0.0`):
 - Enforces standard 32-byte alignment (`general.alignment = 32`)
 - Zero-wipes header-to-data and inter-tensor alignment slack
 - Truncates trailing EOF overlays (raw PE, Deflate, ZIP polyglots)
-- Normalizes IEEE-754 negative-zero (-0.0 / 0x8000) scales to +0.0 and wipes
-  unused bytes inside zero-scale Q8_0 and Q4_K quantization blocks
+- Normalizes IEEE-754 negative-zero (-0.0 / 0x8000) scales to +0.0 in the types whose
+  quantizer never writes them, and wipes unused bytes inside zero-scale quantization blocks
 - Optionally replaces or strips an untrusted `tokenizer.chat_template`
 """
 
@@ -26,10 +26,14 @@ from .parser import (
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
     SCALAR_FORMATS,
+    ZERO_SCALE_CHUNK_BYTES,
+    ZERO_SCALE_LAYOUTS,
     GGMLQuantType,
     GGUFValueType,
     align_offset,
+    classify_blocks,
     parse_gguf_stream,
+    unused_data_blocks,
 )
 
 
@@ -90,43 +94,28 @@ def _pack_tensor_info(name: str, dims: tuple[int, ...], ggml_type: int, rel_offs
 
 
 def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, int]:
-    """Zeroes unused payload bytes inside zero-scale blocks and normalizes -0.0 scales to +0.0."""
-    if ggml_type == GGMLQuantType.Q8_0:
-        arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, 34)
-        scales_u16 = arr[:, 0].astype(np.uint16) | (arr[:, 1].astype(np.uint16) << 8)
-        neg_zero_mask = scales_u16 == 0x8000
-        zero_mask = (scales_u16 & 0x7FFF) == 0
-        dead_nonzero = zero_mask & np.any(arr[:, 2:] != 0, axis=1)
+    """Zeroes unused bytes inside zero-scale blocks and normalizes -0.0 scales to +0.0.
 
-        n_neg = int(np.sum(neg_zero_mask))
-        n_dead = int(np.sum(dead_nonzero))
-        if n_neg > 0:
-            arr[neg_zero_mask, 0] = 0
-            arr[neg_zero_mask, 1] = 0
-        if n_dead > 0:
-            arr[zero_mask, 2:] = 0
-        return arr.tobytes(), n_dead, n_neg
-
-    if ggml_type == GGMLQuantType.Q4_K:
-        arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, 144)
-        d_u16 = arr[:, 0].astype(np.uint16) | (arr[:, 1].astype(np.uint16) << 8)
-        dmin_u16 = arr[:, 2].astype(np.uint16) | (arr[:, 3].astype(np.uint16) << 8)
-        neg_d = d_u16 == 0x8000
-        neg_dmin = dmin_u16 == 0x8000
-        both_zero = ((d_u16 & 0x7FFF) == 0) & ((dmin_u16 & 0x7FFF) == 0)
-        dead_nonzero = both_zero & np.any(arr[:, 4:] != 0, axis=1)
-
-        n_neg = int(np.sum(neg_d | neg_dmin))
-        n_dead = int(np.sum(dead_nonzero))
-        if np.any(neg_d):
-            arr[neg_d, 0:2] = 0
-        if np.any(neg_dmin):
-            arr[neg_dmin, 2:4] = 0
-        if n_dead > 0:
-            arr[both_zero, 4:] = 0
-        return arr.tobytes(), n_dead, n_neg
-
-    return raw, 0, 0
+    The unused bytes are the ones that no dequantized weight depends on, see `ZERO_SCALE_LAYOUTS`.
+    Only whole blocks are accepted, and every block is changed on its own, so a tensor can be
+    passed in chunks.
+    """
+    layout = ZERO_SCALE_LAYOUTS.get(ggml_type)
+    if layout is None:
+        return raw, 0, 0
+    arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, layout.block_bytes)
+    neg_zero, all_zero, only_d = classify_blocks(arr, layout)
+    n_dead = int(unused_data_blocks(arr, layout, all_zero, only_d).size)
+    n_neg = int(np.sum(neg_zero))
+    if n_neg > 0:
+        for offset in (layout.d, layout.dmin):
+            if offset is not None:
+                scale = arr[:, offset].astype(np.uint16) | (arr[:, offset + 1].astype(np.uint16) << 8)
+                arr[scale == 0x8000, offset : offset + 2] = 0
+    if n_dead > 0:
+        arr[np.flatnonzero(all_zero), layout.unused_all] = 0
+        arr[np.flatnonzero(only_d), layout.unused_values] = 0
+    return arr.tobytes(), n_dead, n_neg
 
 
 def sanitize_gguf_file(
@@ -151,7 +140,7 @@ def sanitize_gguf_file(
             is_partial_buffer=False,
             summarize_large_arrays=False,
             inspect_slack=True,
-            inspect_dead_blocks=True,
+            inspect_dead_blocks=False,
         )
         if rep.unknown_quant_types:
             raise ValueError(
@@ -218,12 +207,20 @@ def sanitize_gguf_file(
                     f_out.write(b"\x00" * (nrel - cur_written))
                     cur_written = nrel
                 f_in.seek(te.abs_offset)
-                raw_t = f_in.read(te.byte_size)
-                clean_t, nd, nn = canonicalize_tensor_bytes(raw_t, te.ggml_type)
-                total_dead_fixed += nd
-                total_neg_zero_fixed += nn
-                f_out.write(clean_t)
-                cur_written += len(clean_t)
+                layout = ZERO_SCALE_LAYOUTS.get(te.ggml_type)
+                step = ZERO_SCALE_CHUNK_BYTES
+                if layout is not None:
+                    step = max(1, step // layout.block_bytes) * layout.block_bytes
+                for done in range(0, te.byte_size, step):
+                    want = min(step, te.byte_size - done)
+                    raw_t = f_in.read(want)
+                    if len(raw_t) != want:
+                        raise ValueError(f"Tensor {te.name} is cut off by the end of the file.")
+                    clean_t, nd, nn = canonicalize_tensor_bytes(raw_t, te.ggml_type)
+                    total_dead_fixed += nd
+                    total_neg_zero_fixed += nn
+                    f_out.write(clean_t)
+                    cur_written += len(clean_t)
 
     out_size = out_p.stat().st_size
     slack_nz = sum(sf.nonzero_bytes for sf in rep.slack_findings if sf.region != "eof_overlay")

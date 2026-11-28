@@ -251,7 +251,7 @@ def _combine_verdicts(verdicts: list[str]) -> str:
     return max(verdicts, key=lambda v: order.get(v, 0))
 
 
-def scan_local_gguf(path: str | Path, max_dead_block_tensors: int = 128) -> FileScanResult:
+def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None) -> FileScanResult:
     """Scans a single local `.gguf` file without executing any template or payload."""
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local")

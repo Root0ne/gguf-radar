@@ -4,6 +4,18 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- Zero-scale blocks are now checked and cleaned in `Q4_0`, `Q5_0`, `Q2_K`, `Q3_K`, `Q5_K` and `Q6_K` tensors, as well as in `Q8_0` and `Q4_K` tensors. File signatures and readable text are looked for in all of them. The flatness test is used for `Q2_K`, `Q3_K`, `Q4_0` and `Q6_K`, where real quantizer output was measured to be clearly apart from random bytes. It is not used for `Q5_K` and `Q5_0`, where it was not.
+- In `Q2_K`, `Q4_K` and `Q5_K`, a block with a zero `d` and a non-zero `dmin` is now counted, checked and cleaned. Its values are unused, and in a test model with very small weights most of the affected `Q4_K` blocks were of this kind.
+
+### Changed
+
+- All tensors are scanned for zero-scale bytes. Before, the scan stopped after 128 tensors, so data in a later tensor was not seen. `scan_local_gguf` and `scan_dead_blocks` still accept a limit.
+- Tensors are read in pieces of 64 MiB, in the scan and in `sanitize`, so a tensor of several gigabytes no longer has to fit into memory. A program header or readable text that crosses the border between two pieces is still found, and the report does not depend on the size of the pieces.
+- A scale stored as negative zero is a finding only in `Q8_0` and `Q4_K`. The quantizers of `Q4_0`, `Q5_0`, `Q3_K` and `Q6_K` write negative zero themselves, so it counts there as an ordinary zero scale.
+- `sanitize` no longer scans the zero-scale blocks of the input a second time. It reads each tensor once.
+
 ### Fixed
 
 - A Windows program hidden in zero-scale bytes is now found even when many `MZ` byte pairs that are not programs come before it.
