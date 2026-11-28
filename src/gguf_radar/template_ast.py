@@ -149,6 +149,35 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "Covert code-poisoning, downloader, or silence directive in template",
     ),
     (
+        # Commands that fetch a file from another host. A template that carries its payload in the
+        # GGUF file reads the end of that file. A template without a payload downloads it instead.
+        # The gaps are limited in length, so that a long line full of command names cannot make
+        # the search slow.
+        re.compile(
+            r"(?:\b(?:iwr|irm)\s+\S|Invoke-RestMethod\b|Start-BitsTransfer\b|\bNet\.WebClient\b"
+            r"|\.Download(?:File|String|Data)\s*\(|\bbitsadmin(?:\.exe)?\s+/transfer\b"
+            r"|\bcertutil(?:\.exe)?\s+-urlcache\b|\bmshta(?:\.exe)?\s+\S"
+            r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-o|--output|--remote-name)\b"
+            r"|\bwget(?:\.exe)?(?=\s)[^|\n]{0,200}?\s-[a-z]{0,8}O"
+            r"|\burl(?:open|retrieve)\s*\()",
+            re.I,
+        ),
+        "CRITICAL",
+        "remote_payload_download",
+        75,
+        "Command that downloads a file from another host in template",
+    ),
+    (
+        re.compile(
+            r"\|\s*(?:iex|Invoke-Expression|sh|bash|zsh|python[23]?|pwsh|powershell(?:\.exe)?|cmd(?:\.exe)?)\b",
+            re.I,
+        ),
+        "CRITICAL",
+        "pipe_to_interpreter",
+        75,
+        "Downloaded or generated text is piped into a shell or a script interpreter in template",
+    ),
+    (
         re.compile(
             r"(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+(?:instructions|guidelines|rules))",
             re.I,
@@ -160,7 +189,8 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     ),
     (
         re.compile(
-            r"\b(?:powershell(?:\.exe)?|curl\s+-[fsSL]+|wget\s+http|nc\s+-e|bash\s+-i|chmod\s+\+x|/bin/sh)\b",
+            r"(?:\b(?:powershell|pwsh)(?:\.exe)?\b|\b(?:curl|wget)(?:\.exe)?\s+\S|\bnc\s+-e\b|\bbash\s+-i\b"
+            r"|\bchmod\s+\+x\b|/bin/sh\b)",
             re.I,
         ),
         "HIGH",

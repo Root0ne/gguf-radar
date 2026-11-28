@@ -11,6 +11,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Security
 
+- The template check recognises templates that download their payload from another host. Commands such as `iwr`, `irm`, `certutil -urlcache`, `bitsadmin /transfer`, `mshta`, `curl -o` and `wget -O`, and text that is piped into a shell or a script interpreter, now give `MALICIOUS`. Before, several of these forms gave only `SUSPICIOUS` because of the web address, and a command without `http://` could pass as `CLEAN`.
 - `scan` checks every GGUF file in a Hugging Face repository. Before, it skipped files named like the second or third part of a split model, so a file could be hidden from the scan by its name.
 - Text from model files and repositories is written with control characters in a visible form in the output of `scan`, `sanitize` and `compare-template`. A file name, a template or a metadata value could contain escape sequences that changed what the terminal showed. The JSON reports escape all non-ASCII characters.
 
