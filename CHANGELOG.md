@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
 ### Fixed
 
 - Clean models are no longer reported as `MALICIOUS` because of bytes under zero scales. The quantizer leaves such bytes behind when a very small scale rounds to zero, which happens in models with pruned, untrained or very small weights. These blocks are now counted and shown as a note, and they do not change the verdict. Thanks to @zachisfine for the report and the analysis in #1.
@@ -31,5 +33,6 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Root0ne/gguf-radar/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Root0ne/gguf-radar/releases/tag/v0.1.0
