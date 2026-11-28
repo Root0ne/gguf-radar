@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use GGUF Radar, please cite it as below."
+title: "GGUF Radar"
+abstract: "Static scanner that finds poisoned chat templates and hidden payloads in LLM model files and rebuilds clean GGUF files with the weights unchanged."
+type: software
+authors:
+  - alias: Root0ne
+version: 0.1.0
+date-released: 2026-11-27
+license: MIT
+repository-code: "https://github.com/Root0ne/gguf-radar"
+url: "https://malspark.com/blog/malicious-gguf-models-hugging-face/"
+keywords:
+  - gguf
+  - llm-security
+  - supply-chain-security
+  - chat-template
+  - malware-analysis

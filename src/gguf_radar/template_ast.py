@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 import jinja2
 from jinja2 import nodes
 
-
 SSTI_CRITICAL_ATTRS = {
     "__class__",
     "__base__",

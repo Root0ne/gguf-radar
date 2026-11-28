@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability in GGUF Radar
+    url: https://github.com/Root0ne/gguf-radar/security/advisories/new
+    about: Please report vulnerabilities privately, not as a public issue.
