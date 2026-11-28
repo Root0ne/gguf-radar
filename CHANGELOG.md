@@ -7,12 +7,13 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ### Changed
 
 - The template rule in `rules/gguf_supply_chain_threats.yar` no longer contains two indicators from test repositories.
-- `zip()` calls in the rebuild code check that their inputs have the same length.
+- The rebuild code now checks that the lists it pairs up have the same length.
 
 ### Added
 
 - Continuous integration with linting, tests on Python 3.10 to 3.13, a YARA compile check and a package build.
-- Security policy, contributing guide, code of conduct, issue and pull request templates, citation file.
+- A user guide in `docs/`, a security policy, a contributing guide, a code of conduct, issue and pull request templates and a citation file.
+- The `sanitize` summary now says that the model weights are unchanged instead of printing a measured value that was never computed.
 
 ## [0.1.0] - 2026-11-27
 

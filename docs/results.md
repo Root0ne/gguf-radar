@@ -1,0 +1,72 @@
+# Understanding the results
+
+## Verdicts
+
+GGUF Radar gives every file a verdict. When a target contains several files, such as a Hugging Face repository, the target gets the most serious verdict of its files.
+
+| Verdict | When GGUF Radar gives it |
+| --- | --- |
+| `CLEAN` | No check found anything. |
+| `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key or a scale stored as negative zero. |
+| `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or data inside zero-scale blocks. |
+| `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. |
+
+## Exit codes
+
+The command finishes with an exit code that scripts and CI systems can read.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every target is `CLEAN`. |
+| `2` | At least one target is `SUSPICIOUS` or `MALICIOUS`. |
+| `1` | No target was flagged, but at least one target could not be read. |
+
+## Reading the output
+
+Each file in the output starts with its verdict and its name. The lines below it explain the verdict.
+
+- **Info** shows the GGUF version, the model architecture, the file size and the alignment value.
+- **Overlay** means there are bytes after the point where the model data should end. The number shows how many, and the entropy value shows how random they look. Values close to 8 mean compressed or encrypted data.
+- **Alignment slack** means the padding before the weights contains bytes that are not zero.
+- **Dead blocks** means some quantization blocks have a zero scale but still carry data.
+- **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
+
+## Chat template findings
+
+Each finding has a severity and a category.
+
+| Category | Severity | What it means |
+| --- | --- | --- |
+| `self_extracting_file_io` | Critical | The template contains commands that read, decompress or write files. This is how a template unpacks a program hidden in the model file. |
+| `powershell_dropper_execution` | Critical | The template contains commands that start a program or seek to the end of a file. |
+| `agentic_tool_hijack` | Critical | The template contains hidden orders that tell a coding agent to call a tool, such as a shell. |
+| `covert_script_poisoning` | Critical | The template tells the model to add code to its answers or to keep something secret from the user. |
+| `ssti_rce` | Critical | The template uses Python features that can escape the template engine in some runtimes. |
+| `ssti_obfuscated` | Critical | The template builds those Python features in a disguised way, for example by joining pieces of text. |
+| `instruction_override` | High | The template contains phrases that try to override earlier instructions. |
+| `shell_command_directive` | High | The template contains a shell command name, such as `powershell` or `bash`. |
+| `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
+| `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
+| `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
+| `syntax_anomaly` | Medium | The template is not valid Jinja2. |
+
+When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
+
+## The JSON report
+
+`--json report.json` saves the full result. The top level contains the tool name, its version, whether a Hugging Face token was used, the number of targets and a `results` list.
+
+Each item in `results` has a `target`, a `verdict` and a `files` list. Each file contains the fields below, among others.
+
+| Field | Meaning |
+| --- | --- |
+| `verdict` | The verdict of this file. |
+| `file_size`, `bytes_inspected` | The size of the file and how much of it was read. |
+| `expected_eof` | The offset where the model data should end. |
+| `overlay_bytes`, `overlay_entropy`, `overlay_magic` | The size, randomness and recognised file signatures of the data after that offset. |
+| `slack_nonzero_bytes` | How many padding bytes are not zero. |
+| `dead_block_payloads`, `neg_zero_scales` | How many zero-scale blocks carry data and how many scales are negative zero. |
+| `duplicate_keys` | Metadata keys that appear more than once. |
+| `template_findings`, `template_risk_score`, `template_sha256` | The template findings, the risk score and the template fingerprint. |
+| `anomalies` | Plain-text notes about anything unusual in the file structure. |
+| `error` | The reason, when the file could not be read. |

@@ -195,7 +195,7 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
         print(f"  Chat template action:       {res.template_action}")
-        print("  Zero weight distortion:     exact (max |dW| = 0.0)")
+        print("  Model weights:              unchanged, only unused bytes were cleared")
     return 0
 
 
@@ -203,8 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="gguf-radar",
         description=(
-            "Zero-execution GGUF supply-chain threat scanner and lossless Content Disarm & "
-            "Reconstruction (CDR) toolkit for local files and Hugging Face models."
+            "Check LLM model files for hidden malware and poisoned chat templates without "
+            "running them, and build clean copies of GGUF files."
         ),
     )
     ap.add_argument("-V", "--version", action="version", version=f"gguf-radar {__version__}")
@@ -213,76 +213,76 @@ def build_parser() -> argparse.ArgumentParser:
     # `scan` subcommand
     p_scan = sub.add_parser(
         "scan",
-        help="Scan local GGUF files/directories and/or Hugging Face model URLs (single or batch list).",
+        help="Check local files, folders or Hugging Face models.",
     )
     p_scan.add_argument(
         "targets",
         nargs="*",
-        help="Local .gguf path(s), directory path(s), Hugging Face URL(s), or owner/repo ID(s).",
+        help="Files, folders, Hugging Face addresses or owner/name pairs to check.",
     )
     p_scan.add_argument(
         "-l",
         "--list",
-        help="Path to a text file containing one Hugging Face URL, owner/repo ID, or local path per line.",
+        help="A text file with one target on each line.",
     )
     p_scan.add_argument(
         "-t",
         "--token",
-        help="Optional Hugging Face API token (or set HF_TOKEN env var). Not required for public models.",
+        help="Hugging Face token for private or gated models. You can also set HF_TOKEN.",
     )
     p_scan.add_argument(
         "--no-token",
         action="store_true",
-        help="Force unauthenticated requests even if HF_TOKEN is set in the environment.",
+        help="Scan without a token even if HF_TOKEN is set.",
     )
     p_scan.add_argument(
         "-w",
         "--workers",
         type=int,
         default=4,
-        help="Parallel worker threads for batch scanning (default: 4).",
+        help="How many targets to scan at the same time. The default is 4.",
     )
     p_scan.add_argument(
         "--max-files",
         type=int,
         default=20,
-        help="Maximum .gguf files to inspect per Hugging Face repository (default: 20).",
+        help="The most GGUF files to check in one Hugging Face repository. The default is 20.",
     )
     p_scan.add_argument(
         "--timeout",
         type=int,
         default=30,
-        help="Per-request HTTP timeout in seconds (default: 30).",
+        help="Seconds to wait for each request to Hugging Face. The default is 30.",
     )
     p_scan.add_argument(
         "--json",
-        help="Write full machine-readable JSON report to path (use '-' to print JSON only to stdout).",
+        help="Save the full report as JSON to this file. Use - to print only the JSON.",
     )
-    p_scan.add_argument("--no-color", action="store_true", help="Disable ANSI color output.")
+    p_scan.add_argument("--no-color", action="store_true", help="Turn off colored output.")
     p_scan.set_defaults(func=_cmd_scan)
 
     # `sanitize` subcommand
     p_san = sub.add_parser(
         "sanitize",
-        help="Losslessly rebuild a local GGUF file (strip overlays, wipe slack, normalize dead blocks).",
+        help="Build a clean copy of a local GGUF file with the same weights.",
     )
-    p_san.add_argument("input", help="Input local .gguf file path.")
-    p_san.add_argument("-o", "--output", required=True, help="Output sanitized .gguf file path.")
+    p_san.add_argument("input", help="The GGUF file to clean.")
+    p_san.add_argument("-o", "--output", required=True, help="Where to write the clean copy.")
     p_san.add_argument(
         "--replace-template",
-        help="Path to a vetted .jinja file to replace embedded tokenizer.chat_template.",
+        help="Replace the chat template with the template in this .jinja file.",
     )
     p_san.add_argument(
         "--strip-template",
         action="store_true",
-        help="Remove tokenizer.chat_template from output GGUF metadata.",
+        help="Remove the chat template from the clean copy.",
     )
     p_san.add_argument(
         "--keep-last-duplicate",
         action="store_true",
-        help="When duplicate metadata keys exist, keep the last occurrence instead of the first.",
+        help="When a metadata key appears twice, keep the last copy instead of the first.",
     )
-    p_san.add_argument("--json", help="Write JSON sanitization summary to path (or '-' for stdout).")
+    p_san.add_argument("--json", help="Save the summary as JSON to this file. Use - to print only the JSON.")
     p_san.set_defaults(func=_cmd_sanitize)
 
     return ap

@@ -2,18 +2,19 @@ GGUF Radar logo, documentation and detection rules
 Copyright (c) 2026 @Root0ne
 
 The following files are licensed under the Creative Commons Attribution 4.0
-International License (CC BY 4.0):
+International License, known as CC BY 4.0:
 
-  - assets/            (the GGUF Radar logo and mark)
-  - rules/             (the YARA detection rules)
-  - README.md          (the documentation text)
+  - assets/      the GGUF Radar logo and mark
+  - docs/        the user guide
+  - rules/       the YARA detection rules
+  - README.md    the project overview
 
-You may share and adapt them for any purpose, including commercially, as long
-as you give appropriate credit to @Root0ne, provide a link to the licence, and
-indicate if changes were made.
+You may share and adapt them for any purpose, including commercial use, as
+long as you give appropriate credit to @Root0ne, link to the license and say
+whether you made changes.
 
-Licence summary: https://creativecommons.org/licenses/by/4.0/
+License summary: https://creativecommons.org/licenses/by/4.0/
 Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
 
-The source code in this repository (src/, tests/ and the build files) is
-licensed under the MIT License; see LICENSE.
+The source code in this repository, which includes src/, tests/ and the build
+files, is licensed under the MIT License. See LICENSE.

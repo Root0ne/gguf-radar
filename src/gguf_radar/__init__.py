@@ -1,4 +1,4 @@
-"""gguf-radar: Zero-execution GGUF security scanner and lossless CDR sanitizer."""
+"""GGUF Radar checks LLM model files for hidden malware and poisoned chat templates without running them."""
 
 from .cdr import CDRSanitizationResult, sanitize_gguf_file
 from .hf_scanner import RemoteTargetResult, parse_hf_target, scan_hf_target, scan_targets

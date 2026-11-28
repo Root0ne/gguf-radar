@@ -4,7 +4,7 @@
 
 Please do not report vulnerabilities in GGUF Radar as public issues. Use GitHub's private reporting instead: open the **Security** tab of this repository and choose **Report a vulnerability**, or go to <https://github.com/Root0ne/gguf-radar/security/advisories/new>.
 
-Include the version (`gguf-radar --version`), the steps to reproduce and what an attacker gains. You will get a first reply within a week. Fixes are released as soon as they are ready, and reporters are credited in the advisory unless they ask otherwise.
+Include the output of `gguf-radar --version`, the steps to reproduce the problem and what an attacker could gain. You will get a first reply within a week. Fixes are released as soon as they are ready, and reporters are credited in the advisory unless they ask otherwise.
 
 ## What counts as a vulnerability
 

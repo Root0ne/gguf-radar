@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use GGUF Radar, please cite it as below."
 title: "GGUF Radar"
-abstract: "Static scanner that finds poisoned chat templates and hidden payloads in LLM model files and rebuilds clean GGUF files with the weights unchanged."
+abstract: "GGUF Radar checks LLM model files for hidden malware and poisoned chat templates without running them, and builds clean copies of GGUF files."
 type: software
 authors:
   - alias: Root0ne
