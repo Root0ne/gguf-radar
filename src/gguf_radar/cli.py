@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from .cdr import sanitize_gguf_file
-from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
+from .compare_template import CompareResult, GroupResult, compare_target, escape_control, make_hub_client
 from .hf_scanner import (
     FileScanResult,
     RemoteTargetResult,
@@ -172,30 +172,41 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _esc(text: object, keep_newline: bool = False) -> str:
+    """Text from a model file or a repository, made safe to print."""
+    return escape_control(str(text), keep_newline=keep_newline)
+
+
 def _print_findings(label: str, findings: list[dict[str, str]]) -> None:
     if not findings:
         print(f"  {label}: none")
         return
     print(f"  {label}:")
     for f in findings:
-        print(f"    - [{f['severity']}] {f['category']}: {f['description']}")
+        print(f"    - [{_esc(f['severity'])}] {_esc(f['category'])}: {_esc(f['description'])}")
 
 
 def _print_compare_group(g: GroupResult) -> None:
     print(f"Files ({len(g.files)}):")
     for name in g.files:
-        print(f"  {name}")
+        print(f"  {_esc(name)}")
     if g.base is not None:
-        print(f"Base: {g.base.local_path or g.base.repo_id}"
-              + (f" at revision {g.base.revision}" if g.base.repo_id and g.base.revision != "main" else ""))
-        print(f"Why this base: {g.base.reason}")
+        print(f"Base: {_esc(g.base.local_path or g.base.repo_id)}"
+              + (f" at revision {_esc(g.base.revision)}" if g.base.repo_id and g.base.revision != "main" else ""))
+        print(f"Why this base: {_esc(g.base.reason)}")
     if g.base_template_source:
-        print(f"Base template read from: {g.base_template_source}")
+        print(f"Base template read from: {_esc(g.base_template_source)}")
     if g.error:
-        print(f"Could not compare: {g.error}")
+        print(f"Could not compare: {_esc(g.error, keep_newline=True)}")
         return
+    if g.older_commit:
+        print(
+            f"The template equals an earlier version of the base, commit {_esc(g.older_commit['id'][:12])} "
+            f"from {_esc(g.older_commit['date'][:10])}. The file is older than the current base, "
+            "and nothing shows that it was edited."
+        )
     for c in g.comparisons:
-        label = f'Template "{c.name}"'
+        label = f'Template "{_esc(c.name)}"'
         if c.status == "IDENTICAL":
             note = "" if c.exact else " after the allowed normalization of line endings and one final newline"
             print(f"{label}: identical{note}")
@@ -207,14 +218,14 @@ def _print_compare_group(g: GroupResult) -> None:
         }[c.status]
         print(f"{label}: {what}")
         for line in c.diff:
-            print(line)
+            print(_esc(line))
         _print_findings("Findings of the template check in the base", c.base_findings)
         _print_findings("Findings of the template check in the target", c.target_findings)
         if c.target_findings:
             if c.findings_only_in_target:
                 print("  These findings appear only in the target:")
                 for f in c.findings_only_in_target:
-                    print(f"    - [{f['severity']}] {f['category']}: {f['description']}")
+                    print(f"    - [{_esc(f['severity'])}] {_esc(f['category'])}: {_esc(f['description'])}")
             else:
                 print("  No finding appears only in the target.")
         else:
@@ -228,7 +239,8 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
 
     if args.json:
         payload = {"tool": "gguf-radar", "version": __version__, "authenticated": bool(token), **asdict(res)}
-        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        # ensure_ascii writes every control character of the model file as an escape sequence
+        text = json.dumps(payload, indent=2, ensure_ascii=True)
         if args.json == "-":
             print(text)
         else:
@@ -238,22 +250,29 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
 
     if args.json != "-":
         if res.error:
-            print(f"Error: {res.error}", file=sys.stderr)
+            print(f"Error: {_esc(res.error, keep_newline=True)}", file=sys.stderr)
         else:
             print(res.result)
-            print(f"Target: {res.target}")
+            print(f"Target: {_esc(res.target)}")
             for i, g in enumerate(res.groups, 1):
                 print()
                 if len(res.groups) > 1:
                     print(f"Group {i} of {len(res.groups)}: {g.result}")
                 _print_compare_group(g)
+            if res.later_shards:
+                print()
+                print(f"{len(res.later_shards)} later part(s) of a split model hold no template and were not compared.")
             if res.skipped_files:
                 print()
-                print(f"{len(res.skipped_files)} more GGUF file(s) were not compared. Raise --max-files to include them.")
+                print(f"{len(res.skipped_files)} GGUF file(s) were not read:")
+                for name in res.skipped_files:
+                    print(f"  {_esc(name)}")
+            if res.note:
+                print(res.note)
         if args.json:
             print(f"JSON report written to: {args.json}")
 
-    return {"IDENTICAL": 0, "DIFFERENT": 2}.get(res.result, 1)
+    return {"IDENTICAL": 0, "OLDER": 0, "DIFFERENT": 2}.get(res.result, 1)
 
 
 def _cmd_sanitize(args: argparse.Namespace) -> int:
@@ -370,7 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--base",
         help=(
             "The original model: a Hugging Face repository, or a local file with the template text. "
-            "Without it, the command reads the name of the base from the GGUF metadata."
+            "A verdict needs it, because the metadata of the file proves nothing about itself."
         ),
     )
     p_cmp.add_argument(

@@ -9,6 +9,9 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import re
+import shlex
+import time
 import urllib.error
 import urllib.parse
 from collections.abc import Callable
@@ -17,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .hf_scanner import (
+    HF_API_BASE,
     ParsedHFTarget,
+    _http_get_json,
     list_repo_files,
     parse_hf_target,
     read_remote_gguf_metadata,
@@ -30,19 +35,50 @@ DEFAULT_NAME = "default"
 GGUF_TEMPLATE_KEY = "tokenizer.chat_template"
 BASE_TEMPLATE_FILES = ("chat_template.jinja", "chat_template.json", "tokenizer_config.json")
 MAX_TEMPLATE_FILE_BYTES = 4 * 1024 * 1024
+MAX_HISTORY_COMMITS = 30
+RETRY_ATTEMPTS = 3
+RETRY_PAUSE = 2.0  # seconds, multiplied by the number of the failed attempt
 
 
 class CompareError(Exception):
     """The comparison could not be made."""
 
 
+def _no_history(repo_id: str, revision: str) -> list[dict[str, str]]:
+    return []
+
+
 @dataclass
 class HubClient:
-    """The three reads that a comparison makes on Hugging Face. Tests replace them."""
+    """The reads that a comparison makes on Hugging Face. Tests replace them.
+
+    `list_commits` returns the commits of a repository up to a revision, newest first, each as a
+    mapping with `id` and `date`."""
 
     list_files: Callable[[str, str], list[str]]
     read_text: Callable[[str, str, str], str | None]
     read_gguf_metadata: Callable[[str, str, str], dict[str, Any]]
+    list_commits: Callable[[str, str], list[dict[str, str]]] = _no_history
+
+
+def _retrying(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Repeats a request that failed because of the network or a server error, with a short pause."""
+
+    def wrapped(*args: Any) -> Any:
+        for attempt in range(1, RETRY_ATTEMPTS + 1):
+            try:
+                return fn(*args)
+            except urllib.error.HTTPError as exc:
+                if exc.code < 500 and exc.code != 429:
+                    raise
+                if attempt == RETRY_ATTEMPTS:
+                    raise
+            except OSError:
+                if attempt == RETRY_ATTEMPTS:
+                    raise
+            time.sleep(RETRY_PAUSE * attempt)
+
+    return wrapped
 
 
 def make_hub_client(token: str | None = None, timeout: int = 30) -> HubClient:
@@ -55,10 +91,15 @@ def make_hub_client(token: str | None = None, timeout: int = 30) -> HubClient:
             raise
         return raw.decode("utf-8", errors="replace")
 
+    def list_commits(repo_id: str, revision: str) -> list[dict[str, str]]:
+        url = f"{HF_API_BASE}/{repo_id}/commits/{urllib.parse.quote(revision, safe='')}"
+        return [{"id": c["id"], "date": c.get("date", "")} for c in _http_get_json(url, token=token, timeout=timeout)]
+
     return HubClient(
-        list_files=lambda repo, rev: list_repo_files(repo, rev, token, timeout),
-        read_text=read_text,
-        read_gguf_metadata=lambda repo, fn, rev: read_remote_gguf_metadata(repo, fn, rev, token, timeout),
+        list_files=_retrying(lambda repo, rev: list_repo_files(repo, rev, token, timeout)),
+        read_text=_retrying(read_text),
+        read_gguf_metadata=_retrying(lambda repo, fn, rev: read_remote_gguf_metadata(repo, fn, rev, token, timeout)),
+        list_commits=_retrying(list_commits),
     )
 
 
@@ -69,8 +110,7 @@ class BaseChoice:
     repo_id: str | None = None
     revision: str = "main"
     local_path: str | None = None
-    origin: str = ""  # option | source | parent
-    key: str | None = None  # the GGUF key that named the repository
+    origin: str = "option"  # the base always comes from --base
     reason: str = ""
 
 
@@ -92,7 +132,8 @@ class GroupResult:
     """Files that carry the same templates and are compared with the same base."""
 
     files: list[str]
-    result: str = "IDENTICAL"  # IDENTICAL | DIFFERENT | ERROR
+    result: str = "IDENTICAL"  # IDENTICAL | OLDER | DIFFERENT | ERROR
+    older_commit: dict[str, str] | None = None  # the earlier base revision whose template equals the target
     base: BaseChoice | None = None
     base_template_source: str = ""
     comparisons: list[TemplateComparison] = field(default_factory=list)
@@ -104,7 +145,9 @@ class CompareResult:
     target: str
     result: str = "IDENTICAL"
     groups: list[GroupResult] = field(default_factory=list)
-    skipped_files: list[str] = field(default_factory=list)
+    skipped_files: list[str] = field(default_factory=list)  # files that were not read
+    later_shards: list[str] = field(default_factory=list)  # files of a split model that hold no template
+    note: str | None = None
     error: str | None = None
 
 
@@ -169,43 +212,84 @@ def _hf_repo_from_value(value: Any) -> ParsedHFTarget | None:
     return parsed_target if parsed_target and not parsed_target.filename else None
 
 
-def find_base(kv: dict[str, Any]) -> BaseChoice | None:
-    """Finds the original model from the GGUF metadata, or returns None.
+SOURCE_KEYS = ("general.source.huggingface.repository", "general.source.url", "general.source.repo_url")
+PARENT_KEY = "general.base_model.0.repo_url"
+_SAFE_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-    The keys under `general.source` name the repository that the file was converted from. They
-    are rare. The keys under `general.base_model.0` name the parent of the model, for example the
-    pretrained model of an instruction-tuned one, so the template there can differ legitimately.
-    A name together with an organization is not used, because the name is written in a form that
-    is not the repository name.
-    """
-    for key in ("general.source.huggingface.repository", "general.source.url", "general.source.repo_url"):
-        target = _hf_repo_from_value(kv.get(key))
-        if target:
-            return BaseChoice(
-                repo_id=target.repo_id,
-                revision=target.revision,
-                origin="source",
-                key=key,
-                reason=f"The file names the repository it was converted from in {key}.",
-            )
-    count = kv.get("general.base_model.count")
-    if isinstance(count, int) and count > 1:
-        return None
-    key = "general.base_model.0.repo_url"
-    target = _hf_repo_from_value(kv.get(key))
-    if target:
-        return BaseChoice(
-            repo_id=target.repo_id,
-            revision=target.revision,
-            origin="parent",
-            key=key,
-            reason=(
-                f"The file names its parent model in {key}. This is the model that the converted "
-                "model was trained from, not always the model that was converted, so its template "
-                "can differ without any harm. Use --base to name the original model."
-            ),
+
+def metadata_references(kv: dict[str, Any]) -> list[dict[str, str]]:
+    """What the metadata of a file says about the model it comes from. Each entry has the key,
+    what the key means, the text of the value and, when the value names a Hugging Face
+    repository, its id. The file wrote all of this itself, so none of it is used as a base."""
+    out: list[dict[str, str]] = []
+    for key in (*SOURCE_KEYS, PARENT_KEY):
+        value = kv.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        target = _hf_repo_from_value(value)
+        repo = target.repo_id if target and _SAFE_REPO_ID.match(target.repo_id) else ""
+        meaning = (
+            "the parent of the model, which is often not the model that was converted"
+            if key == PARENT_KEY
+            else "the repository the file says it was converted from"
         )
-    return None
+        out.append({"key": key, "meaning": meaning, "value": value.strip()[:200], "repo_id": repo})
+    return out
+
+
+def no_base_message(target: str, references: list[dict[str, str]]) -> str:
+    """The text for a file when `--base` was not given."""
+    if not references:
+        return (
+            "No --base was given, and the metadata of the file names no repository. "
+            "Name the original model with --base, as a Hugging Face repository or a local template file."
+        )
+    lines = ["No --base was given. The metadata of the file says:"]
+    for ref in references:
+        lines.append(f"  {ref['key']} = {ref['value']} ({ref['meaning']})")
+    lines.append(
+        "This comes from the file itself and proves nothing. A modified file can name any repository, "
+        "including one that its author controls and that holds the same template. Compare against a "
+        "repository that you trust."
+    )
+    repos = list(dict.fromkeys(r["repo_id"] for r in references if r["repo_id"]))
+    if repos:
+        lines.append("If you trust one of these repositories, run:")
+        for repo in repos:
+            lines.append(f"  gguf-radar compare-template {shlex.quote(target)} --base {shlex.quote(repo)}")
+    return "\n".join(lines)
+
+
+def escape_control(text: str, keep_newline: bool = False) -> str:
+    """Makes text from a model file or a repository safe to print. Control characters, including
+    ESC, DEL, a lone carriage return and the C1 range, and the characters that change the
+    direction of text or end a line in Unicode, are written in a visible form. A tab is kept,
+    and a newline is kept when `keep_newline` is true."""
+    out: list[str] = []
+    for ch in text:
+        o = ord(ch)
+        if ch == "\t" or (ch == "\n" and keep_newline):
+            out.append(ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif o < 0x20 or 0x7F <= o <= 0x9F:
+            out.append(f"\\x{o:02x}")
+        elif o in (0x2028, 0x2029) or 0x200B <= o <= 0x200F or 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069:
+            out.append(f"\\u{o:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _diff_lines(text: str) -> list[str]:
+    """The lines of a template for a diff. A line ending of `\\r\\n` counts as `\\n` and one final
+    newline is dropped, as in `normalize_template`. A lone carriage return stays in the text."""
+    text = text.replace("\r\n", "\n")
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text.split("\n")
 
 
 def parse_base_option(value: str) -> BaseChoice:
@@ -300,8 +384,8 @@ def compare_templates(base: dict[str, str], target: dict[str, str]) -> list[Temp
         cmp.status = "ONLY_IN_TARGET" if b is None else "ONLY_IN_BASE" if t is None else "DIFFERENT"
         cmp.diff = list(
             difflib.unified_diff(
-                (b or "").splitlines(keepends=False),
-                (t or "").splitlines(keepends=False),
+                _diff_lines(b) if b is not None else [],
+                _diff_lines(t) if t is not None else [],
                 fromfile=f"base:{name}",
                 tofile=f"target:{name}",
                 lineterm="",
@@ -313,6 +397,35 @@ def compare_templates(base: dict[str, str], target: dict[str, str]) -> list[Temp
         cmp.findings_only_in_target = [f for f in cmp.target_findings if _finding_key(f) not in base_keys]
         out.append(cmp)
     return out
+
+
+def _same_templates(base: dict[str, str], target: dict[str, str]) -> bool:
+    return base.keys() == target.keys() and all(
+        normalize_template(base[n]) == normalize_template(target[n]) for n in base
+    )
+
+
+def _find_older_revision(
+    base: BaseChoice, target: dict[str, str], hub: HubClient
+) -> dict[str, str] | None:
+    """Looks for an earlier revision of the base repository whose templates equal the target's.
+    It examines at most `MAX_HISTORY_COMMITS` commits before the requested revision, newest first,
+    and skips a commit whose template files cannot be read."""
+    assert base.repo_id is not None
+    try:
+        commits = hub.list_commits(base.repo_id, base.revision)
+    except Exception:
+        return None
+    for commit in commits[1:MAX_HISTORY_COMMITS + 1]:  # the first commit is the requested revision
+        try:
+            templates, _ = load_base_templates(
+                BaseChoice(repo_id=base.repo_id, revision=commit["id"]), hub
+            )
+        except (CompareError, ValueError):
+            continue
+        if _same_templates(templates, target):
+            return {"id": commit["id"], "date": commit.get("date", "")}
+    return None
 
 
 def _target_files(
@@ -348,13 +461,13 @@ def _target_files(
             raise CompareError(f"Hugging Face API error HTTP {exc.code}: {exc.reason}") from exc
         except OSError as exc:
             raise CompareError(f"Failed to query Hugging Face API: {exc}") from exc
-        names = [f for f in files if f.lower().endswith(".gguf") and "-00002-of-" not in f.lower()
-                 and "-00003-of-" not in f.lower()]
-        if not names:
-            names = [f for f in files if f.lower().endswith(".gguf")]
+        # Every GGUF file is read. A file name says nothing about what a file holds.
+        names = [f for f in files if f.lower().endswith(".gguf")]
         if not names:
             raise CompareError(f"No .gguf files found in {parsed.repo_id}.")
     kept, skipped = names[:max_files], names[max_files:]
+    if parsed.filename:
+        skipped = []
     return [(f"{parsed.repo_id}/{n}", reader(parsed.repo_id, n, parsed.revision)) for n in kept], [
         f"{parsed.repo_id}/{n}" for n in skipped
     ]
@@ -397,12 +510,13 @@ def compare_target(
             fail(name, f"Cannot read the metadata: {exc}")
             continue
         templates = templates_from_gguf_metadata(kv)
-        base = explicit or find_base(kv)
+        split_no = kv.get("split.no")
+        if not templates and isinstance(split_no, int) and split_no > 0:
+            res.later_shards.append(name)  # a later part of a split model, by its metadata
+            continue
+        base = explicit
         if base is None:
-            fail(name, (
-                "The file does not name the model it was converted from. "
-                "Name the original model with --base, as a Hugging Face repository or a local template file."
-            ))
+            fail(name, no_base_message(target, metadata_references(kv)))
             continue
         key = (base.repo_id, base.revision, base.local_path,
                tuple(sorted((n, hashlib.sha256(t.encode("utf-8", errors="replace")).hexdigest())
@@ -429,9 +543,24 @@ def compare_target(
             group.comparisons = compare_templates(base_templates, pending[key])
             differs = any(c.status != "IDENTICAL" for c in group.comparisons)
             group.result = "DIFFERENT" if differs else "IDENTICAL"
+            if differs and group.base.repo_id:
+                group.older_commit = _find_older_revision(group.base, pending[key], hub)
+                if group.older_commit:
+                    group.result = "OLDER"
         res.groups.append(group)
     res.groups.extend(failed.values())
 
     results = {g.result for g in res.groups}
-    res.result = "DIFFERENT" if "DIFFERENT" in results else "ERROR" if "ERROR" in results else "IDENTICAL"
+    if res.skipped_files and not results & {"DIFFERENT", "ERROR"}:
+        results.add("ERROR")
+        res.note = (
+            f"{len(res.skipped_files)} GGUF file(s) were not read, so the result is not complete. "
+            "Raise --max-files, or name one file."
+        )
+    for outcome in ("DIFFERENT", "ERROR", "OLDER"):
+        if outcome in results:
+            res.result = outcome
+            break
+    else:
+        res.result = "IDENTICAL"
     return res

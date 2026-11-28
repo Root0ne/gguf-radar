@@ -6,7 +6,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
-- The `compare-template` command compares the chat template of a GGUF file or of a Hugging Face repository with the template of the original model, without depending on attack patterns. The original model comes from `--base` or from the GGUF metadata. It reports `IDENTICAL` or `DIFFERENT`, prints a diff and the findings of the template check for both sides, and exits with 0, 2 or 1. [Comparing a chat template with the original model](docs/comparing-templates.md) describes it.
+- The `compare-template` command compares the chat template of a GGUF file or of a Hugging Face repository with the template of the original model, without depending on attack patterns. The original model must be named with `--base`, because the metadata of a file cannot vouch for itself. It reports `IDENTICAL`, `OLDER` or `DIFFERENT`, prints a diff and the findings of the template check for both sides, and exits with 0, 2 or 1. `OLDER` means that the template equals an earlier revision of the base. The command reads every GGUF file of a repository, repeats failed requests and writes control characters of the model file in a visible form. [Comparing a chat template with the original model](docs/comparing-templates.md) describes it.
 - A check against clean public models. `scripts/check_clean_models.py` scans 19 pinned Hugging Face repositories without a download and 7 pinned GGUF files that it downloads completely, and it fails if any of them is not `CLEAN`. The `Clean models` workflow runs it every week and in pull requests that change `src/`. [Contributing](CONTRIBUTING.md#check-against-clean-public-models) describes how to run it.
 
 ### Fixed
