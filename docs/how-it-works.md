@@ -33,7 +33,18 @@ The padding before the weights should contain only zeros. Some files use a large
 
 ## Zero-scale blocks
 
-Quantized weights are stored in small blocks. Each block has a scale, and every value in the block is multiplied by that scale when the model loads. If the scale is zero, the values in the block never affect the model, so they can be used to hide data. GGUF Radar checks blocks of the `Q8_0` and `Q4_K` types for this and also reports scales stored as negative zero. This check needs the whole file, so it runs only on files on your disk.
+Quantized weights are stored in small blocks. Each block has a scale, and every value in the block is multiplied by that scale when the model loads. If the scale is zero, the values in the block never affect the model, so they can be used to hide data.
+
+A zero scale with data behind it is also a normal result of quantization. The quantizer calculates the scale with 32-bit precision, writes the values, and then stores the scale with 16-bit precision. When all the weights in a block are very small, roughly below 0.000004, the stored scale rounds to zero while the values are already written. Models with pruned, untrained or very small weights contain many such blocks, and they are harmless.
+
+GGUF Radar therefore does not treat these bytes as a finding. It counts them, shows the count as a note, and looks for four signs that something else wrote them:
+
+- **The quantizer cannot have written the block.** In the `Q8_0` format, the quantizer always maps the largest value of a block to 127 or -127, and it never writes -128. A zero-scale block that breaks this rule gives the verdict `SUSPICIOUS`.
+- **The bytes are as flat as encrypted data.** Values written by the quantizer follow the bell shape of the weights, so some values are much more common than others. Encrypted and compressed data uses every value equally often. GGUF Radar measures this in windows of 4096 bytes, and a flat window gives the verdict `SUSPICIOUS`.
+- **The bytes are recognisable content.** If a zero-scale block starts with a known file signature, such as a program or a ZIP archive, or if it is filled with readable text, the verdict is `MALICIOUS`.
+- **A scale is stored as negative zero.** The quantizer never writes negative zero, so the verdict is `SUSPICIOUS`.
+
+These checks cover the `Q8_0` and `Q4_K` block types. They need the whole file, so they run only on files on your disk.
 
 ## Rebuilding a clean copy
 

@@ -7,8 +7,8 @@ GGUF Radar gives every file a verdict. When a target contains several files, suc
 | Verdict | When GGUF Radar gives it |
 | --- | --- |
 | `CLEAN` | No check found anything. |
-| `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key or a scale stored as negative zero. |
-| `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or data inside zero-scale blocks. |
+| `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero or zero-scale blocks whose bytes do not look like quantizer output. |
+| `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or a file signature or readable text inside zero-scale blocks. |
 | `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. |
 
 ## Exit codes
@@ -28,7 +28,8 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Info** shows the GGUF version, the model architecture, the file size and the alignment value.
 - **Overlay** means there are bytes after the point where the model data should end. The number shows how many, and the entropy value shows how random they look. Values close to 8 mean compressed or encrypted data.
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
-- **Dead blocks** means some quantization blocks have a zero scale but still carry data.
+- **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature or readable text, they do not look like quantizer output, or a scale is stored as negative zero.
+- **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why.
 - **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
 
 ## Chat template findings
@@ -65,7 +66,11 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `expected_eof` | The offset where the model data should end. |
 | `overlay_bytes`, `overlay_entropy`, `overlay_magic` | The size, randomness and recognised file signatures of the data after that offset. |
 | `slack_nonzero_bytes` | How many padding bytes are not zero. |
-| `dead_block_payloads`, `neg_zero_scales` | How many zero-scale blocks carry data and how many scales are negative zero. |
+| `zero_scale_data_blocks` | How many zero-scale blocks hold bytes that are not zero. This number alone does not change the verdict. |
+| `dead_block_payloads` | How many of those blocks hold bytes that do not look like quantizer output. |
+| `zero_scale_content` | Recognised content in zero-scale bytes, such as a file signature or readable text. |
+| `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. |
+| `neg_zero_scales` | How many scales are stored as negative zero. |
 | `duplicate_keys` | Metadata keys that appear more than once. |
 | `template_findings`, `template_risk_score`, `template_sha256` | The template findings, the risk score and the template fingerprint. |
 | `anomalies` | Plain-text notes about anything unusual in the file structure. |

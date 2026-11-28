@@ -216,7 +216,14 @@ class DeadBlockStegoReport:
     total_blocks_scanned: int = 0
     zero_scale_blocks: int = 0
     neg_zero_scale_blocks: int = 0
+    # Zero-scale blocks that hold non-zero bytes. The quantizer leaves such bytes behind
+    # when a small scale rounds to zero, so this count alone does not affect the verdict.
+    zero_scale_data_blocks: int = 0
+    # Of those, the blocks whose bytes do not look like quantizer output: Q8_0 blocks that break
+    # the quantizer's rule, and blocks in a stretch that is as flat as encrypted data.
     nonzero_payload_in_dead_blocks: int = 0
+    # Recognisable content found in zero-scale bytes, such as a file signature or readable text.
+    content_evidence: list[str] = field(default_factory=list)
     suspicious_tensors: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -569,10 +576,14 @@ def parse_gguf_stream(
     dead_report: DeadBlockStegoReport | None = None
     if inspect_dead_blocks and not is_partial_buffer and tensor_dir_complete:
         dead_report = scan_dead_blocks(reader, tensors, max_tensors=max_dead_block_tensors)
+        if dead_report.content_evidence:
+            anomalies.append(
+                "Zero-scale blocks hold recognisable content: " + ", ".join(dead_report.content_evidence)
+            )
         if dead_report.nonzero_payload_in_dead_blocks > 0:
             anomalies.append(
-                f"Dead-block steganography detected: {dead_report.nonzero_payload_in_dead_blocks} "
-                f"zero-scale block(s) carry non-zero hidden payload bytes"
+                f"Zero-scale blocks hold bytes that do not look like quantizer output: "
+                f"{dead_report.nonzero_payload_in_dead_blocks} block(s)"
             )
         if dead_report.neg_zero_scale_blocks > 0:
             anomalies.append(
@@ -603,11 +614,129 @@ def parse_gguf_stream(
     )
 
 
+# A stretch of zero-scale bytes is tested for flatness in windows of this many bytes.
+ZERO_SCALE_FLAT_WINDOW_BYTES = 4096
+# Non-uniformity of the 4-bit values in a window, 16 * sum(p^2) - 1. Random bytes stay below 0.005
+# at this window size. Quantizer output measured on real models stays above 0.02 for Q4_K and
+# above 0.045 for Q8_0, with a typical value of 0.19 and 0.10.
+ZERO_SCALE_FLAT_MAX = 0.01
+ZERO_SCALE_TEXT_MIN_RATIO = 0.9
+ZERO_SCALE_TEXT_MIN_DISTINCT = 8
+ZERO_SCALE_TEXT_MIN_WHITESPACE = 0.03
+ZERO_SCALE_TEXT_MIN_RUN = 4
+ZERO_SCALE_MAX_PE_CANDIDATES = 64
+_IS_TEXT_BYTE = np.zeros(256, dtype=bool)
+_IS_TEXT_BYTE[0x20:0x7F] = True
+_IS_TEXT_BYTE[[0x09, 0x0A, 0x0D]] = True
+_IS_WHITESPACE_BYTE = np.zeros(256, dtype=bool)
+_IS_WHITESPACE_BYTE[[0x09, 0x0A, 0x0D, 0x20]] = True
+
+
+def _flat_rows(rows: np.ndarray) -> np.ndarray:
+    """Marks the rows that lie in a window whose bytes are as flat as encrypted or compressed data.
+
+    Values written by the quantizer follow the bell shape of the weights, so some 4-bit values are
+    much more common than others. Encrypted and compressed data uses all of them equally often.
+    """
+    n_rows, width = rows.shape
+    window = max(1, ZERO_SCALE_FLAT_WINDOW_BYTES // width)
+    flat = np.zeros(n_rows, dtype=bool)
+    if n_rows < window:
+        return flat
+    starts = list(range(0, n_rows - window + 1, window))
+    if n_rows % window:
+        starts.append(n_rows - window)
+    for begin in range(0, len(starts), 1024):
+        chunk = starts[begin : begin + 1024]
+        body = np.stack([rows[i : i + window] for i in chunk]).reshape(len(chunk), -1)
+        low, high = body & 0x0F, body >> 4
+        hist = np.stack([(low == v).sum(axis=1) + (high == v).sum(axis=1) for v in range(16)], axis=1)
+        prob = hist / hist.sum(axis=1, keepdims=True)
+        non_uniformity = 16.0 * (prob * prob).sum(axis=1) - 1.0
+        for i in np.flatnonzero(non_uniformity < ZERO_SCALE_FLAT_MAX):
+            flat[chunk[i] : chunk[i] + window] = True
+    return flat
+
+
+def _signature_hits(rows: np.ndarray, run_start: np.ndarray) -> list[str]:
+    """Names known file signatures at the start of zero-scale blocks.
+
+    Signatures of four bytes or more are looked for at the start of every block. Shorter ones match
+    by chance too easily, so they are looked for only where a stretch of zero-scale blocks begins.
+    """
+    hits: list[str] = []
+    for sig, label in EMBEDDED_MAGIC_SIGNATURES:
+        where = rows if len(sig) >= 4 else rows[run_start]
+        if where.shape[0] and bool(np.any(np.all(where[:, : len(sig)] == np.frombuffer(sig, dtype=np.uint8), axis=1))):
+            if label not in hits:
+                hits.append(label)
+    if not any("PE/MZ" in h for h in hits):
+        candidates = np.flatnonzero(run_start & (rows[:, 0] == 0x4D) & (rows[:, 1] == 0x5A))
+        for i in candidates[:ZERO_SCALE_MAX_PE_CANDIDATES]:
+            data = rows[i : i + max(1, 4096 // rows.shape[1])].tobytes()
+            if len(data) >= 64:
+                pe_rel = struct.unpack_from("<I", data, 60)[0]
+                if 0 < pe_rel < len(data) - 4 and data[pe_rel : pe_rel + 4] == b"PE\x00\x00":
+                    hits.append("Windows PE/MZ Executable")
+                    break
+    return hits
+
+
+def _has_readable_text(rows: np.ndarray) -> bool:
+    """Reports whether any of the given blocks is filled with readable text."""
+    if rows.shape[0] == 0:
+        return False
+    text_rows = rows[_IS_TEXT_BYTE[rows].mean(axis=1) >= ZERO_SCALE_TEXT_MIN_RATIO]
+    # One repeated printable byte is what a block of equal values looks like. It is not text.
+    return text_rows.shape[0] > 0 and int(np.unique(text_rows).size) >= ZERO_SCALE_TEXT_MIN_DISTINCT
+
+
+def _has_readable_text_with_peaks(rows: np.ndarray, block_index: np.ndarray) -> bool:
+    """Looks for readable text in Q8_0 blocks that follow the quantizer's rule.
+
+    Such a block holds at least one 127 or -127. Text with one of these bytes added to every block
+    follows the rule too, so these bytes are left out of the count. Small weights of one sign are
+    printable bytes as well, and now and then a single block of them passes as text. Three more
+    conditions keep them apart from real text: the text must fill several blocks in a row, it must
+    contain spaces or line breaks, and it must use several different characters.
+    """
+    if rows.shape[0] == 0:
+        return False
+    counted = rows.shape[1] - np.sum((rows == 0x7F) | (rows == 0x81), axis=1)
+    text_like = _IS_TEXT_BYTE[rows].sum(axis=1) >= ZERO_SCALE_TEXT_MIN_RATIO * np.maximum(counted, 1)
+    idx = block_index[text_like]
+    if idx.size < ZERO_SCALE_TEXT_MIN_RUN:
+        return False
+    # Give every stretch of consecutive blocks its own number, then keep the long stretches.
+    stretch = np.cumsum(np.diff(idx, prepend=idx[0] - 2) != 1)
+    long_enough = np.bincount(stretch)[stretch] >= ZERO_SCALE_TEXT_MIN_RUN
+    text_rows = rows[text_like][long_enough]
+    if text_rows.shape[0] == 0 or int(np.unique(text_rows).size) < ZERO_SCALE_TEXT_MIN_DISTINCT:
+        return False
+    return float(_IS_WHITESPACE_BYTE[text_rows].mean()) >= ZERO_SCALE_TEXT_MIN_WHITESPACE
+
+
 def scan_dead_blocks(
     reader: _SafeReader, tensors: list[TensorEntry], max_tensors: int = 64
 ) -> DeadBlockStegoReport:
-    """Scans Q8_0 and Q4_K tensors for zero-scale dead-block steganography and 0x8000 scales."""
+    """Inspects the bytes stored under zero scales in Q8_0 and Q4_K tensors.
+
+    A zero scale with non-zero bytes behind it is a normal result of quantization. The quantizer
+    computes the scale in 32-bit floats and stores it in 16 bits, so a block of very small weights
+    can end up with a stored scale of zero while its values are already written. Such bytes are
+    counted but are not treated as a finding. These things are treated as findings:
+
+    - A Q8_0 block that the quantizer cannot have written. The quantizer maps the largest value
+      of every block to 127 or -127 and never writes -128.
+    - A stretch of zero-scale bytes that is as flat as encrypted or compressed data. The zero-scale
+      blocks of all tensors of one type are tested as one sequence, so that data split into small
+      pieces across many tensors is still seen.
+    - A zero-scale block that starts with a known file signature or that is readable text.
+    - A scale stored as negative zero, which the quantizer never writes.
+    """
     rep = DeadBlockStegoReport()
+    # Per quantization type: the report entry, the value bytes and the rule result of every tensor.
+    pooled: dict[int, list[tuple[dict[str, Any], np.ndarray, np.ndarray]]] = {}
     candidates = [t for t in tensors if t.ggml_type in (GGMLQuantType.Q8_0, GGMLQuantType.Q4_K)]
     for te in candidates[:max_tensors]:
         if te.byte_size == 0:
@@ -615,43 +744,84 @@ def scan_dead_blocks(
         rep.tensors_scanned += 1
         reader.seek(te.abs_offset)
         raw = reader.read_exact(te.byte_size)
-        if te.ggml_type == GGMLQuantType.Q8_0:
+        is_q8_0 = te.ggml_type == GGMLQuantType.Q8_0
+        if is_q8_0:
             blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
             scales_u16 = blocks[:, 0].astype(np.uint16) | (blocks[:, 1].astype(np.uint16) << 8)
-            qs_nonzero = np.any(blocks[:, 2:] != 0, axis=1)
-            is_pos_zero = scales_u16 == 0x0000
             is_neg_zero = scales_u16 == 0x8000
-            is_zero = is_pos_zero | is_neg_zero
-            dead_payload = is_zero & qs_nonzero
+            is_zero = (scales_u16 & 0x7FFF) == 0
+            payload = blocks[:, 2:]
+            values = payload
         else:
             blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 144)
             d_u16 = blocks[:, 0].astype(np.uint16) | (blocks[:, 1].astype(np.uint16) << 8)
             dmin_u16 = blocks[:, 2].astype(np.uint16) | (blocks[:, 3].astype(np.uint16) << 8)
             is_neg_zero = (d_u16 == 0x8000) | (dmin_u16 == 0x8000)
             is_zero = ((d_u16 & 0x7FFF) == 0) & ((dmin_u16 & 0x7FFF) == 0)
-            qs_nonzero = np.any(blocks[:, 4:] != 0, axis=1)
-            dead_payload = is_zero & qs_nonzero
+            payload = blocks[:, 4:]
+            values = blocks[:, 16:]
 
         n_blks = int(blocks.shape[0])
         n_zero = int(np.sum(is_zero))
         n_neg_zero = int(np.sum(is_neg_zero))
-        n_dead_payload = int(np.sum(dead_payload))
+        data_idx = np.flatnonzero(is_zero & np.any(payload != 0, axis=1))
+        n_data = int(data_idx.size)
+
+        n_rule_breakers = 0
+        evidence: list[str] = []
+        rule_breaker = np.zeros(0, dtype=bool)
+        if n_data > 0:
+            rows = payload[data_idx]
+            if is_q8_0:
+                has_peak = np.any((rows == 0x7F) | (rows == 0x81), axis=1)
+                rule_breaker = ~has_peak | np.any(rows == 0x80, axis=1)
+            else:
+                # Q4_K has no rule of this kind that holds for every quantizer setting.
+                rule_breaker = np.zeros(n_data, dtype=bool)
+            n_rule_breakers = int(np.sum(rule_breaker))
+
+            run_start = np.diff(data_idx, prepend=-2) != 1
+            evidence = _signature_hits(rows, run_start)
+            if is_q8_0:
+                has_text = _has_readable_text(rows[rule_breaker]) or _has_readable_text_with_peaks(
+                    rows[~rule_breaker], data_idx[~rule_breaker]
+                )
+            else:
+                has_text = _has_readable_text(rows)
+            if has_text:
+                evidence.append("readable text")
+            for label in evidence:
+                if label not in rep.content_evidence:
+                    rep.content_evidence.append(label)
 
         rep.total_blocks_scanned += n_blks
         rep.zero_scale_blocks += n_zero
         rep.neg_zero_scale_blocks += n_neg_zero
-        rep.nonzero_payload_in_dead_blocks += n_dead_payload
-        if n_dead_payload > 0 or n_neg_zero > 0:
-            rep.suspicious_tensors.append(
-                {
-                    "tensor": te.name,
-                    "type": te.type_name,
-                    "blocks": n_blks,
-                    "zero_scale_blocks": n_zero,
-                    "neg_zero_scale_blocks": n_neg_zero,
-                    "dead_payload_blocks": n_dead_payload,
-                }
-            )
+        rep.zero_scale_data_blocks += n_data
+        if n_data > 0 or n_neg_zero > 0:
+            entry = {
+                "tensor": te.name,
+                "type": te.type_name,
+                "blocks": n_blks,
+                "zero_scale_blocks": n_zero,
+                "neg_zero_scale_blocks": n_neg_zero,
+                "zero_scale_data_blocks": n_data,
+                "not_quantizer_output_blocks": n_rule_breakers,
+                "flat_blocks": 0,
+                "content": evidence,
+            }
+            rep.suspicious_tensors.append(entry)
+            if n_data > 0:
+                pooled.setdefault(te.ggml_type, []).append((entry, values[data_idx], rule_breaker))
+
+    for parts in pooled.values():
+        flat = _flat_rows(np.concatenate([vals for _, vals, _ in parts]))
+        pos = 0
+        for entry, vals, rule_breaker in parts:
+            flat_here = flat[pos : pos + vals.shape[0]]
+            pos += vals.shape[0]
+            entry["flat_blocks"] = int(np.sum(flat_here))
+            rep.nonzero_payload_in_dead_blocks += int(np.sum(rule_breaker | flat_here))
     return rep
 
 
