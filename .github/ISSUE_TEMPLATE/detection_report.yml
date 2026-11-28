@@ -7,8 +7,8 @@ body:
     attributes:
       label: Type
       options:
-        - False positive (clean model flagged)
-        - False negative (malicious model missed)
+        - False positive, a clean model was flagged
+        - False negative, a malicious model was missed
     validations:
       required: true
   - type: input

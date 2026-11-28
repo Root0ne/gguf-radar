@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gguf-radar"
 version = "0.1.0"
-description = "Finds poisoned chat templates and hidden payloads in LLM models (GGUF files, Safetensors chat templates and Hugging Face repositories) and rebuilds clean GGUF files without changing the weights."
+description = "Checks LLM model files for hidden malware and poisoned chat templates without running them, and builds clean copies of GGUF files."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Root0ne" }]

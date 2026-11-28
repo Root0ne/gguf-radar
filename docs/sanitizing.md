@@ -1,0 +1,64 @@
+# Building a clean copy
+
+The `sanitize` command reads a GGUF file and writes a new copy without any of the places where data can hide. The model in the new copy gives exactly the same answers, because its weights do not change.
+
+```bash
+gguf-radar sanitize suspicious.gguf -o clean.gguf
+```
+
+The original file is never changed. The output must be a different file.
+
+## What the clean copy changes
+
+The new file is rebuilt from its parts in a standard layout:
+
+- Everything after the last block of weights is dropped.
+- The padding between the metadata and the weights is filled with zeros.
+- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero.
+- Scales stored as negative zero are rewritten as ordinary zero.
+- If a metadata key appears twice, only the first copy is kept. Use `--keep-last-duplicate` to keep the last copy instead.
+
+None of these changes alter a value that the model uses. Negative zero and ordinary zero are the same number, and the cleared bytes in zero-scale blocks are multiplied by zero when the model loads, so their value never reaches the weights. The test suite confirms this by converting the weights of a test file back to numbers before and after the rebuild and checking that they are identical.
+
+## Replacing or removing the chat template
+
+The rebuild keeps the chat template as it is. If the template is the problem, you have two choices.
+
+Replace it with a template you trust, such as the one published with the original model:
+
+```bash
+gguf-radar sanitize suspicious.gguf -o clean.gguf --replace-template original_template.jinja
+```
+
+Or remove it completely:
+
+```bash
+gguf-radar sanitize suspicious.gguf -o clean.gguf --strip-template
+```
+
+A model without a chat template still works in most runtimes, but it may format conversations differently. Replacing the template with the original one is usually the better choice.
+
+## Reading the summary
+
+The command prints what it changed:
+
+```text
+Sanitized GGUF written to: clean.gguf
+  EOF overlay bytes removed:  4,093 B
+  Slack non-zero bytes wiped: 0 B
+  Dead blocks canonicalized:  0
+  Chat template action:       stripped
+  Model weights:              unchanged, only unused bytes were cleared
+```
+
+Add `--json report.json` to save the same summary as JSON.
+
+## Scan the result
+
+Scan the new file before you use it:
+
+```bash
+gguf-radar scan clean.gguf
+```
+
+A rebuild removes hidden data, but it does not make a harmful template safe. If the scan still reports template findings, replace or remove the template.

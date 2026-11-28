@@ -21,6 +21,7 @@ ruff check src tests
 - A change to detection comes with a test. Build the input with the fixtures in `gguf_radar.cdr.build_test_gguf`, or add a small synthetic file under `tests/fixtures/`. Do not commit real malware, real payloads or full model files.
 - Lowering a verdict, for example from `MALICIOUS` to `SUSPICIOUS`, needs a test for the benign case and a test showing that the malicious case is still caught.
 - Keep runtime dependencies to `numpy` and `jinja2`.
+- If a change affects how GGUF Radar is used or what it reports, update the matching page in `docs/`.
 - Add a line to `CHANGELOG.md` under "Unreleased".
 
 ## Pull requests
