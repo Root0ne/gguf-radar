@@ -19,7 +19,7 @@ from pathlib import Path
 
 from . import __version__
 from .cdr import sanitize_gguf_file
-from .compare_template import CompareResult, GroupResult, compare_target, escape_control, make_hub_client
+from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
 from .hf_scanner import (
     FileScanResult,
     RemoteTargetResult,
@@ -27,6 +27,12 @@ from .hf_scanner import (
     resolve_hf_token,
     scan_targets,
 )
+from .safe_text import escape_control
+
+
+def _esc(text: object, keep_newline: bool = False) -> str:
+    """Text from a model file or a repository, made safe to print."""
+    return escape_control(str(text), keep_newline=keep_newline)
 
 
 def _supports_color() -> bool:
@@ -56,15 +62,15 @@ def _fmt_bytes(n: int | None) -> str:
 
 
 def _print_file_result(f: FileScanResult, color: bool) -> None:
-    print(f"  {_badge(f.verdict, color)} {f.target}")
+    print(f"  {_badge(f.verdict, color)} {_esc(f.target)}")
     if f.error:
-        print(f"      Error: {f.error}")
+        print(f"      Error: {_esc(f.error)}")
         return
     meta_parts = []
     if f.gguf_version is not None:
         meta_parts.append(f"GGUF v{f.gguf_version}")
     if f.architecture:
-        meta_parts.append(f"arch={f.architecture}")
+        meta_parts.append(f"arch={_esc(f.architecture)}")
     if f.file_size is not None:
         meta_parts.append(f"size={_fmt_bytes(f.file_size)}")
     if f.source_type == "hf_gguf":
@@ -74,7 +80,7 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
     if meta_parts:
         print(f"      Info: {', '.join(meta_parts)}")
     if f.overlay_bytes > 0:
-        magic_str = f", magic={f.overlay_magic}" if f.overlay_magic else ""
+        magic_str = f", magic={_esc(f.overlay_magic)}" if f.overlay_magic else ""
         print(
             f"      Overlay: +{f.overlay_bytes:,} bytes past expected EOF "
             f"(entropy={f.overlay_entropy:.2f}{magic_str})"
@@ -82,7 +88,7 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
     if f.slack_nonzero_bytes > 0:
         print(f"      Alignment slack: {f.slack_nonzero_bytes:,} non-zero hidden bytes")
     if f.zero_scale_content:
-        print(f"      Zero-scale blocks: hidden content found ({', '.join(f.zero_scale_content)})")
+        print(f"      Zero-scale blocks: hidden content found ({_esc(', '.join(f.zero_scale_content))})")
     if f.dead_block_payloads > 0:
         print(
             f"      Zero-scale blocks: {f.dead_block_payloads:,} block(s) hold bytes "
@@ -98,10 +104,10 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
     if f.template_findings:
         print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
         for tf in f.template_findings:
-            print(f"        - [{tf.severity}] {tf.category}: {tf.description}")
+            print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}")
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
-            print(f"      Anomaly: {anom}")
+            print(f"      Anomaly: {_esc(anom)}")
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -110,7 +116,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         try:
             targets.extend(load_target_list(args.list))
         except Exception as exc:
-            print(f"Error reading target list {args.list}: {exc}", file=sys.stderr)
+            print(f"Error reading target list {_esc(args.list)}: {_esc(exc)}", file=sys.stderr)
             return 1
 
     if not targets:
@@ -137,20 +143,26 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.json:
         out_path = Path(args.json)
         if str(out_path) == "-":
-            print(json.dumps(payload, indent=2, ensure_ascii=False))
+            print(json.dumps(payload, indent=2, ensure_ascii=True))
         else:
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
 
     if args.json != "-":
         color = _supports_color() and not args.no_color
         for r in results:
             header = r.repo_id or r.target
-            print(f"{_badge(r.verdict, color)} {header}")
+            print(f"{_badge(r.verdict, color)} {_esc(header)}")
             if r.error and not r.files:
-                print(f"  Note: {r.error}")
+                print(f"  Note: {_esc(r.error)}")
             for f in r.files:
                 _print_file_result(f, color)
+            if r.files_not_scanned:
+                print(f"  Not scanned: {len(r.files_not_scanned)} GGUF file(s), left out by --max-files:")
+                for name in r.files_not_scanned:
+                    print(f"    {_esc(name)}")
+                if r.files:
+                    print(f"  Note: {_esc(r.error)}")
             print()
 
         counts = {"MALICIOUS": 0, "SUSPICIOUS": 0, "CLEAN": 0, "ERROR": 0}
@@ -163,18 +175,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             f"CLEAN={counts['CLEAN']} ERROR={counts['ERROR']}"
         )
         if args.json:
-            print(f"JSON report written to: {args.json}")
+            print(f"JSON report written to: {_esc(args.json)}")
 
     if any(r.verdict in ("MALICIOUS", "SUSPICIOUS") for r in results):
         return 2
     if any(r.verdict == "ERROR" for r in results):
         return 1
     return 0
-
-
-def _esc(text: object, keep_newline: bool = False) -> str:
-    """Text from a model file or a repository, made safe to print."""
-    return escape_control(str(text), keep_newline=keep_newline)
 
 
 def _print_findings(label: str, findings: list[dict[str, str]]) -> None:
@@ -197,7 +204,7 @@ def _print_compare_group(g: GroupResult) -> None:
     if g.base_template_source:
         print(f"Base template read from: {_esc(g.base_template_source)}")
     if g.error:
-        print(f"Could not compare: {_esc(g.error, keep_newline=True)}")
+        print(f"Could not compare: {_esc(g.error, keep_newline=g.error_has_lines)}")
         return
     if g.older_commit:
         print(
@@ -250,7 +257,7 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
 
     if args.json != "-":
         if res.error:
-            print(f"Error: {_esc(res.error, keep_newline=True)}", file=sys.stderr)
+            print(f"Error: {_esc(res.error)}", file=sys.stderr)
         else:
             print(res.result)
             print(f"Target: {_esc(res.target)}")
@@ -270,7 +277,7 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
             if res.note:
                 print(res.note)
         if args.json:
-            print(f"JSON report written to: {args.json}")
+            print(f"JSON report written to: {_esc(args.json)}")
 
     return {"IDENTICAL": 0, "OLDER": 0, "DIFFERENT": 2}.get(res.result, 1)
 
@@ -289,17 +296,17 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
             strip_template=args.strip_template,
         )
     except Exception as exc:
-        print(f"Sanitization failed: {exc}", file=sys.stderr)
+        print(f"Sanitization failed: {_esc(exc)}", file=sys.stderr)
         return 1
 
     if args.json:
-        text = json.dumps(asdict(res), indent=2, ensure_ascii=False)
+        text = json.dumps(asdict(res), indent=2, ensure_ascii=True)
         if args.json == "-":
             print(text)
         else:
             Path(args.json).write_text(text + "\n", encoding="utf-8")
     else:
-        print(f"Sanitized GGUF written to: {res.output_path}")
+        print(f"Sanitized GGUF written to: {_esc(res.output_path)}")
         print(f"  Input size:                 {_fmt_bytes(res.input_size)} ({res.input_size:,} B)")
         print(f"  Output size:                {_fmt_bytes(res.output_size)} ({res.output_size:,} B)")
         print(f"  Bytes reclaimed:            {res.bytes_reclaimed:,} B")
@@ -309,7 +316,7 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  Dead blocks canonicalized:  {res.dead_blocks_canonicalized}")
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
-        print(f"  Chat template action:       {res.template_action}")
+        print(f"  Chat template action:       {_esc(res.template_action)}")
         print("  Model weights:              unchanged, only unused bytes were cleared")
     return 0
 
@@ -360,8 +367,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument(
         "--max-files",
         type=int,
-        default=20,
-        help="The most GGUF files to check in one Hugging Face repository. The default is 20.",
+        default=None,
+        help=(
+            "The most GGUF files to check in one Hugging Face repository. The default is to check every file. "
+            "The files that the limit leaves out are listed, and the repository is then not reported as CLEAN."
+        ),
     )
     p_scan.add_argument(
         "--timeout",

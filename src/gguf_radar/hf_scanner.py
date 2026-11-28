@@ -99,6 +99,7 @@ class RemoteTargetResult:
     repo_id: str | None = None
     verdict: str = "CLEAN"
     files: list[FileScanResult] = field(default_factory=list)
+    files_not_scanned: list[str] = field(default_factory=list)  # GGUF files that a limit left out
     error: str | None = None
 
 
@@ -560,7 +561,7 @@ def _scan_remote_template_file(
 def scan_hf_target(
     raw_target: str,
     token: str | None = None,
-    max_files_per_repo: int = 20,
+    max_files_per_repo: int | None = None,
     include_tokenizer_config: bool = True,
     timeout: int = 30,
 ) -> RemoteTargetResult:
@@ -618,13 +619,9 @@ def scan_hf_target(
 
     siblings = meta.get("siblings") or []
     rfilenames = [s.get("rfilename", "") for s in siblings if s.get("rfilename")]
-    gguf_files = [
-        fn
-        for fn in rfilenames
-        if fn.lower().endswith(".gguf") and "-00002-of-" not in fn.lower() and "-00003-of-" not in fn.lower()
-    ]
-    if not gguf_files:
-        gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
+    # Every GGUF file is scanned. A file name says nothing about what a file holds, and a later
+    # shard of a split model is a GGUF file with its own header and its own end.
+    gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
 
     tmpl_files = [fn for fn in TEMPLATE_FILES if fn in rfilenames]
 
@@ -633,7 +630,9 @@ def scan_hf_target(
         out.verdict = "CLEAN"
         return out
 
-    for fn in gguf_files[:max_files_per_repo]:
+    limit = len(gguf_files) if max_files_per_repo is None else max(0, max_files_per_repo)
+    out.files_not_scanned = [f"{parsed.repo_id}/{fn}" for fn in gguf_files[limit:]]
+    for fn in gguf_files[:limit]:
         out.files.append(
             scan_remote_gguf_file(
                 parsed.repo_id, fn, revision=parsed.revision, token=token, timeout=timeout
@@ -649,6 +648,13 @@ def scan_hf_target(
                 out.files.append(t_res)
 
     out.verdict = _combine_verdicts([f.verdict for f in out.files])
+    if out.files_not_scanned and out.verdict == "CLEAN":
+        # The target was not read completely, so it is reported like a target that could not be read.
+        out.verdict = "ERROR"
+        out.error = (
+            f"{len(out.files_not_scanned)} GGUF file(s) were not scanned because of --max-files, "
+            "so the repository was not checked completely"
+        )
     return out
 
 
@@ -668,7 +674,7 @@ def scan_targets(
     targets: list[str],
     token: str | None = None,
     workers: int = 4,
-    max_files_per_repo: int = 20,
+    max_files_per_repo: int | None = None,
     timeout: int = 30,
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""

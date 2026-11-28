@@ -9,7 +9,7 @@ GGUF Radar gives every file a verdict. When a target contains several files, suc
 | `CLEAN` | No check found anything. |
 | `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero or zero-scale blocks whose bytes do not look like quantizer output. |
 | `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or a file signature or readable text inside zero-scale blocks. |
-| `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. |
+| `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. A Hugging Face repository is also `ERROR` when `--max-files` left GGUF files out and nothing else was found, because it was not checked completely. |
 
 ## Exit codes
 

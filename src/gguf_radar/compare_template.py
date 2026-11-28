@@ -29,6 +29,7 @@ from .hf_scanner import (
     read_repo_file,
 )
 from .parser import parse_gguf_file
+from .safe_text import escape_control  # noqa: F401  (re-exported)
 from .template_ast import analyze_chat_template
 
 DEFAULT_NAME = "default"
@@ -138,6 +139,7 @@ class GroupResult:
     base_template_source: str = ""
     comparisons: list[TemplateComparison] = field(default_factory=list)
     error: str | None = None
+    error_has_lines: bool = False  # the error is text written by the tool, with its own line breaks
 
 
 @dataclass
@@ -246,7 +248,9 @@ def no_base_message(target: str, references: list[dict[str, str]]) -> str:
         )
     lines = ["No --base was given. The metadata of the file says:"]
     for ref in references:
-        lines.append(f"  {ref['key']} = {ref['value']} ({ref['meaning']})")
+        # The key and the value come from the file. Newlines are escaped as well, so that only
+        # the line breaks written here remain.
+        lines.append(f"  {escape_control(ref['key'])} = {escape_control(ref['value'])} ({ref['meaning']})")
     lines.append(
         "This comes from the file itself and proves nothing. A modified file can name any repository, "
         "including one that its author controls and that holds the same template. Compare against a "
@@ -258,29 +262,6 @@ def no_base_message(target: str, references: list[dict[str, str]]) -> str:
         for repo in repos:
             lines.append(f"  gguf-radar compare-template {shlex.quote(target)} --base {shlex.quote(repo)}")
     return "\n".join(lines)
-
-
-def escape_control(text: str, keep_newline: bool = False) -> str:
-    """Makes text from a model file or a repository safe to print. Control characters, including
-    ESC, DEL, a lone carriage return and the C1 range, and the characters that change the
-    direction of text or end a line in Unicode, are written in a visible form. A tab is kept,
-    and a newline is kept when `keep_newline` is true."""
-    out: list[str] = []
-    for ch in text:
-        o = ord(ch)
-        if ch == "\t" or (ch == "\n" and keep_newline):
-            out.append(ch)
-        elif ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif o < 0x20 or 0x7F <= o <= 0x9F:
-            out.append(f"\\x{o:02x}")
-        elif o in (0x2028, 0x2029) or 0x200B <= o <= 0x200F or 0x202A <= o <= 0x202E or 0x2066 <= o <= 0x2069:
-            out.append(f"\\u{o:04x}")
-        else:
-            out.append(ch)
-    return "".join(out)
 
 
 def _diff_lines(text: str) -> list[str]:
@@ -494,10 +475,13 @@ def compare_target(
     pending: dict[tuple, dict[str, str]] = {}
     failed: dict[str, GroupResult] = {}
 
-    def fail(name: str, message: str) -> None:
+    def fail(name: str, message: str, has_lines: bool = False) -> None:
         if message not in failed:
-            failed[message] = GroupResult(files=[], result="ERROR", error=message)
+            failed[message] = GroupResult(files=[], result="ERROR", error=message, error_has_lines=has_lines)
         failed[message].files.append(name)
+
+    shard_claims: list[tuple[str, Any, Any]] = []
+    first_shard_counts: set[int] = set()
 
     for name, read_meta in files:
         try:
@@ -510,13 +494,15 @@ def compare_target(
             fail(name, f"Cannot read the metadata: {exc}")
             continue
         templates = templates_from_gguf_metadata(kv)
-        split_no = kv.get("split.no")
+        split_no, split_count = kv.get("split.no"), kv.get("split.count")
         if not templates and isinstance(split_no, int) and split_no > 0:
-            res.later_shards.append(name)  # a later part of a split model, by its metadata
+            shard_claims.append((name, split_no, split_count))  # checked after the other files were read
             continue
+        if templates and split_no == 0 and isinstance(split_count, int):
+            first_shard_counts.add(split_count)
         base = explicit
         if base is None:
-            fail(name, no_base_message(target, metadata_references(kv)))
+            fail(name, no_base_message(target, metadata_references(kv)), has_lines=True)
             continue
         key = (base.repo_id, base.revision, base.local_path,
                tuple(sorted((n, hashlib.sha256(t.encode("utf-8", errors="replace")).hexdigest())
@@ -525,6 +511,17 @@ def compare_target(
             groups[key] = GroupResult(files=[], base=base)
             pending[key] = templates
         groups[key].files.append(name)
+
+    # A file that claims to be a later part of a split model is skipped only when the first part
+    # of the same set was read and compared, and the claim fits the size of the set.
+    for name, no, count in shard_claims:
+        if isinstance(count, int) and 0 < no < count and count in first_shard_counts:
+            res.later_shards.append(name)
+        else:
+            fail(name, (
+                "The file claims to be a later part of a split model and holds no chat template, but no "
+                "first part with a matching split.count was read and compared. It was not skipped."
+            ))
 
     base_cache: dict[tuple, tuple[dict[str, str], str] | CompareError] = {}
     for key, group in groups.items():
@@ -557,10 +554,16 @@ def compare_target(
             f"{len(res.skipped_files)} GGUF file(s) were not read, so the result is not complete. "
             "Raise --max-files, or name one file."
         )
+    compared = [g for g in res.groups if g.comparisons]
     for outcome in ("DIFFERENT", "ERROR", "OLDER"):
         if outcome in results:
             res.result = outcome
             break
     else:
-        res.result = "IDENTICAL"
+        # IDENTICAL needs at least one compared template, and every compared template identical.
+        if compared and all(c.status == "IDENTICAL" for g in compared for c in g.comparisons):
+            res.result = "IDENTICAL"
+        else:
+            res.result = "ERROR"
+            res.error = "No chat template was found to compare."
     return res

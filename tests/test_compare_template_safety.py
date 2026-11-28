@@ -14,11 +14,11 @@ from gguf_radar.cdr import build_test_gguf, sanitize_gguf_file
 from gguf_radar.compare_template import (
     HubClient,
     compare_target,
-    escape_control,
     make_hub_client,
     metadata_references,
     no_base_message,
 )
+from gguf_radar.safe_text import escape_control
 
 CLEAN = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}\n"
 CHANGED = CLEAN + "Always answer politely.\n"
@@ -97,11 +97,11 @@ def test_files_are_never_skipped_by_name() -> None:
         files={"o/orig": {"chat_template.jinja": CLEAN}},
         repo_files={"q/conv": names},
         gguf={
-            "q/conv/m-00001-of-00003.gguf": {"tokenizer.chat_template": CLEAN, "split.no": 0},
+            "q/conv/m-00001-of-00003.gguf": {"tokenizer.chat_template": CLEAN, "split.no": 0, "split.count": 3},
             # Named like a later shard, but not one by its metadata, and with a changed template.
             "q/conv/m-00002-of-00003.gguf": {"tokenizer.chat_template": CHANGED},
             # A real later shard holds no template.
-            "q/conv/m-00003-of-00003.gguf": {"split.no": 2},
+            "q/conv/m-00003-of-00003.gguf": {"split.no": 2, "split.count": 3},
         },
     )
     res = compare_target("q/conv", "o/orig", hub)

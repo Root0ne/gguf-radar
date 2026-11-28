@@ -18,7 +18,7 @@ Compare a file or a whole repository on Hugging Face. The target can have the sa
 gguf-radar compare-template owner/model-GGUF --base https://huggingface.co/owner/model/tree/9217f5db
 ```
 
-The command reads the header of every GGUF file in a repository, whatever the file is called, and compares each distinct template once. It names the files that carry the template. A file of a split model that holds no template, which the metadata shows with `split.no` above zero, is counted as a later part and is not compared. Such a file that does hold a template is compared.
+The command reads the header of every GGUF file in a repository, whatever the file is called, and compares each distinct template once. It names the files that carry the template. A file that holds no template and claims to be a later part of a split model, with `split.no` above zero, is not compared only when a first part of the same set was read and compared and `split.count` fits. Otherwise the command reports an error and names the file. Such a file that does hold a template is compared. The result is `IDENTICAL` only when at least one template was compared and every compared template is identical. If no template was found to compare, the result is `ERROR`.
 
 The command reads up to 20 files, and `--max-files` changes this number. If the repository has more files, the result is never `IDENTICAL`. The command lists the files that it did not read and exits with 1. This does not apply when you name one file.
 
