@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import re
+import stat
 import struct
 from collections import Counter, deque
 from dataclasses import dataclass, field
@@ -1822,6 +1824,24 @@ def scan_dead_blocks(
     return rep
 
 
+def open_regular_file(path: str | Path) -> tuple[io.BufferedReader, int]:
+    """Opens a regular file for reading and returns it with its size.
+
+    A device, a pipe or a socket is refused with `ValueError`, also when a symbolic link points to it.
+    Reading `/dev/zero` never ends, and opening a pipe can wait forever. The file is opened without
+    waiting, and the type is checked on the open file, so the file cannot change between the two.
+    """
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        return os.fdopen(fd, "rb"), st.st_size
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def parse_gguf_file(
     path: str | Path,
     inspect_slack: bool = True,
@@ -1829,8 +1849,8 @@ def parse_gguf_file(
     max_dead_block_tensors: int | None = None,
 ) -> GGUFForensicReport:
     p = Path(path)
-    size = p.stat().st_size
-    with p.open("rb") as f:
+    f, size = open_regular_file(p)
+    with f:
         return parse_gguf_stream(
             f,
             source_name=str(p),

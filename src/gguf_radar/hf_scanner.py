@@ -26,6 +26,7 @@ from typing import Any
 from .parser import (
     IncompleteBufferError,
     inspect_slack_bytes,
+    open_regular_file,
     parse_gguf_file,
     parse_gguf_partial_bytes,
 )
@@ -566,25 +567,49 @@ TEMPLATE_FILES = ("tokenizer_config.json", "chat_template.jinja", "chat_template
 ADDITIONAL_TEMPLATES_DIR = "additional_chat_templates"
 
 
+# These files hold the default template or its path in version 5 of the Transformers library, and
+# `tool_use.jinja` is the template that llama.cpp asks for. They are always read.
+PRIORITY_ADDITIONAL_STEMS = ("default", "file", "tool_use")
+MAX_TEMPLATE_FILE_BYTES = 4 * 1024 * 1024
+
+
+def additional_template_key(path: str | Path) -> str | None:
+    """The key of a template in the folder `additional_chat_templates`, or None for another file.
+    The files `default.jinja` and `file.jinja` set the default template, so they get its key."""
+    parts = str(path).replace("\\", "/").split("/")
+    if len(parts) >= 2 and parts[-2] == ADDITIONAL_TEMPLATES_DIR and parts[-1].endswith(".jinja"):
+        stem = parts[-1][: -len(".jinja")]
+        return "chat_template" if stem in ("default", "file") else f"chat_template.{stem}"
+    return None
+
+
 def additional_template_files(names: list[str]) -> tuple[list[str], int]:
-    """The files of the form `additional_chat_templates/<name>.jinja` among `names`, `tool_use` first,
-    cut to `MAX_NAMED_TEMPLATES` files, and the number of files that were cut off."""
+    """The files of the form `additional_chat_templates/<name>.jinja` among `names`, and the number of
+    files that were cut off.
+
+    The files `default.jinja`, `file.jinja` and `tool_use.jinja` come first and are always read. Of
+    the other files, at most `MAX_NAMED_TEMPLATES` are read, in the order of their names."""
     found = sorted(
-        (n for n in names if n.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and n.endswith(".jinja") and n.count("/") == 1),
-        key=lambda n: (n != f"{ADDITIONAL_TEMPLATES_DIR}/tool_use.jinja", n),
+        n
+        for n in names
+        if n.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and n.endswith(".jinja") and n.count("/") == 1
     )
-    return found[:MAX_NAMED_TEMPLATES], max(0, len(found) - MAX_NAMED_TEMPLATES)
+    first = [f"{ADDITIONAL_TEMPLATES_DIR}/{stem}.jinja" for stem in PRIORITY_ADDITIONAL_STEMS]
+    first = [n for n in first if n in found]
+    rest = [n for n in found if n not in first]
+    return first + rest[:MAX_NAMED_TEMPLATES], max(0, len(rest) - MAX_NAMED_TEMPLATES)
 
 
-def _too_many_additional_templates(target: str, source_type: str, cut: int) -> FileScanResult:
+def _too_many_additional_templates(target: str, source_type: str, total: int, cut: int) -> FileScanResult:
     res = FileScanResult(target=target, source_type=source_type)
     res.template_findings.append(
         TemplateFinding(
             severity="MEDIUM",
             category="too_many_chat_templates",
             description=(
-                f"The folder {ADDITIONAL_TEMPLATES_DIR} holds {cut + MAX_NAMED_TEMPLATES} template files. "
-                f"{cut} of them were not analyzed, because the limit is {MAX_NAMED_TEMPLATES} files"
+                f"The folder {ADDITIONAL_TEMPLATES_DIR} holds {total} template files. "
+                f"{cut} of them were not analyzed, because the limit is {MAX_NAMED_TEMPLATES} files "
+                "besides default.jinja, file.jinja and tool_use.jinja"
             ),
         )
     )
@@ -653,8 +678,13 @@ def _templates_from_text(name: str, text: str) -> dict[str, str]:
     return _collect_file_templates(name, text)[0]
 
 
-def _audit_template_text(res: FileScanResult, name: str, text: str) -> FileScanResult | None:
+def _audit_template_text(
+    res: FileScanResult, name: str, text: str, key: str | None = None
+) -> FileScanResult | None:
     templates, priority = _collect_file_templates(name, text)
+    if key is not None and templates:
+        templates = {key: next(iter(templates.values()))}
+        priority = {key}
     if not templates:
         return None
     audit_templates(res, templates, priority)
@@ -667,13 +697,33 @@ def scan_local_template_file(path: str | Path) -> FileScanResult:
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local_template")
     try:
-        raw = p.read_bytes()[: 4 * 1024 * 1024]
-        res.file_size = p.stat().st_size
-        res.bytes_inspected = len(raw)
-        if _audit_template_text(res, p.name, raw.decode("utf-8", errors="replace")) is None:
+        f, size = open_regular_file(p)
+        with f:
+            raw = f.read(MAX_TEMPLATE_FILE_BYTES + 1)
+        res.file_size = size
+        res.bytes_inspected = min(len(raw), MAX_TEMPLATE_FILE_BYTES)
+        too_long = len(raw) > MAX_TEMPLATE_FILE_BYTES
+        raw = raw[:MAX_TEMPLATE_FILE_BYTES]
+        text = raw.decode("utf-8", errors="replace")
+        if too_long and not p.name.endswith(".jinja"):
+            # A cut JSON file cannot be read, and the part after the cut cannot be checked.
+            res.error = f"The file is longer than {MAX_TEMPLATE_FILE_BYTES:,} bytes, so it was not read completely"
+        elif _audit_template_text(res, p.name, text, additional_template_key(p)) is None:
             res.anomalies.append("No chat template in this file")
             res.verdict = "CLEAN"
             return res
+        if too_long and not res.error:
+            res.template_findings.append(
+                TemplateFinding(
+                    severity="MEDIUM",
+                    category="chat_template_too_large",
+                    description=(
+                        f"The file has {size:,} bytes. Only the first {MAX_TEMPLATE_FILE_BYTES:,} were read, "
+                        "and the rest was not read"
+                    ),
+                    template_key=res.template_key,
+                )
+            )
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
@@ -725,7 +775,9 @@ def _scan_remote_template_file(
         raw = read_repo_file(repo_id, filename, revision, token, timeout)
         res.file_size = len(raw)
         res.bytes_inspected = len(raw)
-        if _audit_template_text(res, filename, raw.decode("utf-8", errors="replace")) is None:
+        if _audit_template_text(
+            res, filename, raw.decode("utf-8", errors="replace"), additional_template_key(filename)
+        ) is None:
             return None
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -810,6 +862,7 @@ def scan_hf_target(
 
     tmpl_files = [fn for fn in TEMPLATE_FILES if fn in rfilenames]
     extra_files, extra_cut = additional_template_files(rfilenames)
+    extra_total = len(extra_files) + extra_cut
     tmpl_files += extra_files
 
     if not gguf_files and not tmpl_files:
@@ -836,7 +889,7 @@ def scan_hf_target(
         if extra_cut:
             out.files.append(
                 _too_many_additional_templates(
-                    f"{parsed.repo_id}/{ADDITIONAL_TEMPLATES_DIR}", "hf_template", extra_cut
+                    f"{parsed.repo_id}/{ADDITIONAL_TEMPLATES_DIR}", "hf_template", extra_total, extra_cut
                 )
             )
 
@@ -872,7 +925,7 @@ def scan_targets(
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
-    cut_folders: list[Path] = []
+    cut_folders: dict[str, tuple[int, int]] = {}
     for t in targets:
         p = Path(t).expanduser()
         if p.exists():
@@ -881,19 +934,20 @@ def scan_targets(
                     f for n in TEMPLATE_FILES for f in p.rglob(n)
                 )
                 for folder in sorted(d for d in p.rglob(ADDITIONAL_TEMPLATES_DIR) if d.is_dir()):
-                    names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in folder.glob("*.jinja")]
+                    names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in folder.glob("*.jinja") if f.is_file()]
                     files, cut = additional_template_files(names)
                     found += [folder / n.split("/", 1)[1] for n in files]
                     if cut:
-                        cut_folders.append(folder)
+                        cut_folders[str(folder)] = (len(files) + cut, cut)
+                found = list(dict.fromkeys(found))
                 if not found:
                     expanded.append(("local_empty", str(p)))
                 else:
                     for g in found:
                         expanded.append(("local", str(g)))
-                    for folder in cut_folders:
-                        expanded.append(("local_cut", str(folder)))
-                    cut_folders = []
+                    for folder_name in cut_folders:
+                        expanded.append(("local_cut", folder_name))
+                    cut_folders = {}
             else:
                 expanded.append(("local", str(p)))
         else:
@@ -912,8 +966,9 @@ def scan_targets(
             f_res = scan_local_template_file(val) if is_template else scan_local_gguf(val)
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
         if kind == "local_cut":
-            count = len(list(Path(val).glob("*.jinja")))
-            f_res = _too_many_additional_templates(val, "local_template", count - MAX_NAMED_TEMPLATES)
+            names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in Path(val).glob("*.jinja") if f.is_file()]
+            files, cut = additional_template_files(names)
+            f_res = _too_many_additional_templates(val, "local_template", len(files) + cut, cut)
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res])
         if kind == "local_empty":
             return RemoteTargetResult(target=val, verdict="CLEAN", error="No .gguf or chat template files found in directory")

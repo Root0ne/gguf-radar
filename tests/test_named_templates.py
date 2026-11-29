@@ -432,7 +432,7 @@ def test_additional_chat_templates_beyond_the_limit_are_reported(monkeypatch: py
     assert out.verdict == "MALICIOUS"
     assert any(f.target.endswith("tool_use.jinja") and f.verdict == "MALICIOUS" for f in out.files)
     (cut,) = [f for f in out.files if f.target == "owner/repo/additional_chat_templates"]
-    assert cut.verdict == "SUSPICIOUS" and "4 of them were not analyzed" in cut.template_findings[0].description
+    assert cut.verdict == "SUSPICIOUS" and "3 of them were not analyzed" in cut.template_findings[0].description
 
 
 def test_a_directory_scan_reads_additional_chat_templates(tmp_path: Path) -> None:
@@ -453,3 +453,103 @@ def test_a_directory_with_too_many_additional_templates_reports_the_cut(tmp_path
     results = hf_scanner.scan_targets([str(tmp_path)])
     assert len(results) == MAX_NAMED_TEMPLATES + 1
     assert [r.verdict for r in results].count("SUSPICIOUS") == 1
+
+
+PAD_FILES = {f"additional_chat_templates/a{i:02d}.jinja": SAFE for i in range(MAX_NAMED_TEMPLATES)}
+
+
+@pytest.mark.parametrize("stem", ["default", "file", "tool_use"])
+def test_priority_additional_templates_are_read_after_many_other_files_remote(
+    monkeypatch: pytest.MonkeyPatch, stem: str
+) -> None:
+    _fake_repo(monkeypatch, {**PAD_FILES, f"additional_chat_templates/{stem}.jinja": EVIL})
+    out = hf_scanner.scan_hf_target("owner/repo")
+    assert out.verdict == "MALICIOUS"
+    (bad,) = [f for f in out.files if f.verdict == "MALICIOUS"]
+    assert bad.target.endswith(f"{stem}.jinja")
+
+
+@pytest.mark.parametrize("stem", ["default", "file", "tool_use"])
+def test_priority_additional_templates_are_read_after_many_other_files_local(tmp_path: Path, stem: str) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    for name in PAD_FILES:
+        (tmp_path / name).write_text(SAFE, encoding="utf-8")
+    (folder / f"{stem}.jinja").write_text(EVIL, encoding="utf-8")
+    verdicts = {Path(r.target).name: r.verdict for r in hf_scanner.scan_targets([str(tmp_path)])}
+    assert verdicts[f"{stem}.jinja"] == "MALICIOUS"
+
+
+def test_the_key_of_an_additional_template_names_its_file(tmp_path: Path) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    for stem in ("rag", "default", "file"):
+        (folder / f"{stem}.jinja").write_text(EVIL, encoding="utf-8")
+    keys = {p.stem: scan_local_template_file(p).template_key for p in folder.iterdir()}
+    assert keys == {"rag": "chat_template.rag", "default": "chat_template", "file": "chat_template"}
+    outside = tmp_path / "chat_template.jinja"
+    outside.write_text(EVIL, encoding="utf-8")
+    assert scan_local_template_file(outside).template_key == "chat_template"
+
+
+def test_a_directory_named_like_a_template_does_not_use_a_slot(tmp_path: Path) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    (folder / "x.jinja").mkdir()
+    for i in range(MAX_NAMED_TEMPLATES):
+        (folder / f"a{i:02d}.jinja").write_text(SAFE, encoding="utf-8")
+    results = hf_scanner.scan_targets([str(tmp_path)])
+    assert {r.verdict for r in results} == {"CLEAN"} and len(results) == MAX_NAMED_TEMPLATES
+
+
+def test_a_chat_template_file_in_the_additional_folder_is_scanned_once(tmp_path: Path) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    (folder / "chat_template.jinja").write_text(SAFE, encoding="utf-8")
+    assert len(hf_scanner.scan_targets([str(tmp_path)])) == 1
+
+
+def test_a_template_file_longer_than_the_read_limit_is_reported(tmp_path: Path) -> None:
+    p = tmp_path / "chat_template.jinja"
+    p.write_text(SAFE + " " * hf_scanner.MAX_TEMPLATE_FILE_BYTES + EVIL, encoding="utf-8")
+    res = scan_local_template_file(p)
+    assert res.verdict == "SUSPICIOUS"
+    assert "chat_template_too_large" in {f.category for f in res.template_findings}
+
+
+def _timed_scan(path: Path):
+    start = time.perf_counter()
+    res = scan_local_template_file(path)
+    assert time.perf_counter() - start < 5.0
+    return res
+
+
+def test_a_symbolic_link_to_a_device_is_not_read(tmp_path: Path) -> None:
+    if not Path("/dev/zero").exists():
+        pytest.skip("no /dev/zero")
+    link = tmp_path / "tokenizer_config.json"
+    link.symlink_to("/dev/zero")
+    res = _timed_scan(link)
+    assert res.verdict == "ERROR" and "not a regular file" in (res.error or "")
+    gguf = tmp_path / "model.gguf"
+    gguf.symlink_to("/dev/zero")
+    gres = scan_local_gguf(gguf)
+    assert gres.verdict == "ERROR" and "not a regular file" in (gres.error or "")
+
+
+def test_a_named_pipe_is_not_read(tmp_path: Path) -> None:
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no mkfifo")
+    fifo = tmp_path / "chat_template.jinja"
+    os.mkfifo(fifo)
+    res = _timed_scan(fifo)
+    assert res.verdict == "ERROR" and "not a regular file" in (res.error or "")
+    gfifo = tmp_path / "model.gguf"
+    os.mkfifo(gfifo)
+    start = time.perf_counter()
+    assert scan_local_gguf(gfifo).verdict == "ERROR"
+    with pytest.raises(ValueError, match="not a regular file"):
+        sanitize_gguf_file(gfifo, tmp_path / "out.gguf")
+    assert time.perf_counter() - start < 5.0

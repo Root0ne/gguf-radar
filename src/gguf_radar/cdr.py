@@ -33,6 +33,7 @@ from .parser import (
     GGUFValueType,
     align_offset,
     classify_blocks,
+    open_regular_file,
     parse_gguf_stream,
     unused_data_blocks,
 )
@@ -141,9 +142,9 @@ def sanitize_gguf_file(
     out_p = Path(output_path)
     if in_p.resolve() == out_p.resolve():
         raise ValueError("Output path must differ from input path to prevent in-place corruption.")
-    in_size = in_p.stat().st_size
+    f_in, in_size = open_regular_file(in_p)
 
-    with in_p.open("rb") as f_in:
+    with f_in:
         rep = parse_gguf_stream(
             f_in,
             source_name=str(in_p),
