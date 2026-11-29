@@ -18,6 +18,7 @@ import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -258,7 +259,10 @@ MAX_TEMPLATE_CHARS = 1024 * 1024
 
 
 def audit_templates(
-    res: FileScanResult, templates: dict[str, str], priority: frozenset[str] | set[str] = PRIORITY_KEYS
+    res: FileScanResult,
+    templates: dict[str, str],
+    priority: frozenset[str] | set[str] = PRIORITY_KEYS,
+    not_kept: int = 0,
 ) -> None:
     """Analyzes the templates and stores the result in `res`.
 
@@ -280,7 +284,7 @@ def audit_templates(
     ordered = [k for k in templates if k in priority] + [k for k in templates if k not in priority]
     findings: list[TemplateFinding] = []
     worst: tuple[str, TemplateForensicReport, str] | None = None
-    skipped = 0
+    skipped = not_kept
     chars = 0
     named = 0
     for key in ordered:
@@ -315,7 +319,7 @@ def audit_templates(
                 severity="MEDIUM",
                 category="too_many_chat_templates",
                 description=(
-                    f"The file holds {len(templates)} chat templates. {skipped} of them were not analyzed, "
+                    f"The file holds {len(templates) + not_kept} chat templates. {skipped} of them were not analyzed, "
                     f"because the limits for templates other than the default and tool_use are "
                     f"{MAX_NAMED_TEMPLATES} templates and {MAX_TEMPLATE_CHARS_TOTAL:,} characters in total"
                 ),
@@ -574,7 +578,7 @@ PRIORITY_ADDITIONAL_STEMS = ("default", "file", "tool_use")
 # A `.jinja` file is one template, and only the first MAX_TEMPLATE_CHARS characters of it are analyzed.
 MAX_TEMPLATE_FILE_BYTES = 4 * 1024 * 1024
 # A JSON file is read completely, because the Transformers library reads it without a limit.
-MAX_TEMPLATE_JSON_BYTES = 32 * 1024 * 1024
+MAX_TEMPLATE_JSON_BYTES = 16 * 1024 * 1024
 
 
 def template_file_limit(name: str) -> int:
@@ -661,56 +665,85 @@ def _too_many_additional_templates(target: str, source_type: str, total: int, cu
 MAX_ENTRIES_PER_PRIORITY_NAME = 4
 
 
-def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[str]]:
-    """The chat templates held by a template file, by key, and the keys that are always analyzed.
+def _list_or_dict_entries(tmpl: Any) -> Iterator[tuple[str, Any]]:
+    """The (name, template) pairs of a list or mapping, one at a time, so that nothing is stored."""
+    if isinstance(tmpl, dict):
+        for k, v in tmpl.items():
+            yield str(k), v
+    elif isinstance(tmpl, list):
+        for i, x in enumerate(tmpl):
+            if isinstance(x, dict):
+                yield (x["name"] if isinstance(x.get("name"), str) else str(i)), x.get("template")
+
+
+def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[str], int]:
+    """The chat templates held by a template file, by key, the keys that are always analyzed, and
+    the number of templates that were counted but not kept.
 
     A `.jinja` file is one template. In `tokenizer_config.json` and `chat_template.json`, the
     `chat_template` value is a string, a list of `{"name": ..., "template": ...}` objects or a
     mapping from names to templates. The template named `default` has the key `chat_template`
     and any other name has the key `chat_template.<name>`. A list item without a name gets its
     position as name. A key that is already taken gets the suffix `#<number>`, so that no
-    template replaces another. The Transformers library keeps the last entry of a repeated name,
-    and other runtimes may use the first, so every entry named `default` or `tool_use` is always
-    analyzed. If a name appears more than `MAX_ENTRIES_PER_PRIORITY_NAME` times, the first
-    entries and the last one are analyzed, and the entries between count against the limits of
-    the other templates.
+    template replaces another.
+
+    The Transformers library keeps the last entry of a repeated name, and other runtimes may use
+    the first, so the entries named `default` or `tool_use` are always analyzed: all of them up
+    to `MAX_ENTRIES_PER_PRIORITY_NAME`, and for more of them the first ones and the last one.
+    Besides these, at most `MAX_NAMED_TEMPLATES` templates are ever analyzed. Everything else is
+    only counted, and its text is not kept, so the time and the memory of this function do not
+    grow with the number of entries beyond a single pass.
     """
     if name.endswith(".jinja"):
-        return ({"chat_template": text} if text.strip() else {}), {"chat_template"}
+        return ({"chat_template": text} if text.strip() else {}), {"chat_template"}, 0
     cfg = json.loads(text)
     tmpl = cfg.get("chat_template") if isinstance(cfg, dict) else None
     if isinstance(tmpl, str):
-        return ({"chat_template": tmpl} if tmpl.strip() else {}), {"chat_template"}
-    items: list[tuple[str, Any]] = []
-    if isinstance(tmpl, dict):
-        items = [(str(k), v) for k, v in tmpl.items()]
-    elif isinstance(tmpl, list):
-        for i, x in enumerate(tmpl):
-            if isinstance(x, dict):
-                label = x.get("name") if isinstance(x.get("name"), str) else str(i)
-                items.append((label, x.get("template")))
-    out: dict[str, str] = {}
-    by_name: dict[str, list[str]] = {"chat_template": [], "chat_template.tool_use": []}
-    for label, value in items:
+        return ({"chat_template": tmpl} if tmpl.strip() else {}), {"chat_template"}, 0
+    kept: dict[str, str] = {}
+    priority: set[str] = set()
+    next_suffix: dict[str, int] = {}
+    seen: dict[str, int] = {"chat_template": 0, "chat_template.tool_use": 0}
+    pending: dict[str, str] = {}  # the latest entry of a priority name beyond the first ones
+    others = 0
+    dropped = 0
+
+    def keep(base: str, value: str, is_priority: bool) -> None:
+        key = base
+        while key in kept:
+            n = next_suffix.get(base, 1)
+            next_suffix[base] = n + 1
+            key = f"{base}#{n}"
+        kept[key] = value
+        if is_priority:
+            priority.add(key)
+
+    def keep_other(base: str, value: str) -> None:
+        nonlocal others, dropped
+        if others < MAX_NAMED_TEMPLATES:
+            others += 1
+            keep(base, value, False)
+        else:
+            dropped += 1
+
+    for label, value in _list_or_dict_entries(tmpl):
         if not (isinstance(value, str) and value.strip()):
             continue
         base = "chat_template" if label == "default" else f"chat_template.{label}"
-        key, n = base, 1
-        while key in out:
-            key = f"{base}#{n}"
-            n += 1
-        if base in by_name:
-            by_name[base].append(key)
-        out[key] = value
-    priority: set[str] = set()
-    for keys in by_name.values():
-        if len(keys) <= MAX_ENTRIES_PER_PRIORITY_NAME:
-            priority.update(keys)
+        if base not in seen:
+            keep_other(base, value)
+            continue
+        seen[base] += 1
+        if seen[base] < MAX_ENTRIES_PER_PRIORITY_NAME:
+            keep(base, value, True)
         else:
-            priority.update(keys[: MAX_ENTRIES_PER_PRIORITY_NAME - 1])
-            priority.add(keys[-1])
-    ordered = dict(sorted(out.items(), key=lambda kv: (kv[0] not in priority,)))
-    return ordered, priority
+            if base in pending:
+                keep_other(base, pending[base])
+            pending[base] = value
+    for base, value in pending.items():
+        keep(base, value, True)
+    ordered = dict(sorted(kept.items(), key=lambda kv: (kv[0] not in priority,)))
+    return ordered, priority, dropped
 
 
 def _templates_from_text(name: str, text: str) -> dict[str, str]:
@@ -720,13 +753,14 @@ def _templates_from_text(name: str, text: str) -> dict[str, str]:
 def _audit_template_text(
     res: FileScanResult, name: str, text: str, key: str | None = None
 ) -> FileScanResult | None:
-    templates, priority = _collect_file_templates(name, text)
+    templates, priority, dropped = _collect_file_templates(name, text)
     if key is not None and templates:
         templates = {key: next(iter(templates.values()))}
         priority = {key}
+        dropped = 0
     if not templates:
         return None
-    audit_templates(res, templates, priority)
+    audit_templates(res, templates, priority, dropped)
     return res
 
 
@@ -930,7 +964,8 @@ def load_target_list(list_path: str | Path) -> list[str]:
     """Loads scan targets from a text file (one URL, repo ID, or local path per line)."""
     targets: list[str] = []
     text = read_regular_file(list_path, MAX_TARGET_LIST_BYTES).decode("utf-8")
-    for line in text.splitlines():
+    # Only line feeds and carriage returns end a line. `splitlines` also splits on other characters.
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue

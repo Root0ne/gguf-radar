@@ -58,7 +58,7 @@ Each finding has a severity and a category.
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
 | `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. Besides the default template and `tool_use`, it analyzes at most 16 templates and 1,048,576 characters in total. The other templates were not read. |
-| `chat_template_too_large` | Medium | One template has more than 1,048,576 characters. Only the first 1,048,576 were analyzed, and the rest was not read. |
+| `chat_template_too_large` | Medium | Part of a template was not read. A template has more than 1,048,576 characters, and only the first 1,048,576 were analyzed. Or a `.jinja` file has more than 4 MiB, or a JSON template file has more than 16 MiB, and only the first bytes were read. A JSON file that is too long is not analyzed at all. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
 

@@ -3,6 +3,7 @@ so that slow CI runners do not make them fail, but a change that makes a scan mu
 
 from __future__ import annotations
 
+import json
 import struct
 import time
 from pathlib import Path
@@ -123,3 +124,42 @@ def test_many_large_named_templates_are_cut_off_by_the_budget(
     _unlimited(monkeypatch)
     _, unlimited = _timed(path)
     assert limited * 2 < unlimited
+
+
+def _scan_config(tmp_path: Path, cfg: object):
+    path = tmp_path / "tokenizer_config.json"
+    path.write_text(json.dumps({"chat_template": cfg}), encoding="utf-8")
+    start = time.perf_counter()
+    res = hf_scanner.scan_local_template_file(path)
+    return res, time.perf_counter() - start
+
+
+def _linear(tmp_path: Path, make, n: int) -> None:
+    """The scan of 2n entries takes less than three times the scan of n entries, and both are fast."""
+    small, t_small = _scan_config(tmp_path, make(n))
+    large, t_large = _scan_config(tmp_path, make(2 * n))
+    for res in (small, large):
+        assert res.verdict == "SUSPICIOUS"
+        assert [f.category for f in res.template_findings].count("too_many_chat_templates") == 1
+    assert t_large < 3 * max(t_small, 0.1)
+    assert t_large < 5.0
+
+
+def test_many_entries_with_the_same_name_in_a_template_file_scan_in_linear_time(tmp_path: Path) -> None:
+    _linear(tmp_path, lambda n: [{"name": "default", "template": SAFE}] * n, 20000)
+
+
+def test_many_distinct_names_in_a_template_file_scan_in_linear_time(tmp_path: Path) -> None:
+    _linear(tmp_path, lambda n: {f"n{i}": SAFE for i in range(n)}, 100000)
+
+
+def test_a_template_file_of_the_size_limit_with_small_objects_is_read(tmp_path: Path) -> None:
+    """This is the worst case for memory. Measured with 16 MiB of `{}` entries, one scan peaks at about
+    500 MB, so the limit stays at 16 MiB."""
+    body = ",".join(["{}"] * ((hf_scanner.MAX_TEMPLATE_JSON_BYTES - 100) // 3))
+    path = tmp_path / "tokenizer_config.json"
+    path.write_text('{"chat_template": "x", "a": [' + body + "]}", encoding="utf-8")
+    assert path.stat().st_size <= hf_scanner.MAX_TEMPLATE_JSON_BYTES
+    start = time.perf_counter()
+    assert hf_scanner.scan_local_template_file(path).verdict == "CLEAN"
+    assert time.perf_counter() - start < 10.0
