@@ -43,9 +43,16 @@ The `Clean models` workflow runs the script every week, on request and in pull r
 
 To add a model, scan it first, use the hash of the commit that you scanned and add it only if the result is `CLEAN`. Use only public repositories that need no token.
 
+## Branches
+
+- `dev` is the development branch and the default branch. Every pull request targets `dev`.
+- `main` holds released versions only. It changes when a release is made, by merging `dev` into `main` and tagging the release.
+
+Start your branch from `dev`. If you install from a clone of `dev`, you get changes that are not released yet. The released version is on `main` and on PyPI.
+
 ## Pull requests
 
-Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.
+Open the pull request against `dev`. Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.
 
 ## Code of conduct
 
