@@ -59,7 +59,7 @@ The maintainer makes a release in these steps.
 3. Open a pull request from `dev` to `main` and merge it with a merge commit.
 4. Tag the merge commit as `v` followed by the version and push the tag.
 
-The `Release` workflow then checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
+The `Release` workflow then checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. After the maintainer approves the `pypi` environment, it uploads the same packages to PyPI with trusted publishing, so no API token is stored anywhere. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
 
 The actions in the workflows are pinned to commit hashes. Dependabot proposes their updates.
 

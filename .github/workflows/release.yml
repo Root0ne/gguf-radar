@@ -1,8 +1,9 @@
 name: Release
 
 # Builds a release when a version tag is pushed. The tag must point to a commit on main, and its
-# name must match the version in pyproject.toml. The packages are attested and attached to a
-# GitHub release together with their SHA-256 hashes.
+# name must match the version in pyproject.toml. The packages are attested, attached to a
+# GitHub release together with their SHA-256 hashes, and uploaded to PyPI with trusted
+# publishing. The upload waits for the maintainer's approval of the pypi environment.
 
 on:
   push:
@@ -59,3 +60,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "gguf-radar ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+
+  pypi:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/gguf-radar/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dist
+          path: dist/
+      - name: Keep only the packages
+        run: rm dist/SHA256SUMS
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
