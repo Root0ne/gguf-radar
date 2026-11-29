@@ -12,7 +12,7 @@ Include the output of `gguf-radar --version`, the steps to reproduce the problem
 - A way to make `sanitize` keep hidden data while reporting the file as clean, or change the model weights.
 - A file built to be reported as `CLEAN` while it carries one of the payload types GGUF Radar claims to detect.
 
-A model that evades the pattern-based template checks is usually a detection gap rather than a vulnerability. Please report it with the false negative issue template, unless the bypass is generic and you prefer to disclose it privately first.
+A model that evades the pattern-based template checks is usually a detection gap rather than a vulnerability. Please report it with the "False positive or false negative" issue template, unless the bypass is generic and you prefer to disclose it privately first.
 
 ## Supported versions
 

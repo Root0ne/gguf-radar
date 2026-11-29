@@ -40,18 +40,18 @@ A model without a chat template still works in most runtimes, but it may format 
 
 ## Reading the summary
 
-The command prints what it changed:
+The command prints what it changed. The summary below is shortened. The full summary also gives the sizes of the input and output files, the bytes reclaimed, the alignment, the scales stored as negative zero that were rewritten and the duplicate keys that were removed.
 
 ```text
 Sanitized GGUF written to: clean.gguf
-  EOF overlay bytes removed:  4,093 B
   Slack non-zero bytes wiped: 0 B
+  EOF overlay bytes removed:  4,093 B
   Dead blocks canonicalized:  0
   Chat template action:       stripped
   Model weights:              unchanged, only unused bytes were cleared
 ```
 
-Add `--json report.json` to save the same summary as JSON.
+Add `--json report.json` to save the same summary as JSON. Nothing is printed to the terminal then. Use `--json -` to print only the JSON.
 
 ## Scan the result
 

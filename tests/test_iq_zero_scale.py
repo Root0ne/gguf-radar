@@ -16,10 +16,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from gguf_radar import parser
 from gguf_radar.cdr import _pack_tensor_info, canonicalize_tensor_bytes
 from gguf_radar.cli import _print_file_result
 from gguf_radar.hf_scanner import scan_local_gguf
 from gguf_radar.parser import (
+    _IQ_DIRECT_BLOCKS,
     GGML_BLOCK_INFO,
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
@@ -543,6 +545,58 @@ def test_every_zero_scale_block_of_a_large_tensor_is_tested(kind: str) -> None:
     assert rep.nonzero_payload_in_dead_blocks == 4 * _ROW_BLOCKS + 10
 
 
+@pytest.mark.parametrize("kind", list(_IQ))
+def test_a_tensor_of_tiny_weights_with_a_few_scales_of_one_step_is_not_flagged(kind: str) -> None:
+    # Weights near 1e-8 in a whole tensor. Nearly every scale rounds to zero, and the few that do not are the
+    # smallest 16-bit float or twice that. They are the only scales that are not zero, so the median is no
+    # guide. llama.cpp wrote such a tensor into IQ1_S, where 8189 of 8192 blocks had a zero scale.
+    rng = np.random.default_rng(41)
+    n = 16 * _ROW_BLOCKS
+    blocks = _blocks(kind, n, 0, _many_quantizer_bytes(kind, n, rng), rng)
+    for at, steps in ((700, 1), (2900, 2), (5333, 1)):
+        _put_scale(blocks[at : at + 1], kind, steps)
+    rep = _scan(kind, blocks)
+    entry = rep.suspicious_tensors[0]
+    assert rep.zero_scale_data_blocks == n - 3
+    assert entry["isolated_blocks"] == 0
+    assert rep.nonzero_payload_in_dead_blocks == 0
+    # Neighbours of 9 steps are not tiny. The stretches before block 700 and between the blocks 700 and 2900
+    # have no other neighbour.
+    _put_scale(blocks[700:701], kind, 9)
+    _put_scale(blocks[2900:2901], kind, 9)
+    assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == 700 + (2900 - 701)
+
+
+@pytest.mark.parametrize("kind", ["IQ1_S", "IQ3_S", "IQ4_NL", "IQ4_XS"])
+def test_a_neighbour_of_at_most_eight_steps_is_tiny_whatever_the_median(kind: str) -> None:
+    rng = np.random.default_rng(42)
+    blocks = _model_rows(kind, _profile(kind, rng), rng)
+    # The median is 64 steps, so a sixteenth of it is 4 steps.
+    _put_scale(blocks, kind, 0x0040)
+    _put_scale(blocks[100:105], kind, 0)
+    for steps, isolated in ((8, 0), (0x8008, 0), (9, 5)):
+        _put_scale(blocks[99:100], kind, steps)
+        assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == isolated, steps
+
+
+@pytest.mark.parametrize("kind", list(_IQ))
+def test_random_bytes_next_to_a_scale_of_one_step_are_still_flagged(kind: str) -> None:
+    # A neighbour of one step lets a stretch pass the neighbour test, as an empty block with a zero scale
+    # always did. Random bytes that fill a window are still unlike the ordinary blocks of the tensor.
+    rng = np.random.default_rng(43)
+    blocks = _model_rows(kind, _profile(kind, rng), rng)
+    n = 2 * _window_blocks(kind)
+    a, b = _unused(kind)
+    blocks[1000 : 1000 + n, a:b] = rng.integers(0, 256, size=(n, b - a), dtype=np.uint8)
+    _put_scale(blocks[1000 : 1000 + n], kind, 0)
+    _put_scale(blocks[999:1000], kind, 1)
+    rep = _scan(kind, blocks)
+    entry = rep.suspicious_tensors[0]
+    assert entry["isolated_blocks"] == 0
+    assert entry["unlike_blocks"] == n
+    assert rep.nonzero_payload_in_dead_blocks == n
+
+
 @pytest.mark.parametrize("kind", ["IQ3_S", "IQ4_XS"])
 def test_a_neighbour_exactly_at_the_limit_is_tiny(kind: str) -> None:
     # The median scale is 1.0, so the limit is 1/16, which a 16-bit float holds exactly.
@@ -666,6 +720,71 @@ def test_memory_does_not_grow_with_the_size_of_the_tensor() -> None:
     # The peaks were 8.4 MB and 7.5 MB when this test was written.
     assert peaks[1] < 24_000_000, peaks
     assert abs(peaks[1] - peaks[0]) < 2_000_000, peaks
+
+
+@pytest.mark.parametrize("kind", ["IQ4_NL", "IQ2_XXS"])
+@pytest.mark.parametrize("count", [1, 2, ZERO_SCALE_IQ_REF_MIN, _IQ_DIRECT_BLOCKS, _IQ_DIRECT_BLOCKS + 1, 9001])
+def test_the_reference_gives_the_same_results_with_and_without_tables(
+    kind: str, count: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small tensor keeps its normal blocks as they are, a large one counts them in tables. The blocks are
+    # added in pieces of different sizes, with zero scales of both signs mixed in.
+    rng = np.random.default_rng(39 + count)
+    layout = ZERO_SCALE_LAYOUTS[_IQ[kind]]
+    n = count + count // 3
+    blocks = rng.integers(0, 256, size=(n, _BLOCK_BYTES[kind]), dtype=np.uint8)
+    scale = rng.integers(1, 0x7C00, size=n).astype(np.uint16) | (rng.integers(0, 2, size=n) << 15).astype(np.uint16)
+    scale[rng.permutation(n)[: n - count]] = rng.choice(np.array([0, 0x8000], dtype=np.uint16), size=n - count)
+    _put_scale(blocks, kind, scale)
+    results = []
+    for direct in (_IQ_DIRECT_BLOCKS, 0):
+        monkeypatch.setattr(parser, "_IQ_DIRECT_BLOCKS", direct)
+        reference = _IqReference(layout)
+        for begin, end in ((0, n // 5), (n // 5, n // 5 + 1), (n // 5 + 1, n)):
+            reference.add(blocks[begin:end], layout_scale_u16(blocks[begin:end], layout))
+        assert reference.normal_blocks == count
+        assert (reference.scale_counts is None) == (direct > 0 and count <= direct)
+        results.append((reference.limit(), reference.log_p()))
+    (limit_kept, log_p_kept), (limit_counted, log_p_counted) = results
+    assert limit_kept == limit_counted
+    assert (log_p_kept is None) == (log_p_counted is None) == (count < ZERO_SCALE_IQ_REF_MIN)
+    if log_p_kept is not None:
+        assert np.array_equal(log_p_kept, log_p_counted)
+
+
+def test_many_small_iq_tensors_cost_in_proportion_to_their_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A file of many one-block tensors, each a zero-scale block with random bytes. An earlier version built
+    # tables of 32,768 entries for every tensor and looked at every unfinished tensor after each one, so a
+    # file of 200,000 such tensors took about a minute.
+    kind = "IQ4_NL"
+    n = 5000
+    rng = np.random.default_rng(40)
+    blocks = _blocks(kind, n, 0, rng.integers(0, 256, size=(n, _width(kind)), dtype=np.uint8), rng)
+    tensors = [
+        TensorEntry(i, f"t{i}", (32, 1), int(_IQ[kind]), i * _BLOCK_BYTES[kind], i * _BLOCK_BYTES[kind], _BLOCK_BYTES[kind])
+        for i in range(n)
+    ]
+    calls = {"tables": 0, "unusual": 0}
+    count, unusual = _IqReference._count, parser._IqVerdicts.unusual
+
+    def counted_count(self, *args):
+        calls["tables"] += 1
+        return count(self, *args)
+
+    def counted_unusual(self):
+        calls["unusual"] += 1
+        return unusual(self)
+
+    monkeypatch.setattr(_IqReference, "_count", counted_count)
+    monkeypatch.setattr(parser._IqVerdicts, "unusual", counted_unusual)
+    started = time.monotonic()
+    rep = scan_dead_blocks(_SafeReader(io.BytesIO(blocks.tobytes())), tensors)
+    assert time.monotonic() - started < 60
+    assert rep.zero_scale_data_blocks == n
+    assert rep.nonzero_payload_in_dead_blocks == n
+    assert calls["tables"] == 0
+    # Each tensor is looked at once when it is added and once when its window is tested.
+    assert calls["unusual"] <= 2 * n, calls
 
 
 @pytest.mark.parametrize("kind", list(_IQ))
