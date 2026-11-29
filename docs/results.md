@@ -71,7 +71,7 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `zero_scale_data_blocks` | How many zero-scale blocks hold unused bytes that are not zero. For a format with two scales, this includes the blocks where only the first scale is zero. This number alone does not change the verdict. |
 | `dead_block_payloads` | How many of those blocks hold bytes that do not look like quantizer output. |
 | `zero_scale_content` | Recognised content in zero-scale bytes: the name of a file signature, `readable text` or `an excessive number of Windows program markers`. |
-| `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. |
+| `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. For the `IQ` formats, `isolated_blocks` counts the blocks that sit among blocks of ordinary scales and `unlike_blocks` the blocks in a flat window that looks more like random bytes than like the rest of the tensor. |
 | `neg_zero_scales` | How many scales are stored as negative zero in the formats where the quantizer never writes one. |
 | `duplicate_keys` | Metadata keys that appear more than once. |
 | `template_findings`, `template_risk_score`, `template_sha256` | The template findings, the risk score and the template fingerprint. |
