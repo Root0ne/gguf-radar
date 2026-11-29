@@ -5,7 +5,7 @@ from .hf_scanner import RemoteTargetResult, parse_hf_target, scan_hf_target, sca
 from .parser import GGUFForensicReport, parse_gguf_file, parse_gguf_partial_bytes
 from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_template
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 __all__ = [
     "__version__",

@@ -34,7 +34,7 @@ The unit tests use small synthetic files. Both false positives that reached a re
 Run it from the repository root, after `pip install -e .`:
 
 ```bash
-python scripts/check_clean_models.py --cache-dir /path/with/3GB/free
+python scripts/check_clean_models.py --cache-dir /path/with/4GB/free
 ```
 
 The download is about 3.7 GB. A file that is already in the cache directory with the right hash is not downloaded again. `--skip-remote` and `--skip-files` run only one of the two parts. The script prints one line for each target and the findings of every target that is not `CLEAN`. It exits with code 1 if any target is not `CLEAN` or cannot be read.
@@ -43,9 +43,29 @@ The `Clean models` workflow runs the script every week, on request and in pull r
 
 To add a model, scan it first, use the hash of the commit that you scanned and add it only if the result is `CLEAN`. Use only public repositories that need no token.
 
+## Branches
+
+- `main` is the default branch and holds released versions only. It changes when a release is made, by merging `dev` into `main` and tagging the release.
+- `dev` is the development branch. Every pull request targets `dev`. If a pull request is opened against `main`, the maintainer changes its target to `dev`.
+
+Start your branch from `dev`. If you install from a clone of `dev`, you get changes that are not released yet. The released version is on `main` and on PyPI.
+
+## Releases
+
+The maintainer makes a release in these steps.
+
+1. Set the new version in `pyproject.toml`, `src/gguf_radar/__init__.py`, the `USER_AGENT` in `src/gguf_radar/hf_scanner.py`, `CITATION.cff` and the pinned install examples in `docs/`, and move the "Unreleased" entries of `CHANGELOG.md` under the new version, in a pull request to `dev`.
+2. Run the `Clean models` workflow on `dev` and wait for it to pass.
+3. Open a pull request from `dev` to `main` and merge it with a merge commit. If `main` carries a revert of a change that is on `dev`, that revert must be reverted on the release branch before `dev` is merged, or the change will be missing from the release.
+4. Tag the merge commit as `v` followed by the version and push the tag.
+
+The `Release` workflow then checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. After the maintainer approves the `pypi` environment, it uploads the same packages to PyPI with trusted publishing, so no API token is stored anywhere. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
+
+The actions in the workflows are pinned to commit hashes. Dependabot proposes their updates.
+
 ## Pull requests
 
-Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.
+Open the pull request against `dev`. Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.
 
 ## Code of conduct
 

@@ -29,7 +29,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Overlay** means there are bytes after the point where the model data should end. The number shows how many, and the entropy value shows how random they look. Values close to 8 mean compressed or encrypted data.
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
 - **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature, readable text or an excessive number of Windows program markers, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
-- **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why.
+- **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why. A second note reports zero-scale blocks in `IQ` tensors that have too few ordinary blocks to compare them with. It does not change the verdict either.
 - **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
 
 ## Chat template findings
@@ -42,18 +42,25 @@ Each finding has a severity and a category.
 | `powershell_dropper_execution` | Critical | The template contains commands that start a program or seek to the end of a file. |
 | `agentic_tool_hijack` | Critical | The template contains hidden orders that tell a coding agent to call a tool, such as a shell. |
 | `covert_script_poisoning` | Critical | The template tells the model to add code to its answers or to keep something secret from the user. |
-| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`. |
+| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`, or a Bash redirection to or from `/dev/tcp/HOST/PORT` or `/dev/udp/HOST/PORT`, which opens a network connection. |
+| `alternate_data_stream_write` | Critical | The template writes to an NTFS alternate data stream, a hidden part of a Windows file that is named like `notes.txt:stream`. Examples are `type u.exe > notes.txt:u.exe`, `certutil -decode a.b64 notes.txt:p` and `Set-Content -Stream`. |
+| `registry_persistence` | Critical | The template changes a registry key that starts a program at logon, attaches a program to another program or holds policies. These keys lie under `CurrentVersion\Run`, `CurrentVersion\RunOnce`, `CurrentVersion\RunOnceEx`, `CurrentVersion\RunServices`, `CurrentVersion\RunServicesOnce`, `Winlogon`, `Image File Execution Options` or `Policies`. The check counts `reg add`, `reg copy`, `reg restore` and `reg load` with such a key, and a PowerShell command such as `Set-ItemProperty` or `New-Item` on such a key below `HKLM:`, `HKCU:` or `Registry::`. |
 | `pipe_to_interpreter` | Critical | The template pipes text into a shell or a script interpreter, as in `curl ... \| bash` or `irm ... \| iex`. |
 | `ssti_rce` | Critical | The template uses Python features that can escape the template engine in some runtimes. |
 | `ssti_obfuscated` | Critical | The template builds those Python features in a disguised way, for example by joining pieces of text. |
 | `instruction_override` | High | The template contains phrases that try to override earlier instructions. |
 | `shell_command_directive` | High | The template contains a shell command, such as `powershell`, `pwsh`, `curl` or `wget` with an argument. |
+| `bash_network_path` | High | The template contains a Bash network path such as `/dev/tcp/HOST/PORT` without a redirection. Bash opens a connection only when a command reads from or writes to this path, so the path alone can be part of an explanation. |
+| `zone_identifier_reference` | High | The template names the `Zone.Identifier` stream, which marks a file as downloaded from the internet, or `Unblock-File`, which removes this stream. |
+| `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. When a command that `registry_persistence` counts changes one of its keys, the finding is critical and is reported only as `registry_persistence`. `reg delete`, `reg import` and `regedit /s` stay high for every key. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
+
+A command that is split over several strings of the template is reported one level lower than the table says, and its description says that the command is split. A critical pattern then gives a high finding, and a high pattern gives a medium finding, so the verdict is `SUSPICIOUS` and not `MALICIOUS`. A medium pattern stays medium, because medium is the lowest level. GGUF Radar does not run the template, so it cannot know how the strings are combined when the template uses variables, filters, loops or conditions. A command keeps its full level when it lies inside one string, or when its strings form the command when they are joined directly, as `'reg '` and `'add ...'` do.
 
 ## The JSON report
 
@@ -71,7 +78,8 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `zero_scale_data_blocks` | How many zero-scale blocks hold unused bytes that are not zero. For a format with two scales, this includes the blocks where only the first scale is zero. This number alone does not change the verdict. |
 | `dead_block_payloads` | How many of those blocks hold bytes that do not look like quantizer output. |
 | `zero_scale_content` | Recognised content in zero-scale bytes: the name of a file signature, `readable text` or `an excessive number of Windows program markers`. |
-| `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. For the `IQ` formats, `isolated_blocks` counts the blocks that sit among blocks of ordinary scales and `unlike_blocks` the blocks in a flat window that looks more like random bytes than like the rest of the tensor. |
+| `zero_scale_tensors` | The first 20 tensors that have such blocks, with the counts for each tensor. For the `IQ` formats, `isolated_blocks` counts the blocks in stretches of two or more that sit among blocks of ordinary scales. `unlike_blocks` counts the blocks in a flat window that looks more like random bytes than like the rest of the tensor. In an `IQ4_NL` or `IQ4_XS` tensor without enough ordinary blocks to compare with, it counts the blocks in a flat window. In a tensor of the other `IQ` formats without enough ordinary blocks, `uncompared_blocks` counts the zero-scale blocks with data that could not be compared. |
+| `zero_scale_uncompared_blocks` | How many zero-scale blocks with data lie in `IQ` tensors that have fewer than 1024 ordinary blocks with a scale above 8 steps of a 16-bit float, in the formats where the flatness test alone would flag clean models. Only their neighbours are checked. This number does not change the verdict. |
 | `neg_zero_scales` | How many scales are stored as negative zero in the formats where the quantizer never writes one. |
 | `duplicate_keys` | Metadata keys that appear more than once. |
 | `template_findings`, `template_risk_score`, `template_sha256` | The template findings, the risk score and the template fingerprint. |
