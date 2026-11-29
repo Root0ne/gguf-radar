@@ -94,6 +94,23 @@ def dequantize(blocks: np.ndarray, kind: str) -> np.ndarray:
                 q = (nibble | (((high >> (2 * k)) & 3) << 4)).astype(np.int32) - 32
                 for part in range(2):
                     out.append(d * s[:, 2 * k + part][:, None] * q[:, 16 * part : 16 * part + 16])
+    elif kind == "IQ4_NL":
+        d = _half(blocks, 0)[:, None]
+        qs = blocks[:, 2:18]
+        out += [d * _IQ4_VALUES[qs & 0xF], d * _IQ4_VALUES[qs >> 4]]
+    elif kind == "IQ4_XS":
+        d = _half(blocks, 0)[:, None]
+        scales_h = np.ascontiguousarray(blocks[:, 2:4]).view("<u2")[:, 0].astype(np.int32)
+        scales_l, qs = blocks[:, 4:8].astype(np.int32), blocks[:, 8:136]
+        for ib in range(8):
+            ls = ((scales_l[:, ib // 2] >> (4 * (ib % 2))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
+            dl = d * (ls - 32)[:, None]
+            q = qs[:, 16 * ib : 16 * ib + 16]
+            out += [dl * _IQ4_VALUES[q & 0xF], dl * _IQ4_VALUES[q >> 4]]
     else:
         raise ValueError(kind)
     return np.concatenate(out, axis=1)
+
+
+# The table kvalues_iq4nl of ggml-common.h.
+_IQ4_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
