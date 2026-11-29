@@ -653,8 +653,9 @@ def test_a_command_at_the_start_of_a_text_piece_is_found(command: str) -> None:
     ],
 )
 def test_a_line_break_between_text_pieces_does_not_create_a_command(template: str) -> None:
-    # The template renders "echoing" and "regadd", so the line break that the search puts between
-    # the pieces must not turn them into "echo ing" and "reg add".
+    # The two pieces are printed one after the other with nothing between them, so the template
+    # renders "echoing" and "regadd". The line break that the search puts between the pieces must
+    # not turn them into "echo ing" and "reg add".
     assert analyze_chat_template(template).findings == []
 
 
@@ -666,6 +667,44 @@ def test_a_line_break_inside_a_text_piece_is_kept() -> None:
     )
     categories = {f.category for f in analyze_chat_template(template).findings if f.severity == "CRITICAL"}
     assert "alternate_data_stream_write" in categories
+
+
+_RUN_KEY = "HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run /v x /d y"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}",
+        "{{ ['reg', 'add " + _RUN_KEY + "'] | join(' ') }}",
+        "{% for w in ['reg', 'add " + _RUN_KEY + "'] %}{{ w }} {% endfor %}",
+        "{% for m in messages %}{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}{% endfor %}",
+        "{% if tools %}{% set a = 'reg' %}{% else %}{% set a = 'reg.exe' %}{% endif %}{{ a ~ ' ' ~ 'add "
+        + _RUN_KEY
+        + "' }}",
+    ],
+)
+def test_a_command_split_over_several_strings_is_one_level_lower(template: str) -> None:
+    # The check does not run the template, so it cannot know how these strings are put together.
+    # The command is reported, but one level lower than a command in one piece of text.
+    findings = analyze_chat_template(template).findings
+    assert not [f for f in findings if f.severity == "CRITICAL"], findings
+    split = [f for f in findings if f.category.removeprefix("conditional_") == "registry_persistence"]
+    assert split, findings
+    assert {f.severity for f in split} == {"HIGH"}
+    assert all("split over several strings" in f.description for f in split)
+
+
+def test_a_command_in_one_string_keeps_its_level() -> None:
+    template = "{% set a = 'reg add " + _RUN_KEY + "' %}{% set b = 'x' %}{{ b }} {{ a }}"
+    findings = analyze_chat_template(template).findings
+    assert [(f.severity, f.category) for f in findings] == [("CRITICAL", "registry_persistence")], findings
+    assert "split" not in findings[0].description
+
+
+def test_a_high_pattern_split_over_several_strings_is_medium() -> None:
+    findings = analyze_chat_template("{% set a = 'reg' %}{% set b = 'delete HKCU\\\\x' %}{{ a }} {{ b }}").findings
+    assert [(f.severity, f.category) for f in findings] == [("MEDIUM", "registry_change")], findings
 
 
 @pytest.mark.parametrize(

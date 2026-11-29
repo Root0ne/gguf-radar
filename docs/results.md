@@ -60,6 +60,8 @@ Each finding has a severity and a category.
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
 
+A command that is split over several strings of the template is reported one level lower than the table says, and its description says that the command is split. A critical pattern then gives a high finding, and a high pattern gives a medium finding, so the verdict is `SUSPICIOUS` and not `MALICIOUS`. A medium pattern stays medium, because medium is the lowest level. GGUF Radar does not run the template, so it cannot know how the strings are combined when the template uses variables, filters, loops or conditions. A command keeps its full level when it lies inside one string, or when its strings form the command when they are joined directly, as `'reg '` and `'add ...'` do.
+
 ## The JSON report
 
 `--json report.json` saves the full result. The top level contains the tool name, its version, whether a Hugging Face token was used, the number of targets and a `results` list.

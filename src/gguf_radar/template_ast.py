@@ -397,15 +397,42 @@ def _ast_skeleton(node: nodes.Node) -> str:
     return f"{cls_name}[{children_repr}]"
 
 
-def _collect_strings(node: nodes.Node) -> list[str]:
-    out: list[str] = []
-    if isinstance(node, nodes.Const) and isinstance(node.value, str):
-        out.append(node.value)
-    elif isinstance(node, nodes.TemplateData):
-        out.append(node.data)
+def _is_string_node(node: nodes.Node) -> bool:
+    return isinstance(node, nodes.TemplateData) or (isinstance(node, nodes.Const) and isinstance(node.value, str))
+
+
+def _string_of(node: nodes.Node) -> str:
+    return node.data if isinstance(node, nodes.TemplateData) else node.value
+
+
+def _collect_string_nodes(node: nodes.Node) -> list[nodes.Node]:
+    out: list[nodes.Node] = []
+    if _is_string_node(node):
+        out.append(node)
     for child in node.iter_child_nodes():
-        out.extend(_collect_strings(child))
+        out.extend(_collect_string_nodes(child))
     return out
+
+
+def _collect_strings(node: nodes.Node) -> list[str]:
+    return [_string_of(n) for n in _collect_string_nodes(node)]
+
+
+def _adjacent_string_pairs(ast: nodes.Node) -> set[tuple[int, int]]:
+    """Returns the pairs of string nodes that the template always renders directly one after the other.
+
+    These are two strings next to each other in the same output, as in {{ 'a' }}{{ 'b' }} or
+    text{{ 'b' }}, in the same chain of ~, or on the two sides of a + between two strings. Strings
+    that reach the output through a variable, a filter, a loop or a condition are not in a pair,
+    because the check does not run the template and cannot know what lies between them.
+    """
+    pairs: set[tuple[int, int]] = set()
+    for node in ast.find_all((nodes.Output, nodes.Concat, nodes.Add)):
+        children = [node.left, node.right] if isinstance(node, nodes.Add) else node.nodes
+        for left, right in itertools.pairwise(children):
+            if _is_string_node(left) and _is_string_node(right):
+                pairs.add((id(left), id(right)))
+    return pairs
 
 
 def _collect_names_and_attrs(node: nodes.Node) -> tuple[set[str], set[str]]:
@@ -423,6 +450,10 @@ def _collect_names_and_attrs(node: nodes.Node) -> tuple[set[str], set[str]]:
         attrs |= ca
     return names, attrs
 
+
+# The level of a finding for a command that is split over several strings of the template. MEDIUM
+# is the lowest level that the check reports, so a medium pattern stays medium.
+_SPLIT_LEVEL = {"CRITICAL": ("HIGH", 55), "HIGH": ("MEDIUM", 25), "MEDIUM": ("MEDIUM", 25)}
 
 # A high finding of the key category is left out when a critical finding of the value category
 # covers the same text, so that one command does not count twice in the risk score.
@@ -448,15 +479,22 @@ def _scan_text_rules(
     prefix: str = "",
     separators: list[int] | None = None,
     critical_spans: list[dict[str, list[tuple[int, int]]]] | None = None,
+    joined: list[bool] | None = None,
 ) -> int:
-    # `separators` holds the positions of line breaks that the caller put between pieces of text. A
-    # match with such a line break inside it is text that the template never renders, so it is
-    # left out. `critical_spans` holds one entry for each scan of the same pieces. Each entry lists
-    # the critical matches of the categories in _COVERED_BY_CRITICAL in the order of the text.
-    # Their positions leave out the separators, so that they are the same in the text with and
-    # without line breaks. The matches of one pattern in one scan do not overlap, so only the last
-    # one that starts at or before a high match can cover it, and the search for it stays fast.
+    # `separators` holds the positions of line breaks that the caller put between pieces of text,
+    # and `joined` says for each of them whether the template renders the two pieces directly one
+    # after the other. A match with only such line breaks inside it is text that the template never
+    # renders, so it is left out. A match with another line break inside it is a command split over
+    # several strings, and it is reported one level lower. `critical_spans` holds one entry for each
+    # scan of the same pieces. Each entry lists the critical matches of the categories in
+    # _COVERED_BY_CRITICAL in the order of the text. Their positions leave out the separators, so
+    # that they are the same in the text with and without line breaks. The matches of one pattern
+    # in one scan do not overlap, so only the last one that starts at or before a high match can
+    # cover it, and the search for it stays fast.
     separators = separators or []
+    joined = joined or [False] * len(separators)
+    # The number of line breaks before each position in `separators` that do not join two pieces.
+    split_before = [0, *itertools.accumulate(not j for j in joined)]
     if critical_spans is None:
         critical_spans = []
     spans: dict[str, list[tuple[int, int]]] = {}
@@ -469,11 +507,17 @@ def _scan_text_rules(
             if category == "hardcoded_url" and any(dom in matched.lower() for dom in BENIGN_URL_DOMAINS):
                 continue
             start, end = m.start(), m.end()
+            level, points, note = severity, score, ""
             if separators:
-                # A match may start or end at a separator, but it may not contain one.
-                i = bisect.bisect_right(separators, start)
-                if i < len(separators) and separators[i] < end - 1:
-                    continue
+                # A match may start or end at a separator. One that contains a separator is left
+                # out or reported one level lower.
+                first = bisect.bisect_right(separators, start)
+                last = bisect.bisect_left(separators, end - 1)
+                if first < last:
+                    if split_before[last] == split_before[first]:
+                        continue
+                    level, points = _SPLIT_LEVEL[severity]
+                    note = ". The command is split over several strings of the template"
                 start -= bisect.bisect_left(separators, start)
                 end -= bisect.bisect_left(separators, end)
             if severity == "CRITICAL" and category in _COVERED_BY_CRITICAL.values():
@@ -491,29 +535,38 @@ def _scan_text_rules(
             seen_keys.add(key)
             findings.append(
                 TemplateFinding(
-                    severity=severity,
+                    severity=level,
                     category=full_cat,
-                    description=f"{desc}: {matched!r}",
+                    description=f"{desc}{note}: {matched!r}",
                     snippet=matched[:120],
                 )
             )
-            added_risk += score
+            added_risk += points
     return added_risk
 
 
-def _scan_text_pieces(pieces: list[str], findings: list[TemplateFinding], prefix: str = "") -> int:
+def _scan_text_pieces(
+    string_nodes: list[nodes.Node],
+    adjacent: set[tuple[int, int]],
+    findings: list[TemplateFinding],
+    prefix: str = "",
+) -> int:
     # The pieces are joined directly, so that a command split into pieces, as in '/dev/' ~ 'tcp/',
     # is found. They are also joined with line breaks, so that a command at the start of a piece
     # is found when the piece before it ends with a letter, such as the key 'content'.
-    # A match that runs across one of these line breaks is left out, because the template does not
-    # render a line break there.
+    # A match that runs across one of these line breaks is left out when the template renders the
+    # pieces directly one after the other, because the first search already sees the true text.
+    # Otherwise the check cannot know what the template renders between the pieces, and the match
+    # is reported one level lower.
+    pieces = [_string_of(n) for n in string_nodes]
     critical_spans: list[dict[str, list[tuple[int, int]]]] = []
     added_risk = _scan_text_rules("".join(pieces), findings, prefix, critical_spans=critical_spans)
     if len(pieces) > 1:
         # The positions come from the lengths of the pieces, so a line break inside a piece is
         # not taken for a separator.
         separators = [pos - 1 for pos in itertools.accumulate(len(p) + 1 for p in pieces[:-1])]
-        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix, separators, critical_spans)
+        joined = [(id(a), id(b)) in adjacent for a, b in itertools.pairwise(string_nodes)]
+        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix, separators, critical_spans, joined)
     return added_risk
 
 
@@ -595,6 +648,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             )
             risk += 90
 
+    adjacent = _adjacent_string_pairs(ast)
+
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
     n_for = len(list(ast.find_all(nodes.For)))
@@ -628,8 +683,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 55
 
-            body_pieces = [s for child in node.body for s in _collect_strings(child)]
-            risk += _scan_text_pieces(body_pieces, findings, prefix="conditional_")
+            body_nodes = [n for child in node.body for n in _collect_string_nodes(child)]
+            risk += _scan_text_pieces(body_nodes, adjacent, findings, prefix="conditional_")
         else:
             cur_d = depth
 
@@ -639,7 +694,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     _walk(ast, 0)
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
-    risk += _scan_text_pieces(_collect_strings(ast), findings)
+    risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
 
     return TemplateForensicReport(
         present=True,
