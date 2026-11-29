@@ -1,10 +1,9 @@
 # Single GGUF files that are downloaded completely and scanned as local files.
 # Only a scan of a local file runs the zero-scale block check, which reads every tensor.
 # Columns: SHA-256, size in bytes, repository, commit, file name.
-# Together the files hold tensors of all block types that the check inspects:
-# Q8_0, Q4_0, Q5_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K, and IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-# IQ3_S, IQ4_NL and IQ4_XS.
-# The files come from five publishers, so that the output of more than one quantizer run is tested.
+# Together the files hold tensors of all eight block types that the check inspects:
+# Q8_0, Q4_0, Q5_0, Q2_K, Q3_K, Q4_K, Q5_K and Q6_K.
+# The files come from four publishers, so that the output of more than one quantizer run is tested.
 # The total size must stay below 4 GB.
 
 # Q2_K, Q3_K and Q6_K tensors.
@@ -21,18 +20,3 @@
 041474553fcabfc2a2d67903f9d2c2e50bd92528e670da4f33b5d0ce6e59fd55 522186592 Qwen/Qwen2.5-0.5B-Instruct-GGUF 9217f5db79a29953eb74d5343926648285ec7e67 qwen2.5-0.5b-instruct-q5_k_m.gguf
 # Q8_0 tensors only.
 48ab3034d0dd401fbc721eb1df3217902fee7dab9078992d66431f09b7750201 386404992 HuggingFaceTB/SmolLM2-360M-Instruct-GGUF 593b5a2e04c8f3e4ee880263f93e0bd2901ad47f smollm2-360m-instruct-q8_0.gguf
-# IQ1_S and IQ4_NL tensors, quantized with an importance matrix. The IQ files of this small model have
-# no zero-scale blocks, so they test that ordinary IQ output is not flagged.
-937f3056e014e4ba022d4218c783ac88501b68542cde8145663eeb6c8dc96098 82334144 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ1_S.gguf
-# IQ1_M and IQ4_NL tensors.
-2a1aedf1a3dcc2e241bded6937782e9a2d899d5cda7ee9764992244b8c362e10 82894016 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ1_M.gguf
-# IQ2_XXS and IQ4_NL tensors.
-20e0c2085bff32c813b6903f680af4775a3e4ac564c40c8ab8743d9e3987f95d 83827136 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ2_XXS.gguf
-# IQ2_XS and IQ4_NL tensors.
-9fb765a5cdc7f757fb8a645a233c8697ddb1370f323fb83d72b99c93bf93bd84 84573632 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ2_XS.gguf
-# IQ2_S, IQ3_S and IQ4_NL tensors.
-d968d3970e441ae5edc849c68ba25fec9af857fcddccdc6374b74e9c7413fea5 85589696 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ2_M.gguf
-# IQ3_XXS and IQ4_NL tensors.
-8c0b4b48b196f57e99b61c418d900cab2858644e20311c96950809ef378ad92c 86958272 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ3_XXS.gguf
-# IQ4_XS and IQ4_NL tensors.
-653a13be407b17f964c3c3b1880ec7999bae2b73d035f41651bfbb1f73c9d990 90898112 mradermacher/SmolLM2-135M-Instruct-i1-GGUF dc91499c6f39cc4082b132cd734c46a1a9b9ab9f SmolLM2-135M-Instruct.i1-IQ4_XS.gguf

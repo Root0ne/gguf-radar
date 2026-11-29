@@ -56,20 +56,6 @@ Readable text needs extra care, because leftover bytes often look like letters. 
 
 A `Q8_0` block that the quantizer cannot have written is not a leftover. It counts as text when it is filled with printable bytes.
 
-### The IQ formats
-
-The `IQ` formats store each group of 4 or 8 weights as an index into a lookup table that is built into llama.cpp. Every weight of a block is multiplied by one 16-bit scale, so a zero scale leaves all the indexes unused. Two things make these formats different from the others:
-
-- **Weights that are all zero leave a fixed pattern.** llama.cpp's quantizers write zeros for such a block in `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS` and `IQ3_S`. In `IQ4_NL` and `IQ4_XS` they write the index of the table entry nearest to zero, the byte `0x88`, and `IQ4_XS` also writes its sub-scales as the value that stands for zero. GGUF Radar counts a block with exactly this pattern as empty.
-- **Real indexes look almost like random bytes.** Every position of a block is far from evenly spread on its own, but all positions together are nearly flat. The flatness test alone would therefore flag clean models.
-
-Leftover indexes under a zero scale are normal here too. In the `IQ2_XXS` and `IQ4_XS` quants of Hy4-Flash in [`peasantsmith/Hy4-Flash-Maya-GGUF`](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF), about one million such blocks were found. They all lay in rows of tiny weights, and their indexes followed the same pattern as the rest of their tensor. GGUF Radar checks exactly these two things instead of flatness alone:
-
-- **Neighbours.** A stretch of two or more zero-scale blocks with data needs a neighbour block whose scale is zero or at most 1/16 of the tensor's median scale, or it must fill whole rows of the tensor. Otherwise its blocks give the verdict `SUSPICIOUS`. Single blocks are not counted, because a quantized abliterated model contained two of them. In the two Hy4-Flash quants, the neighbours of all 37,000 stretches that did not fill whole rows were at most 0.004 of the median.
-- **Likeness.** For every position of the block, GGUF Radar counts how often each 4-bit value occurs in about 16,000 ordinary blocks of the same tensor. It then scores the zero-scale bytes by how much more likely they are under random bytes than under these counts. A window of 4096 bytes whose mean score is above zero and that is also flat gives the verdict `SUSPICIOUS`. Real leftover blocks scored about -0.05 to -0.08 per value, like ordinary blocks, and random bytes scored +0.07 to +0.16 in every `IQ` format. One embedding row of tiny weights scored +0.69 because its values were unusual, but it was not flat, which is why both conditions are needed.
-
-File signatures and readable text are looked for in the `IQ` formats in the same way as in the others.
-
 A Windows program starts with the letters `MZ` and stores the position of its header a little further on. GGUF Radar follows every `MZ` to that position. If a tensor holds millions of `MZ` markers that point to positions further on in the file, GGUF Radar cannot follow them all, and it reports an excessive number of Windows program markers. Leftover bytes hold about one `MZ` in 65536 bytes, so only a file that was built to hide a program among decoys reaches this number.
 
 These are the formats that GGUF Radar inspects, with the bytes that are unused when the scale is zero.
@@ -84,19 +70,10 @@ These are the formats that GGUF Radar inspects, with the bytes that are unused w
 | `Q4_K` | 256 weights, 144 bytes | The 12 bytes of scales and the 128 bytes of 4-bit values. | The 128 bytes of values. | Yes |
 | `Q5_K` | 256 weights, 176 bytes | The 12 bytes of scales, the 32 bytes of high bits and the 128 bytes of values. | The 32 bytes of high bits and the 128 bytes of values. | No |
 | `Q6_K` | 256 weights, 210 bytes | Everything except the scale `d`: 128 bytes of low bits, 64 bytes of high bits and 16 bytes of scales. | Not applicable. | Yes, on the high bits |
-| `IQ1_S` | 256 weights, 50 bytes | Everything except the scale `d`: 48 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ1_M` | 256 weights, 56 bytes | The 48 bytes before the sub-scales. The scale is put together from the top 4 bits of the four sub-scale words. | Not applicable. | Neighbours and likeness |
-| `IQ2_XXS` | 256 weights, 66 bytes | Everything except the scale `d`: 64 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ2_XS` | 256 weights, 74 bytes | Everything except the scale `d`: 72 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ2_S` | 256 weights, 82 bytes | Everything except the scale `d`: 80 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ3_XXS` | 256 weights, 98 bytes | Everything except the scale `d`: 96 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ3_S` | 256 weights, 110 bytes | Everything except the scale `d`: 108 bytes. | Not applicable. | Neighbours and likeness |
-| `IQ4_NL` | 32 weights, 18 bytes | The 16 bytes of 4-bit indexes. | Not applicable. | Neighbours and likeness |
-| `IQ4_XS` | 256 weights, 136 bytes | Everything except the scale `d`: 6 bytes of sub-scales and 128 bytes of 4-bit indexes. | Not applicable. | Neighbours and likeness |
 
 The flatness test is off for `Q5_K` and `Q5_0`, because the low four bits of a 5-bit value are spread almost evenly even in real quantizer output. In measurements, windows of real quantizer output fell as low as 0.0035 for `Q5_0` and 0.0068 for `Q5_K` on the flatness scale. That is below the limit of 0.01 and in the range that random bytes reach, so the two could not be told apart. Hidden data in these two formats is still found when it contains a file signature or readable text.
 
-All the layouts follow the block definitions and the dequantization functions of llama.cpp. `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K` and the other formats that are not in the table are not inspected. [Limitations](limitations.md) explains why.
+All the layouts follow the block definitions and the dequantization functions of llama.cpp. The `IQ` formats, `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K` and the other formats that are not in the table are not inspected. [Limitations](limitations.md) explains why.
 
 These checks read every tensor of the formats in the table, so a scan takes about as long as reading the file once. They read the file in pieces of 64 MiB, so a large tensor does not have to fit into memory, and the result does not depend on the size of the pieces. They need the whole file, so they run only on files on your disk.
 
