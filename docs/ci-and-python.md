@@ -7,7 +7,7 @@
 ```yaml
 - name: Scan models with GGUF Radar
   run: |
-    pip install git+https://github.com/Root0ne/gguf-radar@v0.1.3
+    pip install gguf-radar==0.1.4
     gguf-radar scan ./models/ --json gguf-radar-report.json
 
 - name: Keep the report
@@ -18,7 +18,7 @@
     path: gguf-radar-report.json
 ```
 
-Pin a release tag, as in the example, so that a new version cannot change your results without notice.
+Pin a version, as in the example, so that a new version cannot change your results without notice.
 
 To check models that you download from Hugging Face, list them in a text file and pass it with `--list`. Store your Hugging Face token as a secret and expose it as `HF_TOKEN` if any of the models are private or gated.
 

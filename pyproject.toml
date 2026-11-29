@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gguf-radar"
-version = "0.1.3"
+version = "0.1.4"
 description = "Checks LLM model files for hidden malware and poisoned chat templates without running them, and builds clean copies of GGUF files."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -42,6 +42,7 @@ gguf-radar = "gguf_radar.cli:main"
 [project.urls]
 Homepage = "https://github.com/Root0ne/gguf-radar"
 Repository = "https://github.com/Root0ne/gguf-radar"
+Documentation = "https://github.com/Root0ne/gguf-radar/tree/main/docs"
 Issues = "https://github.com/Root0ne/gguf-radar/issues"
 Changelog = "https://github.com/Root0ne/gguf-radar/blob/main/CHANGELOG.md"
 Research = "https://malspark.com/blog/malicious-gguf-models-hugging-face/"

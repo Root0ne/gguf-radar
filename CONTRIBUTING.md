@@ -54,7 +54,7 @@ Start your branch from `dev`. If you install from a clone of `dev`, you get chan
 
 The maintainer makes a release in these steps.
 
-1. Set the new version in `pyproject.toml` and move the "Unreleased" entries of `CHANGELOG.md` under the new version, in a pull request to `dev`.
+1. Set the new version in `pyproject.toml`, `src/gguf_radar/__init__.py`, the `USER_AGENT` in `src/gguf_radar/hf_scanner.py`, `CITATION.cff` and the pinned install examples in `docs/`, and move the "Unreleased" entries of `CHANGELOG.md` under the new version, in a pull request to `dev`.
 2. Run the `Clean models` workflow on `dev` and wait for it to pass.
 3. Open a pull request from `dev` to `main` and merge it with a merge commit.
 4. Tag the merge commit as `v` followed by the version and push the tag.

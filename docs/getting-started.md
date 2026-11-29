@@ -5,14 +5,16 @@
 GGUF Radar needs Python 3.10 or newer. It depends only on `numpy` and `jinja2`, which pip installs for you.
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar
+pip install gguf-radar
 ```
 
-To install a specific release, add its tag to the address:
+To install a specific release, add its version:
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar@v0.1.3
+pip install gguf-radar==0.1.4
 ```
+
+To install from the repository instead, run `pip install git+https://github.com/Root0ne/gguf-radar`.
 
 Check that the installation worked:
 

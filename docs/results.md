@@ -29,7 +29,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Overlay** means there are bytes after the point where the model data should end. The number shows how many, and the entropy value shows how random they look. Values close to 8 mean compressed or encrypted data.
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
 - **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature, readable text or an excessive number of Windows program markers, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
-- **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why.
+- **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why. A second note reports zero-scale blocks in `IQ` tensors that have too few ordinary blocks to compare them with. It does not change the verdict either.
 - **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
 
 ## Chat template findings
@@ -52,7 +52,7 @@ Each finding has a severity and a category.
 | `shell_command_directive` | High | The template contains a shell command, such as `powershell`, `pwsh`, `curl` or `wget` with an argument. |
 | `bash_network_path` | High | The template contains a Bash network path such as `/dev/tcp/HOST/PORT` without a redirection. Bash opens a connection only when a command reads from or writes to this path, so the path alone can be part of an explanation. |
 | `zone_identifier_reference` | High | The template names the `Zone.Identifier` stream, which marks a file as downloaded from the internet, or `Unblock-File`, which removes this stream. |
-| `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. A change to one of the keys of `registry_persistence` is critical, and it is then reported only as `registry_persistence`. |
+| `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. When a command that `registry_persistence` counts changes one of its keys, the finding is critical and is reported only as `registry_persistence`. `reg delete`, `reg import` and `regedit /s` stay high for every key. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
