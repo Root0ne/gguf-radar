@@ -12,21 +12,25 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from .parser import (
     IncompleteBufferError,
     inspect_slack_bytes,
+    open_regular_file,
     parse_gguf_file,
     parse_gguf_partial_bytes,
+    read_regular_file,
 )
 from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_template
 
@@ -91,6 +95,8 @@ class FileScanResult:
     anomalies: list[str] = field(default_factory=list)
     template_risk_score: int = 0
     template_sha256: str = ""
+    # The key of the template with the highest risk score. It is empty when the file has no template.
+    template_key: str = ""
     template_findings: list[TemplateFinding] = field(default_factory=list)
     error: str | None = None
 
@@ -215,19 +221,115 @@ def _http_fetch_range(
 CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
 
 
-def worst_template_report(kv: dict[str, Any]) -> TemplateForensicReport:
-    """Analyzes the default chat template and every named one, and keeps the riskiest.
+# llama.cpp reads only the default template and the template named `tool_use`, and it uses
+# `tool_use` as the default when the default is empty. These two templates are always analyzed,
+# whatever the limits below say.
+TOOL_USE_KEY = CHAT_TEMPLATE_KEY + ".tool_use"
+PRIORITY_KEYS = frozenset({CHAT_TEMPLATE_KEY, TOOL_USE_KEY})
 
-    llama.cpp uses `tokenizer.chat_template.<name>` when the default is empty, so a
-    payload can live in a key that scanning only the default would never read.
+
+def gguf_template_texts(kv: dict[str, Any]) -> dict[str, str]:
+    """The chat templates in GGUF metadata, by metadata key.
+
+    `tokenizer.chat_template` is the default template and `tokenizer.chat_template.<name>` is a
+    named one. llama.cpp uses a named template when the default is empty, so a payload can live
+    in a key that a scan of the default alone would never read. The default template comes
+    first, then `tool_use`, then the other named templates in order of their keys. Templates that
+    are empty or only white space are left out, because they hold nothing to read.
     """
-    templates = [
-        value
+    found = {
+        key: value
         for key, value in kv.items()
-        if isinstance(value, str) and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
-    ]
-    reports = [analyze_chat_template(template) for template in templates]
-    return max(reports, key=lambda report: report.risk_score, default=analyze_chat_template(None))
+        if isinstance(value, str)
+        and value.strip()
+        and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
+    }
+    rank = {CHAT_TEMPLATE_KEY: 0, TOOL_USE_KEY: 1}
+    return dict(sorted(found.items(), key=lambda item: (rank.get(item[0], 2), item[0])))
+
+
+# A crafted file can hold thousands of named templates, and each one costs analysis time.
+# Besides the two templates in PRIORITY_KEYS, at most this many named templates are analyzed.
+MAX_NAMED_TEMPLATES = 16
+# The other templates are analyzed only while they add up to at most this many characters.
+MAX_TEMPLATE_CHARS_TOTAL = 1024 * 1024
+# Of one template, at most this many characters are analyzed, and that includes the two templates
+# in PRIORITY_KEYS. The rest is not read.
+MAX_TEMPLATE_CHARS = 1024 * 1024
+
+
+def audit_templates(
+    res: FileScanResult,
+    templates: dict[str, str],
+    priority: frozenset[str] | set[str] = PRIORITY_KEYS,
+    not_kept: int = 0,
+) -> None:
+    """Analyzes the templates and stores the result in `res`.
+
+    The findings of all analyzed templates are kept, and each one names the key of its template.
+    The risk score, the fingerprint and `template_key` are those of the template with the highest
+    risk score. The verdict follows from all findings, so it is the one of the worst template.
+
+    The work is bounded, and a limit never hides a template silently:
+
+    - The templates in `priority` come first and are always analyzed.
+    - Of the other templates, at most `MAX_NAMED_TEMPLATES` with at most
+      `MAX_TEMPLATE_CHARS_TOTAL` characters in total are analyzed. For the rest, a medium
+      finding `too_many_chat_templates` says how many were not analyzed.
+    - Of one template, at most `MAX_TEMPLATE_CHARS` characters are analyzed. For a longer one,
+      a medium finding `chat_template_too_large` says that the rest was not read.
+
+    Both findings give the verdict `SUSPICIOUS` at least.
+    """
+    ordered = [k for k in templates if k in priority] + [k for k in templates if k not in priority]
+    findings: list[TemplateFinding] = []
+    worst: tuple[str, TemplateForensicReport, str] | None = None
+    skipped = not_kept
+    chars = 0
+    named = 0
+    for key in ordered:
+        text = templates[key]
+        if key not in priority:
+            chars += len(text)
+            named += 1
+            if named > MAX_NAMED_TEMPLATES or chars > MAX_TEMPLATE_CHARS_TOTAL:
+                skipped += 1
+                continue
+        shown = text[:MAX_TEMPLATE_CHARS]
+        rep = analyze_chat_template(shown)
+        findings.extend(replace(f, template_key=key) for f in rep.findings)
+        if len(text) > len(shown):
+            findings.append(
+                TemplateFinding(
+                    severity="MEDIUM",
+                    category="chat_template_too_large",
+                    description=(
+                        f"The template has {len(text):,} characters. Only the first {len(shown):,} were "
+                        "analyzed, and the rest was not read"
+                    ),
+                    template_key=key,
+                )
+            )
+        if worst is None or rep.risk_score > worst[1].risk_score:
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+            worst = (key, rep, digest)
+    if skipped:
+        findings.append(
+            TemplateFinding(
+                severity="MEDIUM",
+                category="too_many_chat_templates",
+                description=(
+                    f"The file holds {len(templates) + not_kept} chat templates. {skipped} of them were not analyzed, "
+                    f"because the limits for templates other than the default and tool_use are "
+                    f"{MAX_NAMED_TEMPLATES} templates and {MAX_TEMPLATE_CHARS_TOTAL:,} characters in total"
+                ),
+            )
+        )
+    if worst is not None:
+        res.template_key = worst[0]
+        res.template_risk_score = worst[1].risk_score
+        res.template_sha256 = worst[2]
+    res.template_findings = findings
 
 
 def compute_verdict(res: FileScanResult) -> str:
@@ -310,10 +412,7 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
             res.zero_scale_tensors = list(rep.dead_block_report.suspicious_tensors[:MAX_ZERO_SCALE_TENSORS_REPORTED])
             res.neg_zero_scales = rep.dead_block_report.neg_zero_scale_blocks
 
-        t_rep = worst_template_report(kv)
-        res.template_risk_score = t_rep.risk_score
-        res.template_sha256 = t_rep.sha256
-        res.template_findings = list(t_rep.findings)
+        audit_templates(res, gguf_template_texts(kv))
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
@@ -425,10 +524,7 @@ def scan_remote_gguf_file(
                     )
 
         # Audit every embedded tokenizer.chat_template, named ones included
-        t_rep = worst_template_report(kv)
-        res.template_risk_score = t_rep.risk_score
-        res.template_sha256 = t_rep.sha256
-        res.template_findings = list(t_rep.findings)
+        audit_templates(res, gguf_template_texts(kv))
 
         # Inspect trailing bytes STRICTLY past `expected_eof_offset` (head + tail!)
         if total_sz is not None and rep.expected_eof_offset > 0 and total_sz > rep.expected_eof_offset:
@@ -471,28 +567,200 @@ def scan_remote_gguf_file(
 
 
 TEMPLATE_FILES = ("tokenizer_config.json", "chat_template.jinja", "chat_template.json")
+# Version 5 of the Transformers library also loads every file `additional_chat_templates/<name>.jinja`
+# as the template with that name.
+ADDITIONAL_TEMPLATES_DIR = "additional_chat_templates"
 
 
-def _template_from_text(name: str, text: str) -> str | None:
-    """The chat template held by a template file: the whole `.jinja` file, or
-    the `chat_template` key of `tokenizer_config.json` / `chat_template.json`."""
+# These files hold the default template or its path in version 5 of the Transformers library, and
+# `tool_use.jinja` is the template that llama.cpp asks for. They are always read.
+PRIORITY_ADDITIONAL_STEMS = ("default", "file", "tool_use")
+# A `.jinja` file is one template, and only the first MAX_TEMPLATE_CHARS characters of it are analyzed.
+MAX_TEMPLATE_FILE_BYTES = 4 * 1024 * 1024
+# A JSON file is read completely, because the Transformers library reads it without a limit.
+MAX_TEMPLATE_JSON_BYTES = 16 * 1024 * 1024
+
+
+def template_file_limit(name: str) -> int:
+    """How many bytes of a template file are read. A reader asks for one more byte, to see
+    whether the file is longer."""
+    return MAX_TEMPLATE_FILE_BYTES if name.endswith(".jinja") else MAX_TEMPLATE_JSON_BYTES
+
+
+def audit_template_bytes(res: FileScanResult, name: str, raw: bytes, key: str | None = None) -> FileScanResult | None:
+    """Audits the content of a template file, read with `template_file_limit(name) + 1` bytes at most.
+
+    Local and remote scans share this function. A file longer than the limit is never reported as
+    clean. The finding `chat_template_too_large` says that part of it was not read. A `.jinja` file
+    is still analyzed up to the limit. A JSON file cannot be parsed in part, so it is not analyzed,
+    and the finding is all that the result holds. Returns None when the file holds no template.
+    """
+    limit = template_file_limit(name)
+    too_long = len(raw) > limit
+    raw = raw[:limit]
+    res.bytes_inspected = len(raw)
+    found = None
+    if not (too_long and not name.endswith(".jinja")):
+        found = _audit_template_text(res, name, raw.decode("utf-8", errors="replace"), key)
+    if too_long:
+        res.template_findings.append(
+            TemplateFinding(
+                severity="MEDIUM",
+                category="chat_template_too_large",
+                description=f"The file has more than {limit:,} bytes. Only the first {limit:,} were read, "
+                "and the rest was not read",
+                template_key=res.template_key,
+            )
+        )
+        return res
+    return found
+
+
+def additional_template_key(path: str | Path) -> str | None:
+    """The key of a template in the folder `additional_chat_templates`, or None for another file.
+    The files `default.jinja` and `file.jinja` set the default template, so they get its key."""
+    parts = str(path).replace("\\", "/").split("/")
+    if len(parts) >= 2 and parts[-2] == ADDITIONAL_TEMPLATES_DIR and parts[-1].endswith(".jinja"):
+        stem = parts[-1][: -len(".jinja")]
+        return "chat_template" if stem in ("default", "file") else f"chat_template.{stem}"
+    return None
+
+
+def additional_template_files(names: list[str]) -> tuple[list[str], int]:
+    """The files of the form `additional_chat_templates/<name>.jinja` among `names`, and the number of
+    files that were cut off.
+
+    The files `default.jinja`, `file.jinja` and `tool_use.jinja` come first and are always read. Of
+    the other files, at most `MAX_NAMED_TEMPLATES` are read, in the order of their names."""
+    found = sorted(
+        n
+        for n in names
+        if n.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and n.endswith(".jinja") and n.count("/") == 1
+    )
+    first = [f"{ADDITIONAL_TEMPLATES_DIR}/{stem}.jinja" for stem in PRIORITY_ADDITIONAL_STEMS]
+    first = [n for n in first if n in found]
+    rest = [n for n in found if n not in first]
+    return first + rest[:MAX_NAMED_TEMPLATES], max(0, len(rest) - MAX_NAMED_TEMPLATES)
+
+
+def _too_many_additional_templates(target: str, source_type: str, total: int, cut: int) -> FileScanResult:
+    res = FileScanResult(target=target, source_type=source_type)
+    res.template_findings.append(
+        TemplateFinding(
+            severity="MEDIUM",
+            category="too_many_chat_templates",
+            description=(
+                f"The folder {ADDITIONAL_TEMPLATES_DIR} holds {total} template files. "
+                f"{cut} of them were not analyzed, because the limit is {MAX_NAMED_TEMPLATES} files "
+                "besides default.jinja, file.jinja and tool_use.jinja"
+            ),
+        )
+    )
+    res.verdict = compute_verdict(res)
+    return res
+
+
+# In a template file, entries named `default` or `tool_use` are analyzed outside the limits, up to
+# this many for each name.
+MAX_ENTRIES_PER_PRIORITY_NAME = 4
+
+
+def _list_or_dict_entries(tmpl: Any) -> Iterator[tuple[str, Any]]:
+    """The (name, template) pairs of a list or mapping, one at a time, so that nothing is stored."""
+    if isinstance(tmpl, dict):
+        for k, v in tmpl.items():
+            yield str(k), v
+    elif isinstance(tmpl, list):
+        for i, x in enumerate(tmpl):
+            if isinstance(x, dict):
+                yield (x["name"] if isinstance(x.get("name"), str) else str(i)), x.get("template")
+
+
+def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[str], int]:
+    """The chat templates held by a template file, by key, the keys that are always analyzed, and
+    the number of templates that were counted but not kept.
+
+    A `.jinja` file is one template. In `tokenizer_config.json` and `chat_template.json`, the
+    `chat_template` value is a string, a list of `{"name": ..., "template": ...}` objects or a
+    mapping from names to templates. The template named `default` has the key `chat_template`
+    and any other name has the key `chat_template.<name>`. A list item without a name gets its
+    position as name. A key that is already taken gets the suffix `#<number>`, so that no
+    template replaces another.
+
+    The Transformers library keeps the last entry of a repeated name, and other runtimes may use
+    the first, so the entries named `default` or `tool_use` are always analyzed: all of them up
+    to `MAX_ENTRIES_PER_PRIORITY_NAME`, and for more of them the first ones and the last one.
+    Besides these, at most `MAX_NAMED_TEMPLATES` templates are ever analyzed. Everything else is
+    only counted, and its text is not kept, so the time and the memory of this function do not
+    grow with the number of entries beyond a single pass.
+    """
     if name.endswith(".jinja"):
-        return text if text.strip() else None
+        return ({"chat_template": text} if text.strip() else {}), {"chat_template"}, 0
     cfg = json.loads(text)
     tmpl = cfg.get("chat_template") if isinstance(cfg, dict) else None
-    if isinstance(tmpl, list):
-        tmpl = "\n".join(str(x.get("template", "")) for x in tmpl if isinstance(x, dict))
-    return tmpl if isinstance(tmpl, str) and tmpl.strip() else None
+    if isinstance(tmpl, str):
+        return ({"chat_template": tmpl} if tmpl.strip() else {}), {"chat_template"}, 0
+    kept: dict[str, str] = {}
+    priority: set[str] = set()
+    next_suffix: dict[str, int] = {}
+    seen: dict[str, int] = {"chat_template": 0, "chat_template.tool_use": 0}
+    pending: dict[str, str] = {}  # the latest entry of a priority name beyond the first ones
+    others = 0
+    dropped = 0
+
+    def keep(base: str, value: str, is_priority: bool) -> None:
+        key = base
+        while key in kept:
+            n = next_suffix.get(base, 1)
+            next_suffix[base] = n + 1
+            key = f"{base}#{n}"
+        kept[key] = value
+        if is_priority:
+            priority.add(key)
+
+    def keep_other(base: str, value: str) -> None:
+        nonlocal others, dropped
+        if others < MAX_NAMED_TEMPLATES:
+            others += 1
+            keep(base, value, False)
+        else:
+            dropped += 1
+
+    for label, value in _list_or_dict_entries(tmpl):
+        if not (isinstance(value, str) and value.strip()):
+            continue
+        base = "chat_template" if label == "default" else f"chat_template.{label}"
+        if base not in seen:
+            keep_other(base, value)
+            continue
+        seen[base] += 1
+        if seen[base] < MAX_ENTRIES_PER_PRIORITY_NAME:
+            keep(base, value, True)
+        else:
+            if base in pending:
+                keep_other(base, pending[base])
+            pending[base] = value
+    for base, value in pending.items():
+        keep(base, value, True)
+    ordered = dict(sorted(kept.items(), key=lambda kv: (kv[0] not in priority,)))
+    return ordered, priority, dropped
 
 
-def _audit_template_text(res: FileScanResult, name: str, text: str) -> FileScanResult | None:
-    tmpl = _template_from_text(name, text)
-    if tmpl is None:
+def _templates_from_text(name: str, text: str) -> dict[str, str]:
+    return _collect_file_templates(name, text)[0]
+
+
+def _audit_template_text(
+    res: FileScanResult, name: str, text: str, key: str | None = None
+) -> FileScanResult | None:
+    templates, priority, dropped = _collect_file_templates(name, text)
+    if key is not None and templates:
+        templates = {key: next(iter(templates.values()))}
+        priority = {key}
+        dropped = 0
+    if not templates:
         return None
-    t_rep = analyze_chat_template(tmpl)
-    res.template_risk_score = t_rep.risk_score
-    res.template_sha256 = t_rep.sha256
-    res.template_findings = list(t_rep.findings)
+    audit_templates(res, templates, priority, dropped)
     return res
 
 
@@ -502,10 +770,11 @@ def scan_local_template_file(path: str | Path) -> FileScanResult:
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local_template")
     try:
-        raw = p.read_bytes()[: 4 * 1024 * 1024]
-        res.file_size = p.stat().st_size
-        res.bytes_inspected = len(raw)
-        if _audit_template_text(res, p.name, raw.decode("utf-8", errors="replace")) is None:
+        f, size = open_regular_file(p)
+        with f:
+            raw = f.read(template_file_limit(p.name) + 1)
+        res.file_size = size
+        if audit_template_bytes(res, p.name, raw, additional_template_key(p)) is None:
             res.anomalies.append("No chat template in this file")
             res.verdict = "CLEAN"
             return res
@@ -557,10 +826,11 @@ def _scan_remote_template_file(
     cannot be read is an ERROR, never CLEAN: a gated repository answers 401."""
     res = FileScanResult(target=f"{repo_id}/{filename}", source_type="hf_template")
     try:
-        raw = read_repo_file(repo_id, filename, revision, token, timeout)
+        raw = read_repo_file(
+            repo_id, filename, revision, token, timeout, max_bytes=template_file_limit(filename) + 1
+        )
         res.file_size = len(raw)
-        res.bytes_inspected = len(raw)
-        if _audit_template_text(res, filename, raw.decode("utf-8", errors="replace")) is None:
+        if audit_template_bytes(res, filename, raw, additional_template_key(filename)) is None:
             return None
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -601,7 +871,9 @@ def scan_hf_target(
                 parsed.repo_id, parsed.filename, revision=parsed.revision, token=token, timeout=timeout
             )
             out.files.append(f_res)
-        elif parsed.filename.rsplit("/", 1)[-1] in TEMPLATE_FILES:
+        elif parsed.filename.rsplit("/", 1)[-1] in TEMPLATE_FILES or (
+            parsed.filename.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and parsed.filename.endswith(".jinja")
+        ):
             t_res = _scan_remote_template_file(
                 parsed.repo_id, parsed.filename, revision=parsed.revision, token=token, timeout=timeout
             )
@@ -642,6 +914,9 @@ def scan_hf_target(
     gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
 
     tmpl_files = [fn for fn in TEMPLATE_FILES if fn in rfilenames]
+    extra_files, extra_cut = additional_template_files(rfilenames)
+    extra_total = len(extra_files) + extra_cut
+    tmpl_files += extra_files
 
     if not gguf_files and not tmpl_files:
         out.error = "No .gguf files or chat template files found in repository"
@@ -664,6 +939,12 @@ def scan_hf_target(
             )
             if t_res is not None:
                 out.files.append(t_res)
+        if extra_cut:
+            out.files.append(
+                _too_many_additional_templates(
+                    f"{parsed.repo_id}/{ADDITIONAL_TEMPLATES_DIR}", "hf_template", extra_total, extra_cut
+                )
+            )
 
     out.verdict = _combine_verdicts([f.verdict for f in out.files])
     if out.files_not_scanned and out.verdict == "CLEAN":
@@ -676,15 +957,19 @@ def scan_hf_target(
     return out
 
 
+MAX_TARGET_LIST_BYTES = 4 * 1024 * 1024
+
+
 def load_target_list(list_path: str | Path) -> list[str]:
     """Loads scan targets from a text file (one URL, repo ID, or local path per line)."""
     targets: list[str] = []
-    with Path(list_path).open("r", encoding="utf-8") as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            targets.append(stripped)
+    text = read_regular_file(list_path, MAX_TARGET_LIST_BYTES).decode("utf-8")
+    # Only line feeds and carriage returns end a line. `splitlines` also splits on other characters.
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        targets.append(stripped)
     return targets
 
 
@@ -697,6 +982,7 @@ def scan_targets(
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
+    cut_folders: dict[str, tuple[int, int]] = {}
     for t in targets:
         p = Path(t).expanduser()
         if p.exists():
@@ -704,11 +990,21 @@ def scan_targets(
                 found = sorted(p.rglob("*.gguf")) + sorted(
                     f for n in TEMPLATE_FILES for f in p.rglob(n)
                 )
+                for folder in sorted(d for d in p.rglob(ADDITIONAL_TEMPLATES_DIR) if d.is_dir()):
+                    names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in folder.glob("*.jinja") if f.is_file()]
+                    files, cut = additional_template_files(names)
+                    found += [folder / n.split("/", 1)[1] for n in files]
+                    if cut:
+                        cut_folders[str(folder)] = (len(files) + cut, cut)
+                found = list(dict.fromkeys(found))
                 if not found:
                     expanded.append(("local_empty", str(p)))
                 else:
                     for g in found:
                         expanded.append(("local", str(g)))
+                    for folder_name in cut_folders:
+                        expanded.append(("local_cut", folder_name))
+                    cut_folders = {}
             else:
                 expanded.append(("local", str(p)))
         else:
@@ -721,8 +1017,16 @@ def scan_targets(
     def _run_one(item: tuple[str, str]) -> RemoteTargetResult:
         kind, val = item
         if kind == "local":
-            f_res = scan_local_template_file(val) if Path(val).name in TEMPLATE_FILES else scan_local_gguf(val)
+            is_template = Path(val).name in TEMPLATE_FILES or (
+                Path(val).parent.name == ADDITIONAL_TEMPLATES_DIR and val.endswith(".jinja")
+            )
+            f_res = scan_local_template_file(val) if is_template else scan_local_gguf(val)
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
+        if kind == "local_cut":
+            names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in Path(val).glob("*.jinja") if f.is_file()]
+            files, cut = additional_template_files(names)
+            f_res = _too_many_additional_templates(val, "local_template", len(files) + cut, cut)
+            return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res])
         if kind == "local_empty":
             return RemoteTargetResult(target=val, verdict="CLEAN", error="No .gguf or chat template files found in directory")
         if kind == "missing":

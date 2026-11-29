@@ -19,6 +19,14 @@ GGUF Radar never runs the template. It parses the template into a syntax tree, w
 
 Safetensors and PyTorch models keep the same kind of template in a separate file, so GGUF Radar checks those files too.
 
+### Named templates
+
+A GGUF file can hold more than one chat template. The key `tokenizer.chat_template` holds the default template, and `tokenizer.chat_template.<name>` holds a named one, such as `tokenizer.chat_template.tool_use`. llama.cpp reads only the default template and the template named `tool_use`. It asks for the `tool_use` template when a request contains tools, and it uses that template as the default when the default template is empty. A payload in a named template can therefore reach the model, so GGUF Radar analyzes the default template and the named templates. In `tokenizer_config.json`, the `chat_template` value can also be a list of named templates or a mapping from names to templates. These are read in the same way. The template named `default` is the default template. If a name appears more than once in a list, the Transformers library uses the last entry, and other runtimes may use the first. GGUF Radar therefore always analyzes every entry named `default` or `tool_use`, up to 4 entries for each name. If a name appears more often, it analyzes the first 3 entries and the last one, and the entries in between count against the limits for the other templates.
+
+The findings of the analyzed templates are reported, and each finding names the key of its template. The verdict follows from all findings, so it is the verdict of the worst template. The risk score, the fingerprint and `template_key` in the JSON report are those of the template with the highest risk score.
+
+A crafted file can hold thousands of named templates or a very long template, and the analysis takes time for each character. The work is therefore limited. The default template and the template named `tool_use` are always analyzed, and so are the first 1,048,576 characters of each. Besides these two, GGUF Radar analyzes at most 16 named templates with at most 1,048,576 characters in total. For anything beyond a limit, a finding says that it was not read. The finding `too_many_chat_templates` covers templates that were left out, and `chat_template_too_large` covers the end of a template that was cut. Both give the verdict `SUSPICIOUS`, so a file is never reported as `CLEAN` with parts of its templates unread. Real models hold a few templates of a few thousand characters each, so the limits are far above normal use.
+
 ## Data after the last tensor
 
 The tensor table tells GGUF Radar where the last tensor ends. The file should end there. When it does not, the extra bytes are reported together with how random they look and whether they start with a known file signature, such as a Windows program or a ZIP archive.

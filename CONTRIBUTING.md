@@ -20,6 +20,7 @@ ruff check src tests
 - `sanitize` must leave the dequantized weights identical, and its default must remove every byte that can carry hidden data. Options that keep such bytes must be opt-in.
 - A change to detection comes with a test. Build the input with the fixtures in `gguf_radar.cdr.build_test_gguf`, or add a small synthetic file under `tests/fixtures/`. Do not commit real malware, real payloads or full model files.
 - Lowering a verdict, for example from `MALICIOUS` to `SUSPICIOUS`, needs a test for the benign case and a test showing that the malicious case is still caught.
+- A change that adds work per metadata entry, per template or per tensor needs a bound on the work. `tests/test_performance.py` holds scan-time tests. The tests of the limits on templates compare a scan with the limits to a scan without them, and the others use absolute bounds that are several times the time on a development machine. Add a case there when you add such work.
 - Keep runtime dependencies to `numpy` and `jinja2`.
 - If a change affects how GGUF Radar is used or what it reports, update the matching page in `docs/`.
 - Add a line to `CHANGELOG.md` under "Unreleased".

@@ -17,7 +17,7 @@ from __future__ import annotations
 import io
 import struct
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,11 +33,13 @@ from .parser import (
     GGUFValueType,
     align_offset,
     classify_blocks,
+    open_regular_file,
     parse_gguf_stream,
     unused_data_blocks,
 )
 
 TEMPLATE_KEY = "tokenizer.chat_template"
+TEMPLATE_NAMES_KEY = "tokenizer.chat_templates"
 
 
 @dataclass
@@ -55,6 +57,10 @@ class CDRSanitizationResult:
     neg_zero_scales_normalized: int
     template_action: str
     tensor_sha256_preserved: bool
+    # Keys of named chat templates that the clean copy no longer holds, and whether the
+    # array `tokenizer.chat_templates` with their names was removed with them.
+    named_templates_removed: list[str] = field(default_factory=list)
+    template_names_removed: bool = False
 
 
 def _pack_string(s: str) -> bytes:
@@ -136,9 +142,9 @@ def sanitize_gguf_file(
     out_p = Path(output_path)
     if in_p.resolve() == out_p.resolve():
         raise ValueError("Output path must differ from input path to prevent in-place corruption.")
-    in_size = in_p.stat().st_size
+    f_in, in_size = open_regular_file(in_p)
 
-    with in_p.open("rb") as f_in:
+    with f_in:
         rep = parse_gguf_stream(
             f_in,
             source_name=str(in_p),
@@ -158,6 +164,8 @@ def sanitize_gguf_file(
         dup_removed = 0
         template_action = "preserved"
         template_replaced = False
+        named_removed: list[str] = []
+        names_removed = False
 
         entries = rep.kv_entries if keep_first_on_duplicate else list(reversed(rep.kv_entries))
         for kv in entries:
@@ -167,15 +175,27 @@ def sanitize_gguf_file(
             seen_keys.add(kv.key)
             if kv.key == "general.alignment":
                 continue  # omit non-default alignment so canonical 32-byte alignment applies
-            if kv.key == TEMPLATE_KEY or kv.key.startswith(TEMPLATE_KEY + "."):
+            is_named = kv.key.startswith(TEMPLATE_KEY + ".")
+            if (strip_template or replace_template is not None) and (
+                kv.key == TEMPLATE_KEY or is_named or kv.key == TEMPLATE_NAMES_KEY
+            ):
+                # With a replacement, only the default key stays, and it holds the trusted text.
+                # A named template is removed in both cases. A runtime that finds no named
+                # template falls back to the default one, which is the replacement or is gone.
+                # The array of names goes with the templates, so that it never lists a name
+                # without a template.
+                if kv.key == TEMPLATE_NAMES_KEY:
+                    names_removed = True
+                elif is_named:
+                    named_removed.append(kv.key)
                 if strip_template:
-                    template_action = "stripped"
-                    continue
-                if replace_template is not None:
+                    if kv.key != TEMPLATE_NAMES_KEY:
+                        template_action = "stripped"
+                elif kv.key == TEMPLATE_KEY:
                     clean_kvs.append((kv.key, int(GGUFValueType.STRING), replace_template, None))
                     template_action = "replaced"
                     template_replaced = True
-                    continue
+                continue
             clean_kvs.append((kv.key, kv.value_type, kv.value, kv.array_elem_type))
 
         if not keep_first_on_duplicate:
@@ -245,6 +265,8 @@ def sanitize_gguf_file(
         dead_blocks_canonicalized=total_dead_fixed,
         neg_zero_scales_normalized=total_neg_zero_fixed,
         template_action=template_action,
+        named_templates_removed=named_removed,
+        template_names_removed=names_removed,
         tensor_sha256_preserved=(total_dead_fixed == 0 and total_neg_zero_fixed == 0),
     )
 
@@ -257,11 +279,12 @@ def build_test_gguf(
     trailing_overlay_bytes: bytes | None = None,
     inject_dead_block_marker: bytes | None = None,
     rng_seed: int = 42,
-    extra_kvs: list[tuple[str, int, Any]] | None = None,
+    extra_kvs: list[tuple[Any, ...]] | None = None,
 ) -> Path:
     """Builds a compact valid GGUF v3 fixture for unit tests and scanner validation."""
     rng = np.random.default_rng(rng_seed)
-    kvs: list[tuple[str, int, Any]] = [
+    # An entry is (key, type, value), or (key, ARRAY, values, element type).
+    kvs: list[tuple[Any, ...]] = [
         ("general.architecture", int(GGUFValueType.STRING), "llama"),
         ("general.name", int(GGUFValueType.STRING), "gguf-radar-fixture"),
         ("tokenizer.chat_template", int(GGUFValueType.STRING), chat_template),
@@ -302,8 +325,8 @@ def build_test_gguf(
     buf = bytearray()
     buf.extend(GGUF_MAGIC)
     buf.extend(struct.pack("<IQQ", 3, len(tensors_meta), len(kvs)))
-    for k, vt, v in kvs:
-        buf.extend(_pack_kv(k, vt, v))
+    for kv_entry in kvs:
+        buf.extend(_pack_kv(*kv_entry))
     for (tname, dims, gtype, _), roff in zip(tensors_meta, rel_offsets, strict=True):
         buf.extend(_pack_tensor_info(tname, dims, gtype, roff))
 

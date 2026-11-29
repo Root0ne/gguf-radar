@@ -30,7 +30,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
 - **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature, readable text or an excessive number of Windows program markers, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
 - **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why. A second note reports zero-scale blocks in `IQ` tensors that have too few ordinary blocks to compare them with. It does not change the verdict either.
-- **Chat template findings** lists what the template check found, with a risk score from 0 to 100 and a fingerprint of the template.
+- **Chat template findings** lists what the template check found. Each finding names the key of the template that holds it, such as `tokenizer.chat_template.tool_use`. The heading gives the template with the highest risk, its risk score from 0 to 100 and its fingerprint.
 
 ## Chat template findings
 
@@ -57,6 +57,8 @@ Each finding has a severity and a category.
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
+| `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. Besides the default template and `tool_use`, it analyzes at most 16 templates and 1,048,576 characters in total. The other templates were not read. |
+| `chat_template_too_large` | Medium | Part of a template was not read. A template has more than 1,048,576 characters, and only the first 1,048,576 were analyzed. Or a `.jinja` file has more than 4 MiB, or a JSON template file has more than 16 MiB, and only the first bytes were read. A JSON file that is too long is not analyzed at all. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
 
@@ -82,6 +84,9 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `zero_scale_uncompared_blocks` | How many zero-scale blocks with data lie in `IQ` tensors that have fewer than 1024 ordinary blocks with a scale above 8 steps of a 16-bit float, in the formats where the flatness test alone would flag clean models. Only their neighbours are checked. This number does not change the verdict. |
 | `neg_zero_scales` | How many scales are stored as negative zero in the formats where the quantizer never writes one. |
 | `duplicate_keys` | Metadata keys that appear more than once. |
-| `template_findings`, `template_risk_score`, `template_sha256` | The template findings, the risk score and the template fingerprint. |
+| `template_findings`, `template_risk_score`, `template_sha256` | The findings of all templates, and the risk score and fingerprint of the template with the highest risk score. |
+| `template_key` | The key of the template with the highest risk score, for example `tokenizer.chat_template.tool_use`. It is empty when the file has no template. In a `tokenizer_config.json` file, the keys are `chat_template` and `chat_template.<name>`. |
 | `anomalies` | Plain-text notes about anything unusual in the file structure. |
 | `error` | The reason, when the file could not be read. |
+
+Every entry of `template_findings` has a `template_key` next to `severity`, `category`, `description` and `snippet`. It names the template that holds the finding. It is empty for `too_many_chat_templates`, which concerns the file as a whole.

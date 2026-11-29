@@ -22,7 +22,7 @@ None of these changes alter a value that the model uses. Negative zero and ordin
 
 ## Replacing or removing the chat template
 
-The rebuild keeps the chat template as it is. If the template is the problem, you have two choices.
+The rebuild keeps the chat templates as they are. If a template is the problem, you have two choices. A GGUF file can hold named templates, such as `tokenizer.chat_template.tool_use`, next to the default one, and both choices cover them.
 
 Replace it with a template you trust, such as the one published with the original model:
 
@@ -38,6 +38,10 @@ gguf-radar sanitize suspicious.gguf -o clean.gguf --strip-template
 
 A model without a chat template still works in most runtimes, but it may format conversations differently. Replacing the template with the original one is usually the better choice.
 
+With `--replace-template`, the default key `tokenizer.chat_template` holds the new text. It is added if the file had no default template. Every named template is removed, because the replacement is the only template that you vouched for. A runtime that does not find a named template uses the default one. With `--strip-template`, the default and all named templates are removed.
+
+The array `tokenizer.chat_templates` lists the names of the named templates. It is removed together with them, so that it never lists a name without a template. A rebuild without either option keeps all templates and the array as they are.
+
 ## Reading the summary
 
 The command prints what it changed. The summary below is shortened. The full summary also gives the sizes of the input and output files, the bytes reclaimed, the alignment, the scales stored as negative zero that were rewritten and the duplicate keys that were removed.
@@ -48,8 +52,12 @@ Sanitized GGUF written to: clean.gguf
   EOF overlay bytes removed:  4,093 B
   Dead blocks canonicalized:  0
   Chat template action:       stripped
+  Named template removed:     tokenizer.chat_template.tool_use
+  Template names removed:     tokenizer.chat_templates
   Model weights:              unchanged, only unused bytes were cleared
 ```
+
+The two lines about named templates appear only when the file held them. In the JSON summary, they are `named_templates_removed` and `template_names_removed`.
 
 Add `--json report.json` to save the same summary as JSON. Nothing is printed to the terminal then. Use `--json -` to print only the JSON.
 
