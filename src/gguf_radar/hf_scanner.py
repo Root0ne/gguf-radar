@@ -212,6 +212,24 @@ def _http_fetch_range(
         return data, total_size
 
 
+CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
+
+
+def worst_template_report(kv: dict[str, Any]) -> TemplateForensicReport:
+    """Analyzes the default chat template and every named one, and keeps the riskiest.
+
+    llama.cpp uses `tokenizer.chat_template.<name>` when the default is empty, so a
+    payload can live in a key that scanning only the default would never read.
+    """
+    templates = [
+        value
+        for key, value in kv.items()
+        if isinstance(value, str) and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
+    ]
+    reports = [analyze_chat_template(template) for template in templates]
+    return max(reports, key=lambda report: report.risk_score, default=analyze_chat_template(None))
+
+
 def compute_verdict(res: FileScanResult) -> str:
     """Assigns CLEAN, SUSPICIOUS, MALICIOUS, or ERROR based on concrete findings."""
     if res.error:
@@ -292,14 +310,12 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
             res.zero_scale_tensors = list(rep.dead_block_report.suspicious_tensors[:MAX_ZERO_SCALE_TENSORS_REPORTED])
             res.neg_zero_scales = rep.dead_block_report.neg_zero_scale_blocks
 
-        tmpl = kv.get("tokenizer.chat_template")
-        t_rep: TemplateForensicReport = analyze_chat_template(tmpl if isinstance(tmpl, str) else None)
+        t_rep = worst_template_report(kv)
         res.template_risk_score = t_rep.risk_score
         res.template_sha256 = t_rep.sha256
         res.template_findings = list(t_rep.findings)
     except Exception as exc:
         res.error = str(exc)
-
     res.verdict = compute_verdict(res)
     return res
 
@@ -408,9 +424,8 @@ def scan_remote_gguf_file(
                         f"in header alignment slack (entropy={sf_gap.entropy:.2f}, magic={sf_gap.magic_hits})"
                     )
 
-        # Audit embedded tokenizer.chat_template
-        tmpl = kv.get("tokenizer.chat_template")
-        t_rep = analyze_chat_template(tmpl if isinstance(tmpl, str) else None)
+        # Audit every embedded tokenizer.chat_template, named ones included
+        t_rep = worst_template_report(kv)
         res.template_risk_score = t_rep.risk_score
         res.template_sha256 = t_rep.sha256
         res.template_findings = list(t_rep.findings)

@@ -13,6 +13,7 @@ from gguf_radar.cdr import build_benign_zip_overlay, build_test_gguf, sanitize_g
 from gguf_radar.hf_scanner import load_target_list, parse_hf_target, scan_local_gguf
 from gguf_radar.parser import (
     GGMLQuantType,
+    GGUFValueType,
     TensorEntry,
     _SafeReader,
     parse_gguf_file,
@@ -896,3 +897,26 @@ def test_many_critical_commands_with_a_high_match_inside_do_not_slow_the_templat
     report = analyze_chat_template(template)
     assert time.perf_counter() - start < 5.0
     assert {f.category for f in report.findings} == {"registry_persistence", "remote_payload_download"}
+
+
+def test_named_chat_template_is_scanned_like_the_default(tmp_path: Path) -> None:
+    """llama.cpp falls back to tokenizer.chat_template.tool_use, so it has to be read."""
+    evil = "{{ ''.__class__.__subclasses__() }}"
+    p = build_test_gguf(
+        tmp_path / "named.gguf",
+        extra_kvs=[("tokenizer.chat_template.tool_use", int(GGUFValueType.STRING), evil)],
+    )
+    res = scan_local_gguf(p)
+    assert res.verdict == "MALICIOUS"
+    assert res.template_findings
+
+
+def test_strip_template_removes_the_named_ones_too(tmp_path: Path) -> None:
+    p = build_test_gguf(
+        tmp_path / "named.gguf",
+        extra_kvs=[("tokenizer.chat_template.tool_use", int(GGUFValueType.STRING), "{{ m.content }}")],
+    )
+    out = tmp_path / "clean.gguf"
+    sanitize_gguf_file(p, out, strip_template=True)
+    keys = [kv.key for kv in parse_gguf_file(out).kv_entries]
+    assert not [key for key in keys if key == "tokenizer.chat_template" or key.startswith("tokenizer.chat_template.")]
