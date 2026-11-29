@@ -27,6 +27,7 @@ from gguf_radar.parser import (
     GGUF_MAGIC,
     ZERO_SCALE_FLAT_WINDOW_BYTES,
     ZERO_SCALE_IQ_REF_MIN,
+    ZERO_SCALE_IQ_TINY_BITS,
     ZERO_SCALE_LAYOUTS,
     DeadBlockStegoReport,
     GGMLQuantType,
@@ -580,6 +581,51 @@ def test_a_neighbour_of_at_most_eight_steps_is_tiny_whatever_the_median(kind: st
 
 
 @pytest.mark.parametrize("kind", list(_IQ))
+def test_a_tensor_whose_normal_blocks_are_nearly_all_tiny_is_not_compared(kind: str) -> None:
+    # Weights near 1e-8 in a whole tensor, where most scales keep one or two steps and the others round to
+    # zero. llama.cpp wrote such tensors into IQ1_S and IQ1_M. The tiny blocks are no guide to what the
+    # leftovers should look like, so here they follow another distribution than the leftovers.
+    rng = np.random.default_rng(44)
+    n = 16 * _ROW_BLOCKS
+    blocks = _blocks(kind, n, 0, _many_quantizer_bytes(kind, n, rng), rng)
+    a, b = _unused(kind)
+    tiny = rng.random(n) < 0.7
+    blocks[tiny, a:b] = _many_quantizer_bytes(kind, int(tiny.sum()), rng)
+    _put_scale(blocks, kind, np.where(tiny, rng.integers(1, 3, size=n), 0))
+    # A few blocks of ordinary size, far fewer than the comparison needs.
+    _put_scale(blocks[::512], kind, _NORMAL_SCALE)
+    tiny[::512] = False
+    zero = ~tiny
+    zero[::512] = False
+    rep = _scan(kind, blocks)
+    entry = rep.suspicious_tensors[0]
+    assert rep.zero_scale_data_blocks == int(zero.sum())
+    assert entry["isolated_blocks"] == 0
+    assert entry["unlike_blocks"] == 0
+    assert rep.nonzero_payload_in_dead_blocks == 0
+    uncompared = 0 if kind.startswith("IQ4") else int(zero.sum())
+    assert entry["uncompared_blocks"] == uncompared
+    assert rep.uncompared_zero_scale_blocks == uncompared
+
+
+@pytest.mark.parametrize("kind", list(_IQ))
+def test_tiny_blocks_do_not_stop_the_comparison_in_a_tensor_of_ordinary_blocks(kind: str) -> None:
+    # A fifth of the normal blocks have a scale of one step. The others are enough to compare with.
+    rng = np.random.default_rng(45)
+    blocks = _model_rows(kind, _profile(kind, rng), rng)
+    _put_scale(blocks[rng.random(blocks.shape[0]) < 0.2], kind, 1)
+    n = 2 * _window_blocks(kind)
+    a, b = _unused(kind)
+    blocks[1000 : 1000 + n, a:b] = rng.integers(0, 256, size=(n, b - a), dtype=np.uint8)
+    _put_scale(blocks[1000 : 1000 + n], kind, 0)
+    rep = _scan(kind, blocks)
+    entry = rep.suspicious_tensors[0]
+    assert entry["uncompared_blocks"] == 0
+    assert entry["unlike_blocks"] == n
+    assert rep.nonzero_payload_in_dead_blocks == n
+
+
+@pytest.mark.parametrize("kind", list(_IQ))
 def test_random_bytes_next_to_a_scale_of_one_step_are_still_flagged(kind: str) -> None:
     # A neighbour of one step lets a stretch pass the neighbour test, as an empty block with a zero scale
     # always did. Random bytes that fill a window are still unlike the ordinary blocks of the tensor.
@@ -733,7 +779,8 @@ def test_the_reference_gives_the_same_results_with_and_without_tables(
     layout = ZERO_SCALE_LAYOUTS[_IQ[kind]]
     n = count + count // 3
     blocks = rng.integers(0, 256, size=(n, _BLOCK_BYTES[kind]), dtype=np.uint8)
-    scale = rng.integers(1, 0x7C00, size=n).astype(np.uint16) | (rng.integers(0, 2, size=n) << 15).astype(np.uint16)
+    size = np.where(rng.random(n) < 0.1, rng.integers(1, ZERO_SCALE_IQ_TINY_BITS + 1, size=n), rng.integers(1, 0x7C00, size=n))
+    scale = size.astype(np.uint16) | (rng.integers(0, 2, size=n) << 15).astype(np.uint16)
     scale[rng.permutation(n)[: n - count]] = rng.choice(np.array([0, 0x8000], dtype=np.uint16), size=n - count)
     _put_scale(blocks, kind, scale)
     results = []
@@ -747,7 +794,9 @@ def test_the_reference_gives_the_same_results_with_and_without_tables(
         results.append((reference.limit(), reference.log_p()))
     (limit_kept, log_p_kept), (limit_counted, log_p_counted) = results
     assert limit_kept == limit_counted
-    assert (log_p_kept is None) == (log_p_counted is None) == (count < ZERO_SCALE_IQ_REF_MIN)
+    compared = int(np.count_nonzero((scale & 0x7FFF) > ZERO_SCALE_IQ_TINY_BITS))
+    assert reference.reference_blocks == compared
+    assert (log_p_kept is None) == (log_p_counted is None) == (compared < ZERO_SCALE_IQ_REF_MIN)
     if log_p_kept is not None:
         assert np.array_equal(log_p_kept, log_p_counted)
 

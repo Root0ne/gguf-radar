@@ -917,8 +917,13 @@ ZERO_SCALE_IQ_MIN_ISOLATED = 2
 # Stands for a neighbour that does not exist. It is a 16-bit infinity, which is never tiny.
 _NO_NEIGHBOUR = 0x7C00
 # The 4-bit values of the zero-scale blocks are compared with those of the normal blocks of the same
-# tensor, which are all its blocks with a scale that is not zero. A tensor with fewer than
-# ZERO_SCALE_IQ_REF_MIN of them is not compared.
+# tensor, which are all its blocks with a scale that is not zero. Blocks whose scale is tiny by
+# `ZERO_SCALE_IQ_TINY_BITS` are left out of this comparison, because they hold tiny weights like the
+# zero-scale blocks themselves. A tensor with fewer than ZERO_SCALE_IQ_REF_MIN of the other normal blocks
+# is not compared. With weights of a real model multiplied by 1.5e-6 in whole tensors and quantized by
+# llama.cpp into IQ1_S and IQ1_M, thousands of blocks kept a scale of one or two steps. In those tensors,
+# at most 0.4 percent of the normal blocks had a scale above 8 steps, and in every other tensor at least
+# 87 percent did. Compared with the tiny blocks, the leftovers of one tensor were flagged as unlike.
 ZERO_SCALE_IQ_REF_MIN = 1024
 # Each value is scored by how much more likely it is under random bytes than under the tensor's own
 # blocks: log(1/16) - log p(value at this position). A window of zero-scale bytes counts as unlike the
@@ -952,6 +957,9 @@ class _IqReference:
     the exact median. Both take the same memory for a tensor of any size, and their sums do not depend on
     the order in which blocks are added or on how they are split into pieces.
 
+    Only the bytes of normal blocks whose scale is above `ZERO_SCALE_IQ_TINY_BITS` steps are counted, and
+    `reference_blocks` says how many there are. The scales of all normal blocks are counted.
+
     Until a tensor has more than `_IQ_DIRECT_BLOCKS` normal blocks, their scales and bytes are kept as they
     are, and the median and the counts are taken from them when they are needed. The tables have a fixed
     size, so they would cost as much for a tensor of one block as for a large one, and a file of many small
@@ -963,7 +971,9 @@ class _IqReference:
         self.width = layout.unused_all.stop - layout.unused_all.start
         self.offsets = np.arange(self.width, dtype=np.int32) * 256
         self.normal_blocks = 0
-        # The sizes of the scales that are not zero and the unused bytes of their blocks, while they are few.
+        self.reference_blocks = 0
+        # The sizes of the scales that are not zero and the unused bytes of the blocks whose scale is not tiny,
+        # while they are few.
         self.kept_sizes: list[np.ndarray] = []
         self.kept_rows: list[np.ndarray] = []
         # The tables, made once there are more normal blocks than `_IQ_DIRECT_BLOCKS`. The first entry of
@@ -974,13 +984,15 @@ class _IqReference:
     def add(self, blocks: np.ndarray, scale: np.ndarray) -> None:
         size = scale & 0x7FFF
         normal = size != 0
+        compared = size > ZERO_SCALE_IQ_TINY_BITS
         n_normal = int(np.count_nonzero(normal))
         self.normal_blocks += n_normal
+        self.reference_blocks += int(np.count_nonzero(compared))
         if self.scale_counts is None:
             if self.normal_blocks <= _IQ_DIRECT_BLOCKS:
                 if n_normal:
                     self.kept_sizes.append(size[normal])
-                    self.kept_rows.append(blocks[normal][:, self.layout.unused_all])
+                    self.kept_rows.append(blocks[compared][:, self.layout.unused_all])
                 return
             self.scale_counts = np.zeros(1 << 15, dtype=np.int64)
             self.byte_counts = np.zeros(self.width * 256, dtype=np.int64)
@@ -989,8 +1001,8 @@ class _IqReference:
             self.kept_sizes, self.kept_rows = [], []
         for begin in range(0, blocks.shape[0], _IQ_COUNT_BLOCKS):
             end = begin + _IQ_COUNT_BLOCKS
-            part = normal[begin:end]
-            self._count(size[begin:end][part], blocks[begin:end][part][:, self.layout.unused_all])
+            part = blocks[begin:end][compared[begin:end]][:, self.layout.unused_all]
+            self._count(size[begin:end][normal[begin:end]], part)
 
     def _count(self, sizes: np.ndarray, rows: np.ndarray) -> None:
         assert self.scale_counts is not None and self.byte_counts is not None
@@ -1017,8 +1029,8 @@ class _IqReference:
 
     def log_p(self) -> np.ndarray | None:
         """Returns the log of the share of every 4-bit value at every position, or None for a tensor with
-        too few normal blocks."""
-        if self.normal_blocks < ZERO_SCALE_IQ_REF_MIN:
+        too few normal blocks whose scale is not tiny."""
+        if self.reference_blocks < ZERO_SCALE_IQ_REF_MIN:
             return None
         byte_counts = self.byte_counts
         if byte_counts is None:
@@ -1783,7 +1795,7 @@ def scan_dead_blocks(
                 likeness[te.ggml_type] = _IqLikenessStream(layout.unused_all.stop - layout.unused_all.start)
             verdicts = _IqVerdicts(entry)
             _check_iq_tensor(reader, te, layout, reference, counted_from, per_chunk, likeness[te.ggml_type], verdicts)
-            if reference.normal_blocks < ZERO_SCALE_IQ_REF_MIN and not layout.flat_without_reference:
+            if reference.reference_blocks < ZERO_SCALE_IQ_REF_MIN and not layout.flat_without_reference:
                 entry["uncompared_blocks"] = entry["zero_scale_data_blocks"]
                 rep.uncompared_zero_scale_blocks += entry["zero_scale_data_blocks"]
             pending = iq_pending.setdefault(te.ggml_type, deque())
