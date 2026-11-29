@@ -8,7 +8,8 @@ network weights (`max |W - W'| == 0.0`):
 - Truncates trailing EOF overlays (raw PE, Deflate, ZIP polyglots)
 - Normalizes IEEE-754 negative-zero (-0.0 / 0x8000) scales to +0.0 in the types whose
   quantizer never writes them, and wipes unused bytes inside zero-scale quantization blocks
-- Optionally replaces or strips an untrusted `tokenizer.chat_template`
+- Optionally replaces or strips the untrusted `tokenizer.chat_template` and its named
+  variants (`tokenizer.chat_template.<name>`)
 """
 
 from __future__ import annotations
@@ -35,6 +36,8 @@ from .parser import (
     parse_gguf_stream,
     unused_data_blocks,
 )
+
+TEMPLATE_KEY = "tokenizer.chat_template"
 
 
 @dataclass
@@ -164,7 +167,7 @@ def sanitize_gguf_file(
             seen_keys.add(kv.key)
             if kv.key == "general.alignment":
                 continue  # omit non-default alignment so canonical 32-byte alignment applies
-            if kv.key == "tokenizer.chat_template":
+            if kv.key == TEMPLATE_KEY or kv.key.startswith(TEMPLATE_KEY + "."):
                 if strip_template:
                     template_action = "stripped"
                     continue
@@ -254,6 +257,7 @@ def build_test_gguf(
     trailing_overlay_bytes: bytes | None = None,
     inject_dead_block_marker: bytes | None = None,
     rng_seed: int = 42,
+    extra_kvs: list[tuple[str, int, Any]] | None = None,
 ) -> Path:
     """Builds a compact valid GGUF v3 fixture for unit tests and scanner validation."""
     rng = np.random.default_rng(rng_seed)
@@ -262,6 +266,7 @@ def build_test_gguf(
         ("general.name", int(GGUFValueType.STRING), "gguf-radar-fixture"),
         ("tokenizer.chat_template", int(GGUFValueType.STRING), chat_template),
     ]
+    kvs.extend(extra_kvs or [])
     if alignment != GGUF_DEFAULT_ALIGNMENT:
         kvs.append(("general.alignment", int(GGUFValueType.UINT32), alignment))
 
