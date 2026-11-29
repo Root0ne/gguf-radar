@@ -151,6 +151,8 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     (
         # Commands that fetch a file from another host. A template that carries its payload in the
         # GGUF file reads the end of that file. A template without a payload downloads it instead.
+        # Bash opens a network connection for /dev/tcp/HOST/PORT and /dev/udp/HOST/PORT, which is
+        # used both to fetch a file and to hand a shell to another host.
         # The gaps are limited in length, so that a long line full of command names cannot make
         # the search slow.
         re.compile(
@@ -159,13 +161,42 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
             r"|\bcertutil(?:\.exe)?\s+-urlcache\b|\bmshta(?:\.exe)?\s+\S"
             r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-o|--output|--remote-name)\b"
             r"|\bwget(?:\.exe)?(?=\s)[^|\n]{0,200}?\s-[a-z]{0,8}O"
-            r"|\burl(?:open|retrieve)\s*\()",
+            r"|\burl(?:open|retrieve)\s*\("
+            r"|/dev/(?:tcp|udp)/[^\s/\"'<>|;&]{1,255}/\w+)",
             re.I,
         ),
         "CRITICAL",
         "remote_payload_download",
         75,
-        "Command that downloads a file from another host in template",
+        "Command that downloads a file from another host or opens a connection to it in template",
+    ),
+    (
+        # Writes to an NTFS alternate data stream, the hidden named stream in file.ext:stream, and
+        # removal of the Zone.Identifier stream, which records that a file came from the internet.
+        # A redirection counts only when a space or a digit comes before it and the stream name
+        # starts with a letter, so that HTML tags and references such as main.py:42 do not match.
+        re.compile(
+            r"(?:\b(?:Set|Add)-Content\b[^\n|;]{0,200}?\s-Stream\b"
+            r"|(?:^|[\s\d])>{1,2}\s*[\"']?(?:[a-z]:)?[^\s:\"'<>|&;]{0,260}\.\w{1,8}:[a-z_$][\w$.-]*"
+            r"|-Stream\s+[\"']?Zone\.Identifier\b|:Zone\.Identifier\b|\bUnblock-File\b)",
+            re.I,
+        ),
+        "CRITICAL",
+        "alternate_data_stream_write",
+        75,
+        "Write to an NTFS alternate data stream or removal of the Zone.Identifier stream in template",
+    ),
+    (
+        re.compile(
+            r"(?:\breg(?:\.exe)?\s+(?:add|import)\b"
+            r"|\b(?:Set|New)-ItemProperty\b[^\n|;]{0,200}?\b(?:HKLM|HKCU):"
+            r"|\bregedit(?:\.exe)?\s+/s\b)",
+            re.I,
+        ),
+        "CRITICAL",
+        "registry_change",
+        75,
+        "Command that changes the Windows registry in template",
     ),
     (
         re.compile(

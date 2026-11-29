@@ -15,7 +15,7 @@ Model runtimes such as llama.cpp read the header, find each tensor at the positi
 
 The chat template is a small Jinja2 program. Before every reply, the runtime passes the conversation through it to build the text the model reads. A poisoned template can add instructions that the user never sees. It can tell the model to start every answer with a command for the user to run, or it can tell a coding agent to download and run a script when the user types a certain word.
 
-GGUF Radar never runs the template. It parses the template into a syntax tree, which shows its structure without executing it, and looks for patterns that attacks use. These include file and process commands, hidden orders to agents, conditions that wait for a trigger word, and Python features that can escape the template engine. [Understanding the results](results.md) lists every pattern.
+GGUF Radar never runs the template. It parses the template into a syntax tree, which shows its structure without executing it, and looks for patterns that attacks use. These include file, process, network and registry commands, hidden orders to agents, conditions that wait for a trigger word, and Python features that can escape the template engine. [Understanding the results](results.md) lists every pattern.
 
 Safetensors and PyTorch models keep the same kind of template in a separate file, so GGUF Radar checks those files too.
 

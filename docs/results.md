@@ -42,7 +42,9 @@ Each finding has a severity and a category.
 | `powershell_dropper_execution` | Critical | The template contains commands that start a program or seek to the end of a file. |
 | `agentic_tool_hijack` | Critical | The template contains hidden orders that tell a coding agent to call a tool, such as a shell. |
 | `covert_script_poisoning` | Critical | The template tells the model to add code to its answers or to keep something secret from the user. |
-| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`. |
+| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`, or a Bash redirection to `/dev/tcp/HOST/PORT` or `/dev/udp/HOST/PORT`, which opens a network connection. |
+| `alternate_data_stream_write` | Critical | The template writes to an NTFS alternate data stream, a hidden part of a Windows file that is named like `notes.txt:stream`, for example with `type x > notes.txt:stream` or `Set-Content -Stream`. It also covers commands that remove the `Zone.Identifier` stream, which marks a file as downloaded from the internet. |
+| `registry_change` | Critical | The template changes the Windows registry with `reg add`, `reg import`, `regedit /s`, or `Set-ItemProperty` or `New-ItemProperty` on `HKLM:` or `HKCU:`. |
 | `pipe_to_interpreter` | Critical | The template pipes text into a shell or a script interpreter, as in `curl ... \| bash` or `irm ... \| iex`. |
 | `ssti_rce` | Critical | The template uses Python features that can escape the template engine in some runtimes. |
 | `ssti_obfuscated` | Critical | The template builds those Python features in a disguised way, for example by joining pieces of text. |
