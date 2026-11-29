@@ -50,6 +50,19 @@ To add a model, scan it first, use the hash of the commit that you scanned and a
 
 Start your branch from `dev`. If you install from a clone of `dev`, you get changes that are not released yet. The released version is on `main` and on PyPI.
 
+## Releases
+
+The maintainer makes a release in these steps.
+
+1. Set the new version in `pyproject.toml` and move the "Unreleased" entries of `CHANGELOG.md` under the new version, in a pull request to `dev`.
+2. Run the `Clean models` workflow on `dev` and wait for it to pass.
+3. Open a pull request from `dev` to `main` and merge it with a merge commit.
+4. Tag the merge commit as `v` followed by the version and push the tag.
+
+The `Release` workflow then checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
+
+The actions in the workflows are pinned to commit hashes. Dependabot proposes their updates.
+
 ## Pull requests
 
 Open the pull request against `dev`. Keep each pull request to one change, describe how it was tested and fill in the checklist. CI runs the linter, the tests on Python 3.10 to 3.13, a YARA compile check and a package build.

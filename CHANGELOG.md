@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+
+- Development happens on the `dev` branch, and `main` holds released versions only. A `Release` workflow builds each tagged version, attests the packages and attaches them to the GitHub release with their SHA-256 hashes. The actions in the workflows are pinned to commit hashes.
+
 ### Added
 
 - The zero-scale check and `sanitize` cover the nine `IQ` formats: `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` and `IQ4_XS`. A block in the pattern that llama.cpp's quantizers write for weights that are all zero counts as empty. Because real indexes are nearly flat, the flatness test is replaced by two tests: a stretch of two or more zero-scale blocks with data must lie next to a tiny scale or fill whole rows, and a flat window must not look more like random bytes than like the ordinary blocks of its tensor. File signatures and readable text are looked for as in the other formats. Tested on files quantized with llama.cpp's own quantizers, on seven small public `IQ` files that are added to `scripts/clean_models_files.txt`, and on 31 large `IQ` files, among them the `IQ2_XXS` and `IQ4_XS` quants in `peasantsmith/Hy4-Flash-Maya-GGUF` with about one million zero-scale blocks with data. None of them gave a finding. [How the checks work](docs/how-it-works.md#the-iq-formats) describes the tests.
