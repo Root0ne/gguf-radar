@@ -1,15 +1,16 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/gguf-radar-logo-white.svg">
-    <img alt="GGUF Radar" src="assets/gguf-radar-logo-black.svg" width="282">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Root0ne/gguf-radar/main/assets/gguf-radar-logo-white.svg">
+    <img alt="GGUF Radar" src="https://raw.githubusercontent.com/Root0ne/gguf-radar/main/assets/gguf-radar-logo-black.svg" width="282">
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/Root0ne/gguf-radar/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Root0ne/gguf-radar/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/Root0ne/gguf-radar/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Root0ne/gguf-radar"></a>
+  <a href="https://pypi.org/project/gguf-radar/"><img alt="PyPI" src="https://img.shields.io/pypi/v/gguf-radar"></a>
   <img alt="Python 3.10+" src="https://img.shields.io/badge/python-3.10%2B-blue">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
+  <a href="https://github.com/Root0ne/gguf-radar/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
 # GGUF Radar
@@ -27,8 +28,10 @@ A GGUF file holds the model weights and a chat template, which is a small progra
 GGUF Radar needs Python 3.10 or newer.
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar
+pip install gguf-radar
 ```
+
+To install from the repository instead, run `pip install git+https://github.com/Root0ne/gguf-radar`.
 
 ## Quick start
 
@@ -71,21 +74,21 @@ The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md)
-- [Scanning files and Hugging Face models](docs/scanning.md)
-- [Building a clean copy](docs/sanitizing.md)
-- [Comparing a chat template with the original model](docs/comparing-templates.md)
-- [Understanding the results](docs/results.md)
-- [How the checks work](docs/how-it-works.md)
-- [Using GGUF Radar in CI and in Python](docs/ci-and-python.md)
-- [Limitations](docs/limitations.md)
+- [Getting started](https://github.com/Root0ne/gguf-radar/blob/main/docs/getting-started.md)
+- [Scanning files and Hugging Face models](https://github.com/Root0ne/gguf-radar/blob/main/docs/scanning.md)
+- [Building a clean copy](https://github.com/Root0ne/gguf-radar/blob/main/docs/sanitizing.md)
+- [Comparing a chat template with the original model](https://github.com/Root0ne/gguf-radar/blob/main/docs/comparing-templates.md)
+- [Understanding the results](https://github.com/Root0ne/gguf-radar/blob/main/docs/results.md)
+- [How the checks work](https://github.com/Root0ne/gguf-radar/blob/main/docs/how-it-works.md)
+- [Using GGUF Radar in CI and in Python](https://github.com/Root0ne/gguf-radar/blob/main/docs/ci-and-python.md)
+- [Limitations](https://github.com/Root0ne/gguf-radar/blob/main/docs/limitations.md)
 
-The YARA rules for the attacks in the research post are in [`rules/`](rules/gguf_supply_chain_threats.yar).
+The YARA rules for the attacks in the research post are in [`rules/`](https://github.com/Root0ne/gguf-radar/blob/main/rules/gguf_supply_chain_threats.yar).
 
 ## Contributing and security
 
-Bug reports, missed detections and false alarms are welcome as [issues](https://github.com/Root0ne/gguf-radar/issues/new/choose). Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) before you open a pull request. If you find a security problem in GGUF Radar itself, please report it privately as described in [`SECURITY.md`](SECURITY.md).
+Bug reports, missed detections and false alarms are welcome as [issues](https://github.com/Root0ne/gguf-radar/issues/new/choose). Please read [`CONTRIBUTING.md`](https://github.com/Root0ne/gguf-radar/blob/main/CONTRIBUTING.md) before you open a pull request. If you find a security problem in GGUF Radar itself, please report it privately as described in [`SECURITY.md`](https://github.com/Root0ne/gguf-radar/blob/main/SECURITY.md).
 
 ## License
 
-The code is released under the [MIT License](LICENSE). The logo, the documentation and the YARA rules are released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as described in [`LICENSE-ASSETS`](LICENSE-ASSETS). Both licenses only ask that you keep the credit to @Root0ne.
+The code is released under the [MIT License](https://github.com/Root0ne/gguf-radar/blob/main/LICENSE). The logo, the documentation and the YARA rules are released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as described in [`LICENSE-ASSETS`](https://github.com/Root0ne/gguf-radar/blob/main/LICENSE-ASSETS). Both licenses only ask that you keep the credit to @Root0ne.

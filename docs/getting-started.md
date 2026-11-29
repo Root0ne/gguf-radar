@@ -5,14 +5,16 @@
 GGUF Radar needs Python 3.10 or newer. It depends only on `numpy` and `jinja2`, which pip installs for you.
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar
+pip install gguf-radar
 ```
 
-To install a specific release, add its tag to the address:
+To install a specific release, add its version:
 
 ```bash
-pip install git+https://github.com/Root0ne/gguf-radar@v0.1.3
+pip install gguf-radar==0.1.4
 ```
+
+To install from the repository instead, run `pip install git+https://github.com/Root0ne/gguf-radar`.
 
 Check that the installation worked:
 
@@ -28,10 +30,14 @@ Point GGUF Radar at a model file:
 gguf-radar scan ./model.gguf
 ```
 
-A clean file gives a short result:
+A clean file gives a short result. The first line gives the verdict of the target, and the indented line below it gives the verdict of each file in the target. The last line counts the verdicts of all targets.
 
 ```text
 [CLEAN] model.gguf
+  [CLEAN] model.gguf
+      Info: GGUF v3, arch=llama, size=1.44 KB, alignment=32B
+
+Summary (unauthenticated (public API)): 1 target(s) | MALICIOUS=0 SUSPICIOUS=0 CLEAN=1 ERROR=0
 ```
 
 A file with a problem lists what was found. In this example, a test file has data appended after its weights and a chat template that unpacks and runs it. The output below is shortened to the most important findings.
