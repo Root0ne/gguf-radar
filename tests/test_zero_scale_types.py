@@ -112,7 +112,8 @@ def _scan_tensors(parts: list[tuple[str, np.ndarray]], **options) -> DeadBlockSt
 
 
 def test_zero_scale_layouts_follow_the_block_structs() -> None:
-    assert set(ZERO_SCALE_LAYOUTS) == {t for t, *_ in _LAYOUTS.values()}
+    # The IQ types are tested in test_iq_zero_scale.py.
+    assert {t for t, layout in ZERO_SCALE_LAYOUTS.items() if not layout.iq} == {t for t, *_ in _LAYOUTS.values()}
     for kind, (ggml_type, size, d_at, dmin_at, all_range, values_range) in _LAYOUTS.items():
         layout = ZERO_SCALE_LAYOUTS[ggml_type]
         assert GGML_BLOCK_INFO[int(ggml_type)][1] == layout.block_bytes == size, kind
