@@ -10,6 +10,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Changed
 
+- Development happens on the `dev` branch, and `main` holds released versions only. A `Release` workflow builds each tagged version, attests the packages and attaches them to the GitHub release with their SHA-256 hashes, and uploads them to PyPI with trusted publishing. The actions in the workflows are pinned to commit hashes.
 - A file whose `IQ` tensors point past the end of the file is now reported as `ERROR`, as files with the other inspected formats already were, because the zero-scale check reads these tensors.
 
 ## [0.1.3] - 2026-11-29
