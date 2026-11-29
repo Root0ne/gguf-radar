@@ -13,6 +13,7 @@ from gguf_radar import cli, hf_scanner
 from gguf_radar.cdr import build_test_gguf, sanitize_gguf_file
 from gguf_radar.compare_template import templates_from_gguf_metadata
 from gguf_radar.hf_scanner import (
+    MAX_NAMED_TEMPLATES,
     MAX_TEMPLATE_CHARS,
     _templates_from_text,
     gguf_template_texts,
@@ -365,3 +366,90 @@ def test_a_long_key_is_shortened_in_text_and_complete_in_json(
     assert key not in out and key[:200] + "..." in out
     cli.main(["scan", str(p), "--json", "-"])
     assert json.loads(capsys.readouterr().out)["results"][0]["files"][0]["template_key"] == key
+
+
+def _entry(name: str, template: str) -> dict[str, str]:
+    return {"name": name, "template": template}
+
+
+PAD_ENTRIES = [_entry(f"p{i}", SAFE) for i in range(16)]
+
+
+def test_the_last_entry_of_a_repeated_name_is_analyzed_after_many_other_entries(tmp_path: Path) -> None:
+    for name in ("default", "tool_use"):
+        entries = [_entry(name, SAFE), *PAD_ENTRIES, _entry(name, EVIL)]
+        assert _scan_cfg(tmp_path, entries).verdict == "MALICIOUS", name
+        entries = [_entry(name, EVIL), *PAD_ENTRIES, _entry(name, SAFE)]
+        assert _scan_cfg(tmp_path, entries).verdict == "MALICIOUS", name
+
+
+def test_with_more_than_four_entries_of_one_name_the_first_three_and_the_last_are_analyzed(tmp_path: Path) -> None:
+    safe_entries = [_entry("default", SAFE) for _ in range(10)]
+    for index in (0, 2, 9):
+        entries = list(safe_entries)
+        entries[index] = _entry("default", EVIL)
+        assert _scan_cfg(tmp_path, [*PAD_ENTRIES, *entries]).verdict == "MALICIOUS", index
+    # An entry in the middle is left out, and the file is reported as not read completely.
+    entries = list(safe_entries)
+    entries[5] = _entry("default", EVIL)
+    res = _scan_cfg(tmp_path, [*PAD_ENTRIES, *entries])
+    assert res.verdict == "SUSPICIOUS"
+    assert "too_many_chat_templates" in {f.category for f in res.template_findings}
+
+
+def _fake_repo(monkeypatch: pytest.MonkeyPatch, files: dict[str, str]) -> None:
+    monkeypatch.setattr(
+        hf_scanner, "_http_get_json", lambda *a, **k: {"siblings": [{"rfilename": n} for n in files]}
+    )
+    monkeypatch.setattr(
+        hf_scanner, "read_repo_file", lambda repo, name, *a, **k: files[name].encode("utf-8")
+    )
+
+
+def test_a_repository_scan_reads_additional_chat_templates(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_repo(
+        monkeypatch,
+        {
+            "tokenizer_config.json": json.dumps({"chat_template": SAFE}),
+            "additional_chat_templates/tool_use.jinja": EVIL,
+            "additional_chat_templates/rag.jinja": SAFE,
+            "additional_chat_templates/sub/x.jinja": EVIL,
+        },
+    )
+    out = hf_scanner.scan_hf_target("owner/repo")
+    assert out.verdict == "MALICIOUS"
+    targets = {f.target: f.verdict for f in out.files}
+    assert targets["owner/repo/additional_chat_templates/tool_use.jinja"] == "MALICIOUS"
+    assert targets["owner/repo/additional_chat_templates/rag.jinja"] == "CLEAN"
+    assert not any("sub/x.jinja" in t for t in targets)
+
+
+def test_additional_chat_templates_beyond_the_limit_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {f"additional_chat_templates/a{i:02d}.jinja": SAFE for i in range(MAX_NAMED_TEMPLATES + 3)}
+    files["additional_chat_templates/tool_use.jinja"] = EVIL
+    _fake_repo(monkeypatch, files)
+    out = hf_scanner.scan_hf_target("owner/repo")
+    assert out.verdict == "MALICIOUS"
+    assert any(f.target.endswith("tool_use.jinja") and f.verdict == "MALICIOUS" for f in out.files)
+    (cut,) = [f for f in out.files if f.target == "owner/repo/additional_chat_templates"]
+    assert cut.verdict == "SUSPICIOUS" and "4 of them were not analyzed" in cut.template_findings[0].description
+
+
+def test_a_directory_scan_reads_additional_chat_templates(tmp_path: Path) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    (folder / "tool_use.jinja").write_text(EVIL, encoding="utf-8")
+    (folder / "rag.jinja").write_text(SAFE, encoding="utf-8")
+    (tmp_path / "other.jinja").write_text(EVIL, encoding="utf-8")
+    verdicts = {Path(r.target).name: r.verdict for r in hf_scanner.scan_targets([str(tmp_path)])}
+    assert verdicts == {"tool_use.jinja": "MALICIOUS", "rag.jinja": "CLEAN"}
+
+
+def test_a_directory_with_too_many_additional_templates_reports_the_cut(tmp_path: Path) -> None:
+    folder = tmp_path / "additional_chat_templates"
+    folder.mkdir()
+    for i in range(MAX_NAMED_TEMPLATES + 2):
+        (folder / f"a{i:02d}.jinja").write_text(SAFE, encoding="utf-8")
+    results = hf_scanner.scan_targets([str(tmp_path)])
+    assert len(results) == MAX_NAMED_TEMPLATES + 1
+    assert [r.verdict for r in results].count("SUSPICIOUS") == 1

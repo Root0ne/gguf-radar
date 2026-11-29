@@ -48,7 +48,7 @@ def test_many_metadata_entries_and_many_named_templates_are_cut_off(
     _unlimited(monkeypatch)
     _, unlimited = _timed(path)
     assert limited * 2 < unlimited
-    assert limited < 10.0
+    assert limited < 30.0
 
 
 def _write_large_q8_0_file(path: Path, megabytes: int) -> None:

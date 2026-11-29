@@ -561,6 +561,40 @@ def scan_remote_gguf_file(
 
 
 TEMPLATE_FILES = ("tokenizer_config.json", "chat_template.jinja", "chat_template.json")
+# Version 5 of the Transformers library also loads every file `additional_chat_templates/<name>.jinja`
+# as the template with that name.
+ADDITIONAL_TEMPLATES_DIR = "additional_chat_templates"
+
+
+def additional_template_files(names: list[str]) -> tuple[list[str], int]:
+    """The files of the form `additional_chat_templates/<name>.jinja` among `names`, `tool_use` first,
+    cut to `MAX_NAMED_TEMPLATES` files, and the number of files that were cut off."""
+    found = sorted(
+        (n for n in names if n.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and n.endswith(".jinja") and n.count("/") == 1),
+        key=lambda n: (n != f"{ADDITIONAL_TEMPLATES_DIR}/tool_use.jinja", n),
+    )
+    return found[:MAX_NAMED_TEMPLATES], max(0, len(found) - MAX_NAMED_TEMPLATES)
+
+
+def _too_many_additional_templates(target: str, source_type: str, cut: int) -> FileScanResult:
+    res = FileScanResult(target=target, source_type=source_type)
+    res.template_findings.append(
+        TemplateFinding(
+            severity="MEDIUM",
+            category="too_many_chat_templates",
+            description=(
+                f"The folder {ADDITIONAL_TEMPLATES_DIR} holds {cut + MAX_NAMED_TEMPLATES} template files. "
+                f"{cut} of them were not analyzed, because the limit is {MAX_NAMED_TEMPLATES} files"
+            ),
+        )
+    )
+    res.verdict = compute_verdict(res)
+    return res
+
+
+# In a template file, entries named `default` or `tool_use` are analyzed outside the limits, up to
+# this many for each name.
+MAX_ENTRIES_PER_PRIORITY_NAME = 4
 
 
 def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[str]]:
@@ -571,8 +605,11 @@ def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[s
     mapping from names to templates. The template named `default` has the key `chat_template`
     and any other name has the key `chat_template.<name>`. A list item without a name gets its
     position as name. A key that is already taken gets the suffix `#<number>`, so that no
-    template replaces another. The first templates named `default` and `tool_use` are always
-    analyzed.
+    template replaces another. The Transformers library keeps the last entry of a repeated name,
+    and other runtimes may use the first, so every entry named `default` or `tool_use` is always
+    analyzed. If a name appears more than `MAX_ENTRIES_PER_PRIORITY_NAME` times, the first
+    entries and the last one are analyzed, and the entries between count against the limits of
+    the other templates.
     """
     if name.endswith(".jinja"):
         return ({"chat_template": text} if text.strip() else {}), {"chat_template"}
@@ -589,7 +626,7 @@ def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[s
                 label = x.get("name") if isinstance(x.get("name"), str) else str(i)
                 items.append((label, x.get("template")))
     out: dict[str, str] = {}
-    priority: set[str] = set()
+    by_name: dict[str, list[str]] = {"chat_template": [], "chat_template.tool_use": []}
     for label, value in items:
         if not (isinstance(value, str) and value.strip()):
             continue
@@ -598,9 +635,16 @@ def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[s
         while key in out:
             key = f"{base}#{n}"
             n += 1
-        if key == base and base in ("chat_template", "chat_template.tool_use"):
-            priority.add(key)
+        if base in by_name:
+            by_name[base].append(key)
         out[key] = value
+    priority: set[str] = set()
+    for keys in by_name.values():
+        if len(keys) <= MAX_ENTRIES_PER_PRIORITY_NAME:
+            priority.update(keys)
+        else:
+            priority.update(keys[: MAX_ENTRIES_PER_PRIORITY_NAME - 1])
+            priority.add(keys[-1])
     ordered = dict(sorted(out.items(), key=lambda kv: (kv[0] not in priority,)))
     return ordered, priority
 
@@ -722,7 +766,9 @@ def scan_hf_target(
                 parsed.repo_id, parsed.filename, revision=parsed.revision, token=token, timeout=timeout
             )
             out.files.append(f_res)
-        elif parsed.filename.rsplit("/", 1)[-1] in TEMPLATE_FILES:
+        elif parsed.filename.rsplit("/", 1)[-1] in TEMPLATE_FILES or (
+            parsed.filename.startswith(ADDITIONAL_TEMPLATES_DIR + "/") and parsed.filename.endswith(".jinja")
+        ):
             t_res = _scan_remote_template_file(
                 parsed.repo_id, parsed.filename, revision=parsed.revision, token=token, timeout=timeout
             )
@@ -763,6 +809,8 @@ def scan_hf_target(
     gguf_files = [fn for fn in rfilenames if fn.lower().endswith(".gguf")]
 
     tmpl_files = [fn for fn in TEMPLATE_FILES if fn in rfilenames]
+    extra_files, extra_cut = additional_template_files(rfilenames)
+    tmpl_files += extra_files
 
     if not gguf_files and not tmpl_files:
         out.error = "No .gguf files or chat template files found in repository"
@@ -785,6 +833,12 @@ def scan_hf_target(
             )
             if t_res is not None:
                 out.files.append(t_res)
+        if extra_cut:
+            out.files.append(
+                _too_many_additional_templates(
+                    f"{parsed.repo_id}/{ADDITIONAL_TEMPLATES_DIR}", "hf_template", extra_cut
+                )
+            )
 
     out.verdict = _combine_verdicts([f.verdict for f in out.files])
     if out.files_not_scanned and out.verdict == "CLEAN":
@@ -818,6 +872,7 @@ def scan_targets(
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
+    cut_folders: list[Path] = []
     for t in targets:
         p = Path(t).expanduser()
         if p.exists():
@@ -825,11 +880,20 @@ def scan_targets(
                 found = sorted(p.rglob("*.gguf")) + sorted(
                     f for n in TEMPLATE_FILES for f in p.rglob(n)
                 )
+                for folder in sorted(d for d in p.rglob(ADDITIONAL_TEMPLATES_DIR) if d.is_dir()):
+                    names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in folder.glob("*.jinja")]
+                    files, cut = additional_template_files(names)
+                    found += [folder / n.split("/", 1)[1] for n in files]
+                    if cut:
+                        cut_folders.append(folder)
                 if not found:
                     expanded.append(("local_empty", str(p)))
                 else:
                     for g in found:
                         expanded.append(("local", str(g)))
+                    for folder in cut_folders:
+                        expanded.append(("local_cut", str(folder)))
+                    cut_folders = []
             else:
                 expanded.append(("local", str(p)))
         else:
@@ -842,8 +906,15 @@ def scan_targets(
     def _run_one(item: tuple[str, str]) -> RemoteTargetResult:
         kind, val = item
         if kind == "local":
-            f_res = scan_local_template_file(val) if Path(val).name in TEMPLATE_FILES else scan_local_gguf(val)
+            is_template = Path(val).name in TEMPLATE_FILES or (
+                Path(val).parent.name == ADDITIONAL_TEMPLATES_DIR and val.endswith(".jinja")
+            )
+            f_res = scan_local_template_file(val) if is_template else scan_local_gguf(val)
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
+        if kind == "local_cut":
+            count = len(list(Path(val).glob("*.jinja")))
+            f_res = _too_many_additional_templates(val, "local_template", count - MAX_NAMED_TEMPLATES)
+            return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res])
         if kind == "local_empty":
             return RemoteTargetResult(target=val, verdict="CLEAN", error="No .gguf or chat template files found in directory")
         if kind == "missing":
