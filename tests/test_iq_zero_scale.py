@@ -8,17 +8,23 @@ behave: each position on its own is far from uniform, but all positions together
 from __future__ import annotations
 
 import io
+import struct
 import time
 import tracemalloc
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from gguf_radar.cdr import canonicalize_tensor_bytes
+from gguf_radar.cdr import _pack_tensor_info, canonicalize_tensor_bytes
+from gguf_radar.cli import _print_file_result
+from gguf_radar.hf_scanner import scan_local_gguf
 from gguf_radar.parser import (
     GGML_BLOCK_INFO,
+    GGUF_DEFAULT_ALIGNMENT,
+    GGUF_MAGIC,
     ZERO_SCALE_FLAT_WINDOW_BYTES,
-    ZERO_SCALE_IQ_COMPARE_BLOCKS,
+    ZERO_SCALE_IQ_REF_MIN,
     ZERO_SCALE_LAYOUTS,
     DeadBlockStegoReport,
     GGMLQuantType,
@@ -121,6 +127,15 @@ def _quantizer_bytes(kind: str, n: int, rng: np.random.Generator) -> np.ndarray:
     if kind.startswith("IQ4"):
         return _iq4_bytes(kind, n, rng)
     return _index_bytes(_profile(kind, rng), n, rng)
+
+
+def _many_quantizer_bytes(kind: str, n: int, rng: np.random.Generator, profile: np.ndarray | None = None) -> np.ndarray:
+    """Like `_quantizer_bytes`, for large `n`. The rows are drawn from 4096 generated rows, to save memory."""
+    if kind.startswith("IQ4"):
+        pool = _iq4_bytes(kind, 4096, rng)
+    else:
+        pool = _index_bytes(_profile(kind, rng) if profile is None else profile, 4096, rng)
+    return pool[rng.integers(0, pool.shape[0], size=n)]
 
 
 def _put_scale(blocks: np.ndarray, kind: str, scale: int | np.ndarray) -> None:
@@ -418,7 +433,7 @@ def test_the_iq_report_does_not_depend_on_the_chunk_size(kind: str) -> None:
     blocks, _ = _with_zero_run(kind, payload, rng)
     _put_scale(blocks[300:304], kind, 0)
     whole = _scan(kind, blocks)
-    for chunk in (37, _ROW_BLOCKS, 50 + n):
+    for chunk in (1, 2, 3, 7, 37, _ROW_BLOCKS, 50 + n):
         pieces = _scan(kind, blocks, chunk_bytes=chunk * _BLOCK_BYTES[kind])
         assert pieces.nonzero_payload_in_dead_blocks == whole.nonzero_payload_in_dead_blocks, chunk
         assert pieces.suspicious_tensors == whole.suspicious_tensors, chunk
@@ -426,53 +441,186 @@ def test_the_iq_report_does_not_depend_on_the_chunk_size(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ["IQ4_NL", "IQ2_XXS"])
-def test_the_reference_blocks_do_not_depend_on_the_chunk_size(kind: str) -> None:
-    # The tensor has 32768 blocks, so every second block, starting with the first, is taken as a reference.
-    # The even blocks hold values that are unlike the zero-scale bytes and the odd blocks values like them.
-    # The zero-scale bytes are flat as a whole, so they are flagged only if the reference is the even blocks.
+@pytest.mark.parametrize("before", ["like", "unlike"])
+def test_the_reference_holds_every_ordinary_block(kind: str, before: str) -> None:
+    # The ordinary blocks before the zero-scale rows hold values of one kind and those after them values of
+    # another. The zero-scale bytes are like one of the two halves and flat as a whole. They are unlike the
+    # other half alone, so they would be flagged if the reference missed the half they are like.
     rng = np.random.default_rng(27)
     positions = 2 * _width(kind)
     peaked = np.full(16, 0.05 / 12)
     peaked[:4] = 0.95 / 4
     like = np.stack([np.roll(peaked, j) for j in range(positions)])
     unlike = np.roll(like, 8, axis=1)
+    first, second = (like, unlike) if before == "like" else (unlike, like)
     n = 64 * _ROW_BLOCKS
-    blocks = _blocks(kind, n, _NORMAL_SCALE, _index_bytes(like, n, rng), rng)
-    a, b = _unused(kind)
-    blocks[0::2, a:b] = _index_bytes(unlike, n // 2, rng)
     zero_rows = slice(30 * _ROW_BLOCKS, 32 * _ROW_BLOCKS)
+    blocks = _blocks(kind, n, _NORMAL_SCALE, _index_bytes(second, n, rng), rng)
+    a, b = _unused(kind)
+    blocks[: zero_rows.start, a:b] = _index_bytes(first, zero_rows.start, rng)
     blocks[zero_rows, a:b] = _index_bytes(like, 2 * _ROW_BLOCKS, rng)
     _put_scale(blocks[zero_rows], kind, 0)
-    for chunk in (None, 37, 1001):
+    for chunk in (None, 37, 1001, 30 * _ROW_BLOCKS + 1):
         options = {} if chunk is None else {"chunk_bytes": chunk * _BLOCK_BYTES[kind]}
         rep = _scan(kind, blocks, **options)
+        assert rep.zero_scale_data_blocks == 2 * _ROW_BLOCKS, chunk
         assert rep.suspicious_tensors[0]["isolated_blocks"] == 0, chunk
-        assert rep.suspicious_tensors[0]["unlike_blocks"] == 2 * _ROW_BLOCKS, chunk
-        assert rep.nonzero_payload_in_dead_blocks == 2 * _ROW_BLOCKS, chunk
+        assert rep.suspicious_tensors[0]["unlike_blocks"] == 0, chunk
+        assert rep.nonzero_payload_in_dead_blocks == 0, chunk
 
 
-def test_memory_does_not_grow_with_the_number_of_zero_scale_blocks() -> None:
-    # About three million zero-scale IQ4_NL blocks of random bytes, 55 MB, read in pieces of 1 MiB.
-    kind = "IQ4_NL"
-    rng = np.random.default_rng(28)
-    n = 6000 * _ROW_BLOCKS
-    blocks = rng.integers(0, 256, size=(n, _BLOCK_BYTES[kind]), dtype=np.uint8)
-    blocks[:, 0:2] = 0
+@pytest.mark.parametrize("kind", list(_IQ))
+def test_zero_scales_in_every_nth_block_do_not_turn_the_tests_off(kind: str) -> None:
+    # Every fourth block has a zero scale and holds random bytes, and so do stretches of 30 blocks among
+    # ordinary blocks. A reference taken from every fourth block would hold no ordinary block at all.
+    rng = np.random.default_rng(31)
+    n = 128 * _ROW_BLOCKS
+    a, b = _unused(kind)
+    blocks = _blocks(kind, n, _NORMAL_SCALE, _many_quantizer_bytes(kind, n, rng), rng)
+    zero = np.zeros(n, dtype=bool)
+    zero[::4] = True
+    for start in range(1001, n - 100, n // 40):
+        zero[start : start + 30] = True
+    blocks[zero, a:b] = rng.integers(0, 256, size=(int(zero.sum()), b - a), dtype=np.uint8)
+    _put_scale(blocks, kind, np.where(zero, 0, _NORMAL_SCALE))
+    edges = np.diff(np.r_[0, zero.astype(np.int8), 0])
+    lengths = np.flatnonzero(edges == -1) - np.flatnonzero(edges == 1)
+    rep = _scan(kind, blocks)
+    entry = rep.suspicious_tensors[0]
+    assert rep.zero_scale_data_blocks == int(zero.sum())
+    assert entry["isolated_blocks"] == int(lengths[lengths >= 2].sum()) > 40 * 30
+    assert entry["unlike_blocks"] == int(zero.sum())
+    assert rep.nonzero_payload_in_dead_blocks == int(zero.sum())
+
+
+@pytest.mark.parametrize("kind", ["IQ4_NL", "IQ2_XXS"])
+def test_every_zero_scale_block_of_a_large_tensor_is_tested(kind: str) -> None:
+    # An earlier version compared only the first 262,144 zero-scale blocks with data of a tensor. Here more
+    # blocks than that, with quantizer bytes in whole rows, come first. After them come five isolated pairs
+    # of blocks with quantizer bytes and then four rows of random bytes.
+    rng = np.random.default_rng(32)
+    rows = [("ordinary", 4), ("like", 520), ("pairs", 2), ("random", 4), ("ordinary", 2)]
+    n = sum(count for _, count in rows) * _ROW_BLOCKS
+    a, b = _unused(kind)
+    blocks = _blocks(kind, n, _NORMAL_SCALE, _many_quantizer_bytes(kind, n, rng), rng)
+    at = 0
+    for what, count in rows:
+        here = slice(at, at + count * _ROW_BLOCKS)
+        if what in ("like", "random"):
+            _put_scale(blocks[here], kind, 0)
+        if what == "random":
+            blocks[here, a:b] = rng.integers(0, 256, size=(count * _ROW_BLOCKS, b - a), dtype=np.uint8)
+        if what == "pairs":
+            for start in range(here.start + 100, here.start + 600, 100):
+                _put_scale(blocks[start : start + 2], kind, 0)
+        at = here.stop
+    rep = _scan(kind, blocks, chunk_bytes=1 << 20)
+    entry = rep.suspicious_tensors[0]
+    assert rep.zero_scale_data_blocks == (520 + 4) * _ROW_BLOCKS + 10
+    assert entry["isolated_blocks"] == 10
+    assert entry["unlike_blocks"] >= 4 * _ROW_BLOCKS
+    assert rep.nonzero_payload_in_dead_blocks == 4 * _ROW_BLOCKS + 10
+
+
+@pytest.mark.parametrize("kind", ["IQ3_S", "IQ4_XS"])
+def test_a_neighbour_exactly_at_the_limit_is_tiny(kind: str) -> None:
+    # The median scale is 1.0, so the limit is 1/16, which a 16-bit float holds exactly.
+    rng = np.random.default_rng(33)
+    blocks = _model_rows(kind, _profile(kind, rng), rng)
+    _put_scale(blocks, kind, 0x3C00)
+    _put_scale(blocks[100:105], kind, 0)
+    _put_scale(blocks[99:100], kind, 0x2C00)
+    assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == 0
+    _put_scale(blocks[99:100], kind, 0x2C01)
+    assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == 5
+
+
+@pytest.mark.parametrize("kind", ["IQ2_XXS", "IQ1_M"])
+@pytest.mark.parametrize("ordinary", [0, 1, ZERO_SCALE_IQ_REF_MIN - 1])
+def test_zero_scale_blocks_without_enough_ordinary_blocks_are_reported_as_not_compared(kind: str, ordinary: int) -> None:
+    # The indexes of these types are as flat as random bytes, so the flatness test alone cannot be used.
+    # Only the neighbour test runs. The stretch of zero scales fills whole rows only when no block is normal.
+    rng = np.random.default_rng(34)
+    n = 4 * _ROW_BLOCKS
+    blocks = _blocks(kind, n, 0, rng.integers(0, 256, size=(n, _width(kind)), dtype=np.uint8), rng)
+    if ordinary:
+        _put_scale(blocks[n - ordinary :], kind, _NORMAL_SCALE)
+    rep = _scan(kind, blocks)
+    data = n - ordinary
+    entry = rep.suspicious_tensors[0]
+    assert rep.zero_scale_data_blocks == data
+    assert entry["uncompared_blocks"] == data
+    assert rep.uncompared_zero_scale_blocks == data
+    assert entry["unlike_blocks"] == 0
+    assert entry["isolated_blocks"] == (data if ordinary else 0)
+    assert rep.nonzero_payload_in_dead_blocks == entry["isolated_blocks"]
+
+
+@pytest.mark.parametrize("kind", ["IQ2_XXS", "IQ4_NL"])
+def test_zero_scale_blocks_with_enough_ordinary_blocks_are_compared(kind: str) -> None:
+    rng = np.random.default_rng(35)
+    n = 4 * _ROW_BLOCKS
+    blocks = _blocks(kind, n, 0, _quantizer_bytes(kind, n, rng), rng)
+    _put_scale(blocks[n - ZERO_SCALE_IQ_REF_MIN :], kind, _NORMAL_SCALE)
+    rep = _scan(kind, blocks)
+    assert rep.suspicious_tensors[0]["uncompared_blocks"] == 0
+    assert rep.uncompared_zero_scale_blocks == 0
+
+
+def _gguf_with_one_tensor(path: Path, kind: str, blocks: np.ndarray) -> Path:
+    """Writes a GGUF file that holds `blocks` as its only tensor, with the data section at offset 32."""
     tensor = _tensor(kind, blocks)
-    reader = _SafeReader(io.BytesIO(blocks.tobytes()))
-    del blocks
-    started = time.monotonic()
-    tracemalloc.start()
-    try:
-        rep = scan_dead_blocks(reader, [tensor], chunk_bytes=1 << 20)
-        peak = tracemalloc.get_traced_memory()[1]
-    finally:
-        tracemalloc.stop()
-    # Only the first blocks of a tensor are compared.
-    assert rep.zero_scale_data_blocks == n
-    assert rep.nonzero_payload_in_dead_blocks == ZERO_SCALE_IQ_COMPARE_BLOCKS
-    assert peak < 24_000_000, peak
-    assert time.monotonic() - started < 30
+    header = GGUF_MAGIC + struct.pack("<IQQ", 3, 1, 0) + _pack_tensor_info(tensor.name, tensor.dims, tensor.ggml_type, 0)
+    data_start = -(-len(header) // GGUF_DEFAULT_ALIGNMENT) * GGUF_DEFAULT_ALIGNMENT
+    path.write_bytes(header.ljust(data_start, b"\x00") + blocks.tobytes())
+    return path
+
+
+def test_blocks_that_were_not_compared_are_reported_without_changing_the_verdict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kind = "IQ2_XXS"
+    rng = np.random.default_rng(36)
+    n = 4 * _ROW_BLOCKS
+    blocks = _blocks(kind, n, 0, rng.integers(0, 256, size=(n, _width(kind)), dtype=np.uint8), rng)
+    res = scan_local_gguf(_gguf_with_one_tensor(tmp_path / "zero_scaled.gguf", kind, blocks))
+    assert res.error is None
+    assert res.zero_scale_data_blocks == n
+    assert res.zero_scale_uncompared_blocks == n
+    assert res.dead_block_payloads == 0
+    assert res.verdict == "CLEAN"
+    _print_file_result(res, color=False)
+    out = capsys.readouterr().out
+    assert f"{n:,} zero-scale block(s) in IQ tensors could not be compared" in out
+
+
+def test_memory_does_not_grow_with_the_size_of_the_tensor() -> None:
+    # Random IQ4_NL blocks in which two of every four have a zero scale, read in pieces of 1 MiB. Every pair
+    # is isolated, so the tensor has as many stretches as it can have. Tensors of 13 MB and 26 MB are scanned.
+    kind = "IQ4_NL"
+    peaks = []
+    for rows in (1500, 3000):
+        rng = np.random.default_rng(28)
+        n = rows * _ROW_BLOCKS
+        blocks = rng.integers(0, 256, size=(n, _BLOCK_BYTES[kind]), dtype=np.uint8)
+        _put_scale(blocks, kind, np.where(np.arange(n) % 4 < 2, 0, _NORMAL_SCALE))
+        tensor = _tensor(kind, blocks)
+        reader = _SafeReader(io.BytesIO(blocks.tobytes()))
+        del blocks
+        started = time.monotonic()
+        tracemalloc.start()
+        try:
+            rep = scan_dead_blocks(reader, [tensor], chunk_bytes=1 << 20)
+            peaks.append(tracemalloc.get_traced_memory()[1])
+        finally:
+            tracemalloc.stop()
+        assert rep.zero_scale_data_blocks == n // 2
+        assert rep.suspicious_tensors[0]["isolated_blocks"] == n // 2
+        assert rep.nonzero_payload_in_dead_blocks == n // 2
+        assert time.monotonic() - started < 30
+    # The peaks were 8.4 MB and 7.5 MB when this test was written.
+    assert peaks[1] < 24_000_000, peaks
+    assert abs(peaks[1] - peaks[0]) < 2_000_000, peaks
 
 
 @pytest.mark.parametrize("kind", list(_IQ))

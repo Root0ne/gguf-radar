@@ -223,6 +223,9 @@ class DeadBlockStegoReport:
     # the quantizer's rule, blocks in a stretch that is as flat as encrypted data and, in the IQ types,
     # blocks that sit among blocks of ordinary scales or that are flat and unlike their tensor's blocks.
     nonzero_payload_in_dead_blocks: int = 0
+    # Zero-scale blocks with data in IQ tensors that have too few normal blocks to compare them with, in the
+    # types where the flatness test alone would flag clean models. Only their neighbours are checked.
+    uncompared_zero_scale_blocks: int = 0
     # Recognisable content found in zero-scale bytes, such as a file signature or readable text.
     content_evidence: list[str] = field(default_factory=list)
     suspicious_tensors: list[dict[str, Any]] = field(default_factory=list)
@@ -904,13 +907,10 @@ ZERO_SCALE_IQ_TINY_SHARE = 1 / 16
 ZERO_SCALE_IQ_MIN_ISOLATED = 2
 # Stands for a neighbour that does not exist. It is a 16-bit infinity, which is never tiny.
 _NO_NEIGHBOUR = 0x7C00
-# The 4-bit values of the zero-scale blocks are compared with those of normal blocks of the same tensor.
-# About ZERO_SCALE_IQ_REF_BLOCKS normal blocks are taken per tensor, evenly spread over it. A tensor with
-# fewer than ZERO_SCALE_IQ_REF_MIN of them is not compared. Only the first ZERO_SCALE_IQ_COMPARE_BLOCKS
-# zero-scale blocks with data of a tensor are compared.
-ZERO_SCALE_IQ_REF_BLOCKS = 16384
+# The 4-bit values of the zero-scale blocks are compared with those of the normal blocks of the same
+# tensor, which are all its blocks with a scale that is not zero. A tensor with fewer than
+# ZERO_SCALE_IQ_REF_MIN of them is not compared.
 ZERO_SCALE_IQ_REF_MIN = 1024
-ZERO_SCALE_IQ_COMPARE_BLOCKS = 1 << 18
 # Each value is scored by how much more likely it is under random bytes than under the tensor's own
 # blocks: log(1/16) - log p(value at this position). A window of zero-scale bytes counts as unlike the
 # quantizer's output when its mean score is above this value and it is flat, as `_windows_are_flat`
@@ -919,8 +919,8 @@ ZERO_SCALE_IQ_COMPARE_BLOCKS = 1 << 18
 # weights scored +0.69 because its values are unusual. They are not flat, which is why both conditions
 # are needed.
 ZERO_SCALE_IQ_LLR_MAX = 0.0
-# Bytes are read in spans of at most this size when the reference blocks lie close together.
-_IQ_REF_SPAN_BYTES = 1 << 20
+# The normal blocks are counted in batches of this many blocks.
+_IQ_COUNT_BLOCKS = 8192
 
 
 def _nibbles(rows: np.ndarray) -> np.ndarray:
@@ -933,67 +933,132 @@ def _magnitude(scale_u16: np.ndarray) -> np.ndarray:
     return (np.asarray(scale_u16, dtype=np.uint16) & 0x7FFF).view(np.float16).astype(np.float32)
 
 
-def _grow(flags: np.ndarray, size: int) -> np.ndarray:
-    """Returns `flags`, extended with False to at least `size` entries."""
-    if flags.shape[0] >= size:
-        return flags
-    grown = np.zeros(max(size, 2 * flags.shape[0]), dtype=bool)
-    grown[: flags.shape[0]] = flags
-    return grown
+class _IqReference:
+    """Counts what the normal blocks of one tensor hold, for the two IQ tests.
+
+    For every position of the unused bytes, it counts how often each byte value occurs there. For the
+    scales, it counts how often each 16-bit value occurs once the sign is dropped, which is enough for
+    the exact median. Both take the same memory for a tensor of any size, and their sums do not depend on
+    the order in which blocks are added or on how they are split into pieces.
+    """
+
+    def __init__(self, layout: ZeroScaleLayout) -> None:
+        self.layout = layout
+        self.width = layout.unused_all.stop - layout.unused_all.start
+        self.offsets = np.arange(self.width, dtype=np.int32) * 256
+        self.byte_counts = np.zeros(self.width * 256, dtype=np.int64)
+        # The first entry counts the zero scales, which are not used.
+        self.scale_counts = np.zeros(1 << 15, dtype=np.int64)
+
+    def add(self, blocks: np.ndarray, scale: np.ndarray) -> None:
+        size = scale & 0x7FFF
+        self.scale_counts += np.bincount(size, minlength=1 << 15)
+        for begin in range(0, blocks.shape[0], _IQ_COUNT_BLOCKS):
+            end = begin + _IQ_COUNT_BLOCKS
+            rows = blocks[begin:end][size[begin:end] != 0][:, self.layout.unused_all]
+            where = rows.astype(np.int32) + self.offsets
+            self.byte_counts += np.bincount(where.reshape(-1), minlength=self.byte_counts.size)
+
+    @property
+    def normal_blocks(self) -> int:
+        return int(self.scale_counts[1:].sum())
+
+    def limit(self) -> float:
+        """Returns the largest scale that counts as tiny. Scales are ordered by their stored bits, which puts
+        the values that are not numbers above infinity."""
+        n = self.normal_blocks
+        if n == 0:
+            # Every neighbour then has a zero scale, so the limit is never used.
+            return np.inf
+        below = np.cumsum(self.scale_counts[1:])
+        middle = np.searchsorted(below, [(n - 1) // 2 + 1, n // 2 + 1]) + 1
+        return float(np.median(_magnitude(middle))) * ZERO_SCALE_IQ_TINY_SHARE
+
+    def log_p(self) -> np.ndarray | None:
+        """Returns the log of the share of every 4-bit value at every position, or None for a tensor with
+        too few normal blocks."""
+        if self.normal_blocks < ZERO_SCALE_IQ_REF_MIN:
+            return None
+        counts = self.byte_counts.reshape(self.width, 16, 16)
+        # A byte is 16 times its high half plus its low half.
+        values = np.concatenate([counts.sum(axis=1), counts.sum(axis=2)])
+        return np.log((values + 0.5) / (values.sum(axis=1, keepdims=True) + 8.0))
 
 
 class _IqVerdicts:
     """Collects the results of the two IQ tests for the zero-scale blocks with data of one tensor.
 
     A block is unusual when it is isolated or when it lies in a window that is unlike the quantizer's
-    output. The two results become known at different times, so both are kept for every compared block
-    until both are known. Only the first `ZERO_SCALE_IQ_COMPARE_BLOCKS` blocks are compared, so each list
-    of flags has at most that many entries. Isolated blocks after them are only counted.
+    output. The neighbour test judges whole stretches, and a stretch is judged once its end is known. The
+    likeness test judges the blocks in order, one window at a time. The two results are combined per
+    stretch: an isolated stretch adds its whole length, and any other stretch adds its unlike blocks.
+
+    The unlike blocks of an unjudged or isolated stretch must be counted until all its blocks are tested.
+    Only the open stretch and the isolated stretches that still have untested blocks are kept. The likeness
+    test leaves less than one window of blocks untested, so memory does not grow with the tensor.
     """
 
     def __init__(self, entry: dict[str, Any]) -> None:
         self.entry = entry
-        self.isolated = np.zeros(0, dtype=bool)
-        self.unlike = np.zeros(0, dtype=bool)
-        self.isolated_later = 0
         # How many blocks were passed to the likeness test, and how many of them it has decided.
-        self.compared = 0
+        self.fed = 0
         self.tested = 0
+        self.unusual_blocks = 0
+        # Isolated stretches with untested blocks: number of data blocks before their start and before their
+        # end, and their unlike blocks so far.
+        self.start = np.zeros(0, dtype=np.int64)
+        self.stop = np.zeros(0, dtype=np.int64)
+        self.unlike = np.zeros(0, dtype=np.int64)
+        # The stretch that is still open, given by the number of data blocks before it, and its unlike blocks.
+        self.open_start: int | None = None
+        self.open_unlike = 0
         # Whether every stretch of the tensor has been judged.
         self.closed = False
 
-    def add_isolated(self, ordinals: np.ndarray, lengths: np.ndarray) -> None:
-        """Records isolated stretches, given by the number of data blocks before them and their lengths."""
-        if ordinals.size == 0:
-            return
-        total = int(lengths.sum())
-        self.entry["isolated_blocks"] += total
-        stops = np.minimum(ordinals + lengths, ZERO_SCALE_IQ_COMPARE_BLOCKS)
-        inside = stops > ordinals
-        self.isolated_later += total - int(np.sum((stops - ordinals)[inside]))
-        if inside.any():
-            end = int(stops[inside].max())
-            edges = np.zeros(end + 1, dtype=np.int64)
-            np.add.at(edges, ordinals[inside], 1)
-            np.add.at(edges, stops[inside], -1)
-            self.isolated = _grow(self.isolated, end)
-            self.isolated[:end] |= np.cumsum(edges[:end]) > 0
+    def open(self, ordinal: int) -> None:
+        """Notes a stretch that starts at data block `ordinal` and is not judged yet."""
+        self.open_start, self.open_unlike = ordinal, 0
+
+    def judge(self, ordinals: np.ndarray, lengths: np.ndarray, isolated: np.ndarray, first_was_open: bool) -> None:
+        """Takes the verdict of finished stretches. The first of them is the open stretch if `first_was_open`."""
+        self.entry["isolated_blocks"] += int(lengths[isolated].sum())
+        unlike = np.zeros(ordinals.size, dtype=np.int64)
+        if first_was_open:
+            unlike[0] = self.open_unlike
+            self.open_start, self.open_unlike = None, 0
+        self.start = np.concatenate([self.start, ordinals[isolated]])
+        self.stop = np.concatenate([self.stop, (ordinals + lengths)[isolated]])
+        self.unlike = np.concatenate([self.unlike, unlike[isolated]])
+        self._settle()
 
     def add_unlike(self, flags: np.ndarray) -> None:
-        """Records the likeness result of the next compared blocks."""
-        end = self.tested + flags.shape[0]
-        self.unlike = _grow(self.unlike, end)
-        self.unlike[self.tested : end] = flags
-        self.tested = end
-        self.entry["unlike_blocks"] += int(np.sum(flags))
+        """Takes the likeness result of the next tested blocks."""
+        n = flags.shape[0]
+        n_unlike = int(np.sum(flags))
+        self.entry["unlike_blocks"] += n_unlike
+        self.unusual_blocks += n_unlike
+        before = np.r_[0, np.cumsum(flags, dtype=np.int64)]
+        if self.start.size:
+            first = np.clip(self.start - self.tested, 0, n)
+            last = np.clip(self.stop - self.tested, 0, n)
+            self.unlike += before[last] - before[first]
+        if self.open_start is not None:
+            self.open_unlike += n_unlike - int(before[min(max(self.open_start - self.tested, 0), n)])
+        self.tested += n
+        self._settle()
+
+    def _settle(self) -> None:
+        """Adds the isolated stretches whose blocks are all tested. Their unlike blocks are counted already."""
+        done = self.stop <= self.tested
+        if done.any():
+            self.unusual_blocks += int((self.stop - self.start - self.unlike)[done].sum())
+            self.start, self.stop, self.unlike = self.start[~done], self.stop[~done], self.unlike[~done]
 
     def unusual(self) -> int | None:
         """Returns the number of unusual blocks, or None while a result is still missing."""
-        if not self.closed or self.tested < self.compared:
+        if not self.closed or self.tested < self.fed:
             return None
-        n = self.compared
-        both = _grow(self.isolated, n)[:n] | _grow(self.unlike, n)[:n]
-        return int(np.sum(both)) + self.isolated_later
+        return self.unusual_blocks
 
 
 class _IqTensorCheck:
@@ -1003,23 +1068,20 @@ class _IqTensorCheck:
       a zero or tiny scale, or fill whole rows of the tensor. Otherwise its blocks count as isolated,
       if the stretch is at least `ZERO_SCALE_IQ_MIN_ISOLATED` blocks long. Only the stretch that is still
       open at the end of a chunk is kept, as its start, its length and the scale before it.
-    - Likeness. Every compared block gets a score that says how much more its 4-bit values look like
-      random bytes than like the normal blocks of the same tensor, position by position. The blocks
-      and their scores go to `_IqLikenessStream`, which tests them in windows.
+    - Likeness. Every zero-scale block with data gets a score that says how much more its 4-bit values
+      look like random bytes than like the normal blocks of the same tensor, position by position. The
+      blocks and their scores go to `_IqLikenessStream`, which tests them in windows.
 
-    The normal blocks to compare with are every n-th block of the tensor. They are read by
-    `read_reference` before the first zero-scale block with data is scored, so a tensor without such
-    blocks is not read twice. Their positions depend only on the size of the tensor, so the result does
-    not depend on the chunk size. Without enough normal blocks, the plain flatness test is used instead
-    in the types where the quantizer's output is never flat, which `ZeroScaleLayout.flat_without_reference`
-    marks.
+    Both tests need what `_IqReference` has counted over all normal blocks of the tensor, so the tensor
+    is read a second time for them, as `scan_dead_blocks` describes. A tensor with too few normal blocks
+    gets the plain flatness test instead in the types where the quantizer's output is never flat, which
+    `ZeroScaleLayout.flat_without_reference` marks. In the other types, its blocks are reported as not
+    compared.
     """
 
-    def __init__(self, layout: ZeroScaleLayout, row_blocks: int, n_blocks: int, verdicts: _IqVerdicts) -> None:
+    def __init__(self, layout: ZeroScaleLayout, row_blocks: int, verdicts: _IqVerdicts) -> None:
         self.layout = layout
         self.row_blocks = max(1, row_blocks)
-        self.n_blocks = n_blocks
-        self.stride = max(1, n_blocks // ZERO_SCALE_IQ_REF_BLOCKS)
         self.verdicts = verdicts
         self.has_reference = False
         self.limit = np.inf
@@ -1033,35 +1095,21 @@ class _IqTensorCheck:
         self.open_length = 0
         self.open_before = _NO_NEIGHBOUR
 
-    def read_reference(self, reader: _SafeReader, offset: int) -> None:
-        """Reads every n-th block of the tensor that starts at `offset` and keeps those with a scale."""
+    def use_reference(self, reference: _IqReference) -> None:
+        """Takes the counts of all normal blocks. This must happen before the first zero-scale block with data."""
         self.has_reference = True
-        size = self.layout.block_bytes
-        step = self.stride * size
-        per_read = max(1, _IQ_REF_SPAN_BYTES // step) if step <= 4096 else 1
-        positions = np.arange(0, self.n_blocks, self.stride)
-        resume = reader.tell()
-        pieces: list[np.ndarray] = []
-        for at in range(0, positions.size, per_read):
-            first, last = int(positions[at]), int(positions[min(at + per_read, positions.size) - 1])
-            reader.seek(offset + first * size)
-            span = np.frombuffer(reader.read_exact((last - first + 1) * size), dtype=np.uint8)
-            pieces.append(span.reshape(-1, size)[:: self.stride].copy())
-        reader.seek(resume)
-        blocks = np.concatenate(pieces)
-        scale = layout_scale_u16(blocks, self.layout)
-        normal = np.flatnonzero((scale & 0x7FFF) != 0)[: 2 * ZERO_SCALE_IQ_REF_BLOCKS]
-        if normal.size:
-            # Without any normal block, every neighbour with a scale counts as tiny.
-            self.limit = float(np.median(_magnitude(scale[normal]))) * ZERO_SCALE_IQ_TINY_SHARE
-        if normal.size >= ZERO_SCALE_IQ_REF_MIN:
-            ref = _nibbles(blocks[normal][:, self.layout.unused_all])
-            positions_per_block = ref.shape[1]
-            flat = (np.arange(positions_per_block, dtype=np.int64) * 16)[None, :] + ref
-            counts = np.bincount(flat.reshape(-1), minlength=positions_per_block * 16).reshape(-1, 16)
-            self.log_p = np.log((counts + 0.5) / (counts.sum(axis=1, keepdims=True) + 8.0))
+        self.limit = reference.limit()
+        self.log_p = reference.log_p()
 
-    def _judge(self, start: np.ndarray, ordinal: np.ndarray, length: np.ndarray, before: np.ndarray, after: np.ndarray) -> None:
+    def _judge(
+        self,
+        start: np.ndarray,
+        ordinal: np.ndarray,
+        length: np.ndarray,
+        before: np.ndarray,
+        after: np.ndarray,
+        first_was_open: bool,
+    ) -> None:
         """Decides for finished stretches whether they are isolated."""
 
         def tiny(scales: np.ndarray) -> np.ndarray:
@@ -1070,7 +1118,7 @@ class _IqTensorCheck:
         rb = self.row_blocks
         whole_rows = (start % rb == 0) & ((start + length) % rb == 0)
         explained = tiny(before) | tiny(after) | whole_rows | (length < ZERO_SCALE_IQ_MIN_ISOLATED)
-        self.verdicts.add_isolated(ordinal[~explained], length[~explained])
+        self.verdicts.judge(ordinal, length, ~explained, first_was_open)
 
     def _judge_open(self, after: int) -> None:
         if self.open_length:
@@ -1080,6 +1128,7 @@ class _IqTensorCheck:
                 np.array([self.open_length]),
                 np.array([self.open_before], dtype=np.uint16),
                 np.array([after], dtype=np.uint16),
+                True,
             )
             self.open_length = 0
 
@@ -1116,7 +1165,8 @@ class _IqTensorCheck:
         ordinal = self.data_blocks + run_first
         before = np.where(first_idx > 0, scale[np.maximum(first_idx - 1, 0)], before_chunk).astype(np.uint16)
         after = np.where(last_idx < count - 1, scale[np.minimum(last_idx + 1, count - 1)], _NO_NEIGHBOUR).astype(np.uint16)
-        if continues and self.open_length:
+        merged = bool(continues and self.open_length)
+        if merged:
             start[0], ordinal[0], before[0] = self.open_start, self.open_ordinal, self.open_before
             lengths[0] += self.open_length
             self.open_length = 0
@@ -1126,12 +1176,13 @@ class _IqTensorCheck:
             done -= 1
             self.open_start, self.open_ordinal = int(start[-1]), int(ordinal[-1])
             self.open_length, self.open_before = int(lengths[-1]), int(before[-1])
-        self._judge(start[:done], ordinal[:done], lengths[:done], before[:done], after[:done])
+        self._judge(start[:done], ordinal[:done], lengths[:done], before[:done], after[:done], merged and done > 0)
+        if done < lengths.size and not (merged and done == 0):
+            self.verdicts.open(self.open_ordinal)
         self.data_blocks += int(data_idx.size)
 
-        room = ZERO_SCALE_IQ_COMPARE_BLOCKS - self.verdicts.compared
-        if room > 0 and stream is not None:
-            rows = blocks[data_idx[:room]][:, self.layout.unused_all]
+        if stream is not None:
+            rows = blocks[data_idx][:, self.layout.unused_all]
             score, n_values = self._scores(rows)
             fallback = self.log_p is None and self.layout.flat_without_reference
             stream.feed(self.verdicts, rows, score, n_values, np.full(rows.shape[0], fallback))
@@ -1189,7 +1240,7 @@ class _IqLikenessStream:
     def feed(
         self, verdicts: _IqVerdicts, rows: np.ndarray, score: np.ndarray, n_values: np.ndarray, fallback: np.ndarray
     ) -> None:
-        verdicts.compared += rows.shape[0]
+        verdicts.fed += rows.shape[0]
         self.rows = np.concatenate([self.rows, rows])
         self.score = np.concatenate([self.score, score])
         self.n_values = np.concatenate([self.n_values, n_values])
@@ -1540,6 +1591,42 @@ class _ZeroScaleContent:
         return hits
 
 
+def _check_iq_tensor(
+    reader: _SafeReader,
+    te: TensorEntry,
+    layout: ZeroScaleLayout,
+    reference: _IqReference,
+    counted_from: int,
+    per_chunk: int,
+    stream: _IqLikenessStream,
+    verdicts: _IqVerdicts,
+) -> None:
+    """Reads an IQ tensor a second time and runs the two IQ tests on it.
+
+    The chunks before `counted_from` hold no zero-scale data. Their normal blocks are added to `reference`
+    first, so that it holds every normal block of the tensor before the first block is tested.
+    """
+    block_elems = GGML_BLOCK_INFO[te.ggml_type][0]
+    row_blocks = (te.dims[0] // block_elems) if te.dims else 1
+    check = _IqTensorCheck(layout, row_blocks, verdicts)
+    n_blocks = te.byte_size // layout.block_bytes
+    no_data = np.zeros(0, dtype=np.int64)
+    reader.seek(te.abs_offset)
+    for first in range(0, n_blocks, per_chunk):
+        count = min(per_chunk, n_blocks - first)
+        blocks = np.frombuffer(reader.read_exact(count * layout.block_bytes), dtype=np.uint8).reshape(count, -1)
+        scale = layout_scale_u16(blocks, layout)
+        if first < counted_from:
+            reference.add(blocks, scale)
+            check.feed(blocks, first, scale, no_data, None)
+            continue
+        if not check.has_reference:
+            check.use_reference(reference)
+        _, all_zero, only_d = classify_blocks(blocks, layout, scale)
+        check.feed(blocks, first, scale, unused_data_blocks(blocks, layout, all_zero, only_d), stream)
+    check.finish()
+
+
 def scan_dead_blocks(
     reader: _SafeReader,
     tensors: list[TensorEntry],
@@ -1566,7 +1653,10 @@ def scan_dead_blocks(
 
     The types and the bytes that are inspected are listed in `ZERO_SCALE_LAYOUTS`. Every tensor of these
     types is read, unless `max_tensors` limits the number. Each tensor is read in chunks of about
-    `chunk_bytes`, and the result does not depend on the chunk size.
+    `chunk_bytes`, and the result does not depend on the chunk size. An IQ tensor that holds zero-scale
+    blocks with data is read twice. The first time, its normal blocks are counted, starting with the chunk
+    of the first such block. The second time, the blocks before that chunk are counted too, and then the
+    two IQ tests run with the counts of all normal blocks.
     """
     rep = DeadBlockStegoReport()
     flatness: dict[int, _FlatnessStream] = {}
@@ -1594,13 +1684,14 @@ def scan_dead_blocks(
         content = _ZeroScaleContent(layout)
         per_chunk = max(1, chunk_bytes // layout.block_bytes)
         n_blocks = te.byte_size // layout.block_bytes
-        iq_check: _IqTensorCheck | None = None
+        reference: _IqReference | None = None
+        # The first block of the chunk that held the first zero-scale block with data of an IQ tensor.
+        counted_from: int | None = None
         if layout.iq:
             entry["isolated_blocks"] = 0
             entry["unlike_blocks"] = 0
-            block_elems = GGML_BLOCK_INFO[te.ggml_type][0]
-            row_blocks = (te.dims[0] // block_elems) if te.dims else 1
-            iq_check = _IqTensorCheck(layout, row_blocks, n_blocks, _IqVerdicts(entry))
+            entry["uncompared_blocks"] = 0
+            reference = _IqReference(layout)
         reader.seek(te.abs_offset)
         for first in range(0, n_blocks, per_chunk):
             count = min(per_chunk, n_blocks - first)
@@ -1612,16 +1703,13 @@ def scan_dead_blocks(
             entry["zero_scale_blocks"] += int(np.sum(all_zero | only_d))
             entry["neg_zero_scale_blocks"] += int(np.sum(neg_zero))
             entry["zero_scale_data_blocks"] += int(data_idx.size)
-            if iq_check is not None:
-                stream = None
-                if data_idx.size:
-                    if not iq_check.has_reference:
-                        iq_check.read_reference(reader, te.abs_offset)
-                    if te.ggml_type not in likeness:
-                        width = layout.unused_all.stop - layout.unused_all.start
-                        likeness[te.ggml_type] = _IqLikenessStream(width)
-                    stream = likeness[te.ggml_type]
-                iq_check.feed(blocks, first, scale, data_idx, stream)
+            if reference is not None:
+                # The normal blocks are counted only in tensors with zero-scale data. The blocks before the
+                # first such chunk are counted when the tensor is read again.
+                if counted_from is None and data_idx.size:
+                    counted_from = first
+                if counted_from is not None:
+                    reference.add(blocks, scale)
             if data_idx.size == 0:
                 continue
             sub = blocks[data_idx]
@@ -1638,9 +1726,17 @@ def scan_dead_blocks(
                     flatness[te.ggml_type] = _FlatnessStream(values.shape[1])
                 flatness[te.ggml_type].feed(entry, values, rule_breaker)
 
-        if iq_check is not None:
-            iq_check.finish()
-            iq_pending = _settle_iq_verdicts([*iq_pending, iq_check.verdicts], rep)
+        if reference is not None and counted_from is not None:
+            # Let go of the last chunk before the tensor is read again.
+            del blocks
+            if te.ggml_type not in likeness:
+                likeness[te.ggml_type] = _IqLikenessStream(layout.unused_all.stop - layout.unused_all.start)
+            verdicts = _IqVerdicts(entry)
+            _check_iq_tensor(reader, te, layout, reference, counted_from, per_chunk, likeness[te.ggml_type], verdicts)
+            if reference.normal_blocks < ZERO_SCALE_IQ_REF_MIN and not layout.flat_without_reference:
+                entry["uncompared_blocks"] = entry["zero_scale_data_blocks"]
+                rep.uncompared_zero_scale_blocks += entry["zero_scale_data_blocks"]
+            iq_pending = _settle_iq_verdicts([*iq_pending, verdicts], rep)
         entry["content"] = content.labels()
         for label in entry["content"]:
             if label not in rep.content_evidence:
