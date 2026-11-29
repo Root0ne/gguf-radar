@@ -106,6 +106,56 @@ BENIGN_CONDITION_LITERALS = {
     "python",
 }
 
+# Pieces of the patterns below. Every gap has a length limit, so that long input cannot make the
+# search slow.
+#
+# /dev/tcp/HOST/PORT or /dev/udp/HOST/PORT. The host and the port may be shell variables.
+_BASH_NETWORK_PATH = r"/dev/(?:tcp|udp)/[^\s/\"'<>|;&]{1,255}/(?:\w{1,64}|\$\w{1,64}|\$\{\w{1,64}\})"
+# A file name followed by a colon and the name of a stream, such as notes.txt:u.exe or
+# C:\ProgramData:u.exe.
+_STREAM_TARGET = r"[\"']?(?:[a-z]:)?[^\s:\"'<>|&;]{1,260}:[a-z_$][\w$.-]{0,260}"
+# Up to six arguments of a PowerShell command. Each one is a parameter, a parameter with a plain
+# value, a quoted value, or a value that has a digit or a sign such as a dot, a backslash, a colon
+# or a dollar sign before its end, as a path or a variable has. Any other plain word ends the
+# command, so that a sentence that names two commands is not taken for one command. Each argument
+# can be read in only one way, which keeps the search fast.
+_POWERSHELL_ARGS = (
+    r"(?:\s+(?:-\w{1,64}(?:\s+[a-z\d]{1,64}(?![^\s|;]))?"
+    r"|\"[^\"\n]{0,260}\"|'[^'\n]{0,260}'"
+    r"|(?![\"'-])[a-z]{0,260}[.\\/:$%\d_{}()\[\]=*~@#+-][^\s|;]{1,260}(?![^\s|;]))){0,6}?"
+)
+# A PowerShell command that writes to the registry, followed by its arguments up to a registry
+# path, such as HKCU:\Software or Registry::HKEY_CURRENT_USER\Software.
+_POWERSHELL_REGISTRY = r"\b(?:Set|New|Remove|Rename|Copy|Move)-Item(?:Property)?" + _POWERSHELL_ARGS + r"\s+"
+_REGISTRY_DRIVE = r"(?:HK(?:LM|CU|U|CR|CC):|Registry::)"
+
+
+def _reg_command(*subcommands: str) -> str:
+    """Returns a pattern for the reg command with one of the given subcommands.
+
+    cmd removes a caret before a letter, so r^eg a^dd is the same as reg add.
+    """
+
+    def word(w: str) -> str:
+        return r"\^?".join(w)
+
+    return r"(?<![\w^])\^?" + word("reg") + r"(?:\.exe)?\s+\^?(?:" + "|".join(word(w) for w in subcommands) + r")\b"
+
+
+def _persistence_key(stop: str) -> str:
+    """Returns a pattern for a registry path to a key that starts programs or holds policies.
+
+    These are the keys that start a program at logon, attach a debugger to a program or hold
+    policies. The path ends at a character in `stop`. Its parts between backslashes cannot contain a
+    backslash, so the path can be read in only one way, which keeps the search fast.
+    """
+    part = rf"[^{stop}\\]"
+    return (
+        rf"{part}{{0,260}}\\{{1,2}}(?:{part}{{1,260}}\\{{1,2}}){{0,20}}?"
+        r"(?:CurrentVersion\\{1,2}Run(?:Once(?:Ex)?|Services(?:Once)?)?|Winlogon|Image File Execution Options|Policies)\b"
+    )
+
+
 # (pattern, severity, category, score, description_prefix)
 DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     (
@@ -151,8 +201,9 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     (
         # Commands that fetch a file from another host. A template that carries its payload in the
         # GGUF file reads the end of that file. A template without a payload downloads it instead.
-        # Bash opens a network connection for /dev/tcp/HOST/PORT and /dev/udp/HOST/PORT, which is
-        # used both to fetch a file and to hand a shell to another host.
+        # Bash opens a network connection when a command reads from or writes to /dev/tcp/HOST/PORT
+        # or /dev/udp/HOST/PORT. This is used both to fetch a file and to hand a shell to another
+        # host. The host and the port may be shell variables.
         # The gaps are limited in length, so that a long line full of command names cannot make
         # the search slow.
         re.compile(
@@ -162,7 +213,7 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
             r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-o|--output|--remote-name)\b"
             r"|\bwget(?:\.exe)?(?=\s)[^|\n]{0,200}?\s-[a-z]{0,8}O"
             r"|\burl(?:open|retrieve)\s*\("
-            r"|/dev/(?:tcp|udp)/[^\s/\"'<>|;&]{1,255}/\w+)",
+            r"|(?:[<>]&?|&>{1,2})\s*[\"']?" + _BASH_NETWORK_PATH + ")",
             re.I,
         ),
         "CRITICAL",
@@ -171,32 +222,41 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "Command that downloads a file from another host or opens a connection to it in template",
     ),
     (
-        # Writes to an NTFS alternate data stream, the hidden named stream in file.ext:stream, and
-        # removal of the Zone.Identifier stream, which records that a file came from the internet.
-        # A redirection counts only when a space or a digit comes before it and the stream name
-        # starts with a letter, so that HTML tags and references such as main.py:42 do not match.
+        # Writes to an NTFS alternate data stream, the hidden named stream in file.ext:stream. A
+        # redirection counts only after a command that copies a file or prints text, because ">"
+        # followed by a name and a colon is common in CSS, in code and in quoted Markdown. The
+        # commands certutil and expand write to the stream that they are given as an argument.
         re.compile(
-            r"(?:\b(?:Set|Add)-Content\b[^\n|;]{0,200}?\s-Stream\b"
-            r"|(?:^|[\s\d])>{1,2}\s*[\"']?(?:[a-z]:)?[^\s:\"'<>|&;]{0,260}\.\w{1,8}:[a-z_$][\w$.-]*"
-            r"|-Stream\s+[\"']?Zone\.Identifier\b|:Zone\.Identifier\b|\bUnblock-File\b)",
+            r"(?:\b(?:Set-Content|Add-Content|sc|ac)" + _POWERSHELL_ARGS + r"\s+-Stream\b"
+            r"|\b(?:type|more)(?:\.com)?\s+<?\s*[\"']?(?=[^\s<>|&;\"']{0,260}[.\\/%$])[^\s<>|&;\"']{1,260}[\"']?"
+            r"\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\becho(?:\.|(?:\s+[^\s<>|&;]{1,260}){1,3})\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\b(?:findstr(?:\.exe)?|cmd(?:\.exe)?\s+/[ck])(?:\s+[^\s<>|&;]{1,260}){1,6}\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\bcertutil(?:\.exe)?\s+-(?:decode|decodehex|encode)(?:\s+[^\s<>|&;]{1,260}){0,3}?\s+" + _STREAM_TARGET
+            + r"|\bexpand(?:\.exe)?(?:\s+-r)?\s+(?=[^\s<>|&;]{0,260}[.\\/])[^\s<>|&;]{1,260}\s+" + _STREAM_TARGET
+            + ")",
             re.I,
         ),
         "CRITICAL",
         "alternate_data_stream_write",
         75,
-        "Write to an NTFS alternate data stream or removal of the Zone.Identifier stream in template",
+        "Write to an NTFS alternate data stream in template",
     ),
     (
+        # Registry changes that start a program at logon, attach a program to another one or change
+        # policies. Other registry changes are graded lower further below.
         re.compile(
-            r"(?:\breg(?:\.exe)?\s+(?:add|import)\b"
-            r"|\b(?:Set|New)-ItemProperty\b[^\n|;]{0,200}?\b(?:HKLM|HKCU):"
-            r"|\bregedit(?:\.exe)?\s+/s\b)",
+            r"(?:" + _reg_command("add", "copy", "restore", "load") + r"\s+"
+            r"(?:\"" + _persistence_key(r"\"\n") + r"|'" + _persistence_key(r"'\n") + r"|" + _persistence_key(r"\s\"'|&;")
+            + r")|" + _POWERSHELL_REGISTRY + r"(?:\"" + _REGISTRY_DRIVE + _persistence_key(r"\"\n")
+            + r"|'" + _REGISTRY_DRIVE + _persistence_key(r"'\n") + r"|" + _REGISTRY_DRIVE + _persistence_key(r"\s\"'|;")
+            + "))",
             re.I,
         ),
         "CRITICAL",
-        "registry_change",
+        "registry_persistence",
         75,
-        "Command that changes the Windows registry in template",
+        "Registry change that starts a program or changes a policy in template",
     ),
     (
         re.compile(
@@ -228,6 +288,37 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "shell_command_directive",
         55,
         "Shell execution command embedded in template",
+    ),
+    (
+        # A Bash network path without a redirection. Bash opens the connection only in a
+        # redirection, so the path alone may be part of an explanation.
+        re.compile(_BASH_NETWORK_PATH, re.I),
+        "HIGH",
+        "bash_network_path",
+        55,
+        "Bash network path in template",
+    ),
+    (
+        # The Zone.Identifier stream records that a file came from the internet. Removing it, for
+        # example with Unblock-File, keeps Windows from warning before the file runs.
+        re.compile(r"(?:-Stream\s+[\"']?Zone\.Identifier\b|:Zone\.Identifier\b|\bUnblock-File\b)", re.I),
+        "HIGH",
+        "zone_identifier_reference",
+        55,
+        "Reference to the Zone.Identifier stream or to Unblock-File in template",
+    ),
+    (
+        # Other commands that change the registry. Programs and installers change it for many
+        # harmless reasons, and a .reg file does not show which keys it changes.
+        re.compile(
+            r"(?:" + _reg_command("add", "import", "delete", "copy", "restore", "load")
+            + r"|\bregedit(?:\.exe)?\s+/s\b|" + _POWERSHELL_REGISTRY + r"[\"']?" + _REGISTRY_DRIVE + ")",
+            re.I,
+        ),
+        "HIGH",
+        "registry_change",
+        55,
+        "Command that changes the Windows registry in template",
     ),
     (
         re.compile(
@@ -359,6 +450,16 @@ def _scan_text_rules(text: str, findings: list[TemplateFinding], prefix: str = "
     return added_risk
 
 
+def _scan_text_pieces(pieces: list[str], findings: list[TemplateFinding], prefix: str = "") -> int:
+    # The pieces are joined directly, so that a command split into pieces, as in '/dev/' ~ 'tcp/',
+    # is found. They are also joined with line breaks, so that a command at the start of a piece
+    # is found when the piece before it ends with a letter, such as the key 'content'.
+    added_risk = _scan_text_rules("".join(pieces), findings, prefix)
+    if len(pieces) > 1:
+        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix)
+    return added_risk
+
+
 class _GenerationTag(jinja2.ext.Extension):
     """Accepts the `generation` tag that the Transformers library adds to Jinja2.
 
@@ -470,8 +571,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 55
 
-            body_text = "".join(s for child in node.body for s in _collect_strings(child))
-            risk += _scan_text_rules(body_text, findings, prefix="conditional_")
+            body_pieces = [s for child in node.body for s in _collect_strings(child)]
+            risk += _scan_text_pieces(body_pieces, findings, prefix="conditional_")
         else:
             cur_d = depth
 
@@ -481,8 +582,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     _walk(ast, 0)
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
-    full_static = "".join(_collect_strings(ast))
-    risk += _scan_text_rules(full_static, findings)
+    risk += _scan_text_pieces(_collect_strings(ast), findings)
 
     return TemplateForensicReport(
         present=True,
