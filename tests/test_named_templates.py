@@ -13,6 +13,7 @@ from gguf_radar import cli, hf_scanner
 from gguf_radar.cdr import build_test_gguf, sanitize_gguf_file
 from gguf_radar.compare_template import templates_from_gguf_metadata
 from gguf_radar.hf_scanner import (
+    MAX_TEMPLATE_CHARS,
     _templates_from_text,
     gguf_template_texts,
     scan_local_gguf,
@@ -129,7 +130,7 @@ def test_remote_scan_reads_named_templates(tmp_path: Path, monkeypatch: pytest.M
 def test_dict_form_of_chat_template_is_read() -> None:
     text = json.dumps({"chat_template": {"default": SAFE, "tool_use": EVIL, "empty": " "}})
     assert _templates_from_text("tokenizer_config.json", text) == {
-        "chat_template.default": SAFE,
+        "chat_template": SAFE,
         "chat_template.tool_use": EVIL,
     }
 
@@ -137,7 +138,7 @@ def test_dict_form_of_chat_template_is_read() -> None:
 def test_list_form_keeps_items_without_a_name() -> None:
     text = json.dumps({"chat_template": [{"name": "default", "template": SAFE}, {"template": EVIL}, "x"]})
     assert _templates_from_text("tokenizer_config.json", text) == {
-        "chat_template.default": SAFE,
+        "chat_template": SAFE,
         "chat_template.1": EVIL,
     }
 
@@ -244,7 +245,7 @@ def test_the_cap_on_template_size_gives_a_finding(tmp_path: Path, monkeypatch: p
     res = scan_local_gguf(p)
     assert res.verdict == "SUSPICIOUS"
     assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]
-    assert "2 of them were not analyzed" in res.template_findings[0].description
+    assert "1 of them were not analyzed" in res.template_findings[0].description
 
 
 def test_the_default_template_is_analyzed_first_when_a_cap_applies(tmp_path: Path) -> None:
@@ -272,3 +273,95 @@ def test_a_template_file_with_many_named_templates_is_capped_too(tmp_path: Path)
     res = scan_local_template_file(p)
     assert res.verdict == "SUSPICIOUS"
     assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]
+
+
+PADDING = [(f"tokenizer.chat_template.a{i:02d}", STR, SAFE) for i in range(16)]
+TOOL_USE_EVIL = (TOOL_USE, STR, EVIL)
+
+
+def test_tool_use_is_analyzed_after_many_names_that_sort_before_it(tmp_path: Path) -> None:
+    for default in (SAFE, ""):
+        p = build_test_gguf(tmp_path / f"p{len(default)}.gguf", chat_template=default, extra_kvs=[*PADDING, TOOL_USE_EVIL])
+        res = scan_local_gguf(p)
+        assert res.verdict == "MALICIOUS", default
+        assert res.template_key == TOOL_USE
+
+
+def test_tool_use_is_analyzed_after_a_default_that_uses_the_whole_budget(tmp_path: Path) -> None:
+    big = SAFE + " " * hf_scanner.MAX_TEMPLATE_CHARS_TOTAL
+    p = build_test_gguf(tmp_path / "big.gguf", chat_template=big, extra_kvs=[TOOL_USE_EVIL])
+    res = scan_local_gguf(p)
+    assert res.verdict == "MALICIOUS" and res.template_key == TOOL_USE
+
+
+def test_gguf_templates_are_ordered_default_then_tool_use_then_the_rest() -> None:
+    kv = {"tokenizer.chat_template.a": "x", TOOL_USE: "t", DEFAULT: "d", "tokenizer.chat_template.b": "y"}
+    assert list(gguf_template_texts(kv)) == [DEFAULT, TOOL_USE, "tokenizer.chat_template.a", "tokenizer.chat_template.b"]
+
+
+def _scan_cfg(tmp_path: Path, cfg: object):
+    p = tmp_path / "tokenizer_config.json"
+    p.write_text(json.dumps({"chat_template": cfg}), encoding="utf-8")
+    return scan_local_template_file(p)
+
+
+def test_a_default_entry_after_many_names_is_still_analyzed(tmp_path: Path) -> None:
+    pads = [{"name": f"p{i}", "template": SAFE} for i in range(16)]
+    assert _scan_cfg(tmp_path, [*pads, {"name": "default", "template": EVIL}]).verdict == "MALICIOUS"
+    as_dict = {**{f"p{i}": SAFE for i in range(16)}, "default": EVIL}
+    assert _scan_cfg(tmp_path, as_dict).verdict == "MALICIOUS"
+    pads_tool = [*pads, {"name": "tool_use", "template": EVIL}]
+    assert _scan_cfg(tmp_path, pads_tool).verdict == "MALICIOUS"
+
+
+def test_two_entries_with_the_same_name_are_both_analyzed(tmp_path: Path) -> None:
+    for order in ((EVIL, SAFE), (SAFE, EVIL)):
+        entries = [{"name": "default", "template": t} for t in order]
+        res = _scan_cfg(tmp_path, entries)
+        assert res.verdict == "MALICIOUS", order
+    assert set(_templates_from_text("tokenizer_config.json", json.dumps({"chat_template": entries}))) == {
+        "chat_template",
+        "chat_template#1",
+    }
+
+
+def test_a_position_label_does_not_collide_with_a_real_name(tmp_path: Path) -> None:
+    res = _scan_cfg(tmp_path, [{"template": EVIL}, {"name": "0", "template": SAFE}])
+    assert res.verdict == "MALICIOUS"
+
+
+def test_a_named_template_called_default_keeps_the_real_default_in_compare() -> None:
+    kv = {DEFAULT: "A", "tokenizer.chat_template.default": "B"}
+    assert templates_from_gguf_metadata(kv) == {"default": "A", "tokenizer.chat_template.default": "B"}
+
+
+def test_the_part_of_a_template_after_the_limit_is_reported(tmp_path: Path) -> None:
+    long_default = SAFE + " " * MAX_TEMPLATE_CHARS + EVIL
+    p = build_test_gguf(tmp_path / "long.gguf", chat_template=long_default)
+    res = scan_local_gguf(p)
+    assert res.verdict in ("SUSPICIOUS", "MALICIOUS")
+    (finding,) = [f for f in res.template_findings if f.category == "chat_template_too_large"]
+    assert finding.template_key == DEFAULT and "rest was not read" in finding.description
+    import hashlib
+
+    assert res.template_sha256 == hashlib.sha256(long_default.encode()).hexdigest()
+
+
+def test_the_priority_templates_are_cut_at_the_limit_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_CHARS", 100)
+    p = build_test_gguf(tmp_path / "t.gguf", extra_kvs=[(TOOL_USE, STR, SAFE + " " * 200 + EVIL)])
+    res = scan_local_gguf(p)
+    assert res.verdict == "SUSPICIOUS"
+    assert {f.template_key for f in res.template_findings if f.category == "chat_template_too_large"} == {TOOL_USE}
+
+
+def test_a_long_key_is_shortened_in_text_and_complete_in_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    key = "tokenizer.chat_template.x" + "A" * 5000
+    p = build_test_gguf(tmp_path / "k.gguf", extra_kvs=[(key, STR, EVIL)])
+    cli.main(["scan", str(p), "--no-color"])
+    out = capsys.readouterr().out
+    assert key not in out and key[:200] + "..." in out
+    cli.main(["scan", str(p), "--json", "-"])
+    assert json.loads(capsys.readouterr().out)["results"][0]["files"][0]["template_key"] == key

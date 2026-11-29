@@ -12,6 +12,7 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import urllib.error
@@ -217,13 +218,21 @@ def _http_fetch_range(
 CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
 
 
+# llama.cpp reads only the default template and the template named `tool_use`, and it uses
+# `tool_use` as the default when the default is empty. These two templates are always analyzed,
+# whatever the limits below say.
+TOOL_USE_KEY = CHAT_TEMPLATE_KEY + ".tool_use"
+PRIORITY_KEYS = frozenset({CHAT_TEMPLATE_KEY, TOOL_USE_KEY})
+
+
 def gguf_template_texts(kv: dict[str, Any]) -> dict[str, str]:
-    """The chat templates in GGUF metadata, by metadata key. The default template comes first.
+    """The chat templates in GGUF metadata, by metadata key.
 
     `tokenizer.chat_template` is the default template and `tokenizer.chat_template.<name>` is a
     named one. llama.cpp uses a named template when the default is empty, so a payload can live
-    in a key that a scan of the default alone would never read. Templates that are empty or only
-    white space are left out, because they hold nothing to read.
+    in a key that a scan of the default alone would never read. The default template comes
+    first, then `tool_use`, then the other named templates in order of their keys. Templates that
+    are empty or only white space are left out, because they hold nothing to read.
     """
     found = {
         key: value
@@ -232,45 +241,72 @@ def gguf_template_texts(kv: dict[str, Any]) -> dict[str, str]:
         and value.strip()
         and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
     }
-    return dict(sorted(found.items(), key=lambda item: (item[0] != CHAT_TEMPLATE_KEY, item[0])))
+    rank = {CHAT_TEMPLATE_KEY: 0, TOOL_USE_KEY: 1}
+    return dict(sorted(found.items(), key=lambda item: (rank.get(item[0], 2), item[0])))
 
 
 # A crafted file can hold thousands of named templates, and each one costs analysis time.
-# At most this many named templates are analyzed, next to the default one.
+# Besides the two templates in PRIORITY_KEYS, at most this many named templates are analyzed.
 MAX_NAMED_TEMPLATES = 16
-# At most this many characters of templates are analyzed in total. The first template is always
-# analyzed, however long it is.
+# The other templates are analyzed only while they add up to at most this many characters.
 MAX_TEMPLATE_CHARS_TOTAL = 1024 * 1024
+# Of one template, at most this many characters are analyzed, and that includes the two templates
+# in PRIORITY_KEYS. The rest is not read.
+MAX_TEMPLATE_CHARS = 1024 * 1024
 
 
-def audit_templates(res: FileScanResult, templates: dict[str, str]) -> None:
-    """Analyzes every template and stores the result in `res`.
+def audit_templates(
+    res: FileScanResult, templates: dict[str, str], priority: frozenset[str] | set[str] = PRIORITY_KEYS
+) -> None:
+    """Analyzes the templates and stores the result in `res`.
 
-    The findings of all templates are kept, and each one names the key of its template. The
-    risk score, the fingerprint and `template_key` are those of the template with the highest
+    The findings of all analyzed templates are kept, and each one names the key of its template.
+    The risk score, the fingerprint and `template_key` are those of the template with the highest
     risk score. The verdict follows from all findings, so it is the one of the worst template.
 
-    The work is bounded. If the file holds more than `MAX_NAMED_TEMPLATES` named templates or
-    more than `MAX_TEMPLATE_CHARS_TOTAL` characters of templates, the templates beyond the limit
-    are not analyzed, and a medium finding `too_many_chat_templates` says so. It gives the
-    verdict `SUSPICIOUS`, so a file is never reported as `CLEAN` with templates left unread.
+    The work is bounded, and a limit never hides a template silently:
+
+    - The templates in `priority` come first and are always analyzed.
+    - Of the other templates, at most `MAX_NAMED_TEMPLATES` with at most
+      `MAX_TEMPLATE_CHARS_TOTAL` characters in total are analyzed. For the rest, a medium
+      finding `too_many_chat_templates` says how many were not analyzed.
+    - Of one template, at most `MAX_TEMPLATE_CHARS` characters are analyzed. For a longer one,
+      a medium finding `chat_template_too_large` says that the rest was not read.
+
+    Both findings give the verdict `SUSPICIOUS` at least.
     """
+    ordered = [k for k in templates if k in priority] + [k for k in templates if k not in priority]
     findings: list[TemplateFinding] = []
-    worst: tuple[str, TemplateForensicReport] | None = None
+    worst: tuple[str, TemplateForensicReport, str] | None = None
     skipped = 0
     chars = 0
     named = 0
-    for key, text in templates.items():
-        is_named = key != CHAT_TEMPLATE_KEY and key != "chat_template"
-        chars += len(text)
-        named += is_named
-        if worst is not None and (named > MAX_NAMED_TEMPLATES or chars > MAX_TEMPLATE_CHARS_TOTAL):
-            skipped += 1
-            continue
-        rep = analyze_chat_template(text)
+    for key in ordered:
+        text = templates[key]
+        if key not in priority:
+            chars += len(text)
+            named += 1
+            if named > MAX_NAMED_TEMPLATES or chars > MAX_TEMPLATE_CHARS_TOTAL:
+                skipped += 1
+                continue
+        shown = text[:MAX_TEMPLATE_CHARS]
+        rep = analyze_chat_template(shown)
         findings.extend(replace(f, template_key=key) for f in rep.findings)
+        if len(text) > len(shown):
+            findings.append(
+                TemplateFinding(
+                    severity="MEDIUM",
+                    category="chat_template_too_large",
+                    description=(
+                        f"The template has {len(text):,} characters. Only the first {len(shown):,} were "
+                        "analyzed, and the rest was not read"
+                    ),
+                    template_key=key,
+                )
+            )
         if worst is None or rep.risk_score > worst[1].risk_score:
-            worst = (key, rep)
+            digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+            worst = (key, rep, digest)
     if skipped:
         findings.append(
             TemplateFinding(
@@ -278,15 +314,15 @@ def audit_templates(res: FileScanResult, templates: dict[str, str]) -> None:
                 category="too_many_chat_templates",
                 description=(
                     f"The file holds {len(templates)} chat templates. {skipped} of them were not analyzed, "
-                    f"because the limits are {MAX_NAMED_TEMPLATES} named templates and "
-                    f"{MAX_TEMPLATE_CHARS_TOTAL:,} characters in total"
+                    f"because the limits for templates other than the default and tool_use are "
+                    f"{MAX_NAMED_TEMPLATES} templates and {MAX_TEMPLATE_CHARS_TOTAL:,} characters in total"
                 ),
             )
         )
     if worst is not None:
         res.template_key = worst[0]
         res.template_risk_score = worst[1].risk_score
-        res.template_sha256 = worst[1].sha256
+        res.template_sha256 = worst[2]
     res.template_findings = findings
 
 
@@ -527,21 +563,23 @@ def scan_remote_gguf_file(
 TEMPLATE_FILES = ("tokenizer_config.json", "chat_template.jinja", "chat_template.json")
 
 
-def _templates_from_text(name: str, text: str) -> dict[str, str]:
-    """The chat templates held by a template file, by key.
+def _collect_file_templates(name: str, text: str) -> tuple[dict[str, str], set[str]]:
+    """The chat templates held by a template file, by key, and the keys that are always analyzed.
 
     A `.jinja` file is one template. In `tokenizer_config.json` and `chat_template.json`, the
     `chat_template` value is a string, a list of `{"name": ..., "template": ...}` objects or a
-    mapping from names to templates. The default template has the key `chat_template` and a
-    named one has the key `chat_template.<name>`. A list item without a name gets its position
-    as name, so that no template is skipped.
+    mapping from names to templates. The template named `default` has the key `chat_template`
+    and any other name has the key `chat_template.<name>`. A list item without a name gets its
+    position as name. A key that is already taken gets the suffix `#<number>`, so that no
+    template replaces another. The first templates named `default` and `tool_use` are always
+    analyzed.
     """
     if name.endswith(".jinja"):
-        return {"chat_template": text} if text.strip() else {}
+        return ({"chat_template": text} if text.strip() else {}), {"chat_template"}
     cfg = json.loads(text)
     tmpl = cfg.get("chat_template") if isinstance(cfg, dict) else None
     if isinstance(tmpl, str):
-        return {"chat_template": tmpl} if tmpl.strip() else {}
+        return ({"chat_template": tmpl} if tmpl.strip() else {}), {"chat_template"}
     items: list[tuple[str, Any]] = []
     if isinstance(tmpl, dict):
         items = [(str(k), v) for k, v in tmpl.items()]
@@ -551,17 +589,31 @@ def _templates_from_text(name: str, text: str) -> dict[str, str]:
                 label = x.get("name") if isinstance(x.get("name"), str) else str(i)
                 items.append((label, x.get("template")))
     out: dict[str, str] = {}
+    priority: set[str] = set()
     for label, value in items:
-        if isinstance(value, str) and value.strip():
-            out[f"chat_template.{label}"] = value
-    return out
+        if not (isinstance(value, str) and value.strip()):
+            continue
+        base = "chat_template" if label == "default" else f"chat_template.{label}"
+        key, n = base, 1
+        while key in out:
+            key = f"{base}#{n}"
+            n += 1
+        if key == base and base in ("chat_template", "chat_template.tool_use"):
+            priority.add(key)
+        out[key] = value
+    ordered = dict(sorted(out.items(), key=lambda kv: (kv[0] not in priority,)))
+    return ordered, priority
+
+
+def _templates_from_text(name: str, text: str) -> dict[str, str]:
+    return _collect_file_templates(name, text)[0]
 
 
 def _audit_template_text(res: FileScanResult, name: str, text: str) -> FileScanResult | None:
-    templates = _templates_from_text(name, text)
+    templates, priority = _collect_file_templates(name, text)
     if not templates:
         return None
-    audit_templates(res, templates)
+    audit_templates(res, templates, priority)
     return res
 
 

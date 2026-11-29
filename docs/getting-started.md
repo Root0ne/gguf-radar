@@ -47,7 +47,7 @@ A file with a problem lists what was found. In this example, a test file has dat
   [MALICIOUS] demo-model.gguf
       Info: GGUF v3, arch=llama, size=5.79 KB, alignment=32B
       Overlay: +4,093 bytes past expected EOF (entropy=7.96)
-      Chat template findings (risk=100/100, sha256=51be7d2fddd59b27...):
+      Chat template findings (highest risk in tokenizer.chat_template: 100/100, sha256=51be7d2fddd59b27...):
         - [CRITICAL] self_extracting_file_io: Self-extracting binary file-I/O or Deflate decompression API in template: 'IO.File]::OpenRead'
         - [CRITICAL] powershell_dropper_execution: Hidden PowerShell execution or EOF offset seek detected in template: 'Start-Process'
         - [HIGH] shell_command_directive: Shell execution command embedded in template: 'powershell'

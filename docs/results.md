@@ -57,7 +57,8 @@ Each finding has a severity and a category.
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
-| `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. The limits are 16 named templates and 1,048,576 characters in total. The templates beyond the limit were not read. |
+| `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. Besides the default template and `tool_use`, it analyzes at most 16 templates and 1,048,576 characters in total. The other templates were not read. |
+| `chat_template_too_large` | Medium | One template has more than 1,048,576 characters. Only the first 1,048,576 were analyzed, and the rest was not read. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
 
@@ -85,7 +86,7 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `duplicate_keys` | Metadata keys that appear more than once. |
 | `template_findings`, `template_risk_score`, `template_sha256` | The findings of all templates, and the risk score and fingerprint of the template with the highest risk score. |
 | `template_key` | The key of the template with the highest risk score, for example `tokenizer.chat_template.tool_use`. It is empty when the file has no template. In a `tokenizer_config.json` file, the keys are `chat_template` and `chat_template.<name>`. |
-
-Every entry of `template_findings` has a `template_key` next to `severity`, `category`, `description` and `snippet`. It names the template that holds the finding. It is empty for `too_many_chat_templates`, which concerns the file as a whole.
 | `anomalies` | Plain-text notes about anything unusual in the file structure. |
 | `error` | The reason, when the file could not be read. |
+
+Every entry of `template_findings` has a `template_key` next to `severity`, `category`, `description` and `snippet`. It names the template that holds the finding. It is empty for `too_many_chat_templates`, which concerns the file as a whole.

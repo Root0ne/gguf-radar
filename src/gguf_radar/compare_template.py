@@ -163,10 +163,16 @@ def normalize_template(text: str) -> str:
 
 def templates_from_gguf_metadata(kv: dict[str, Any]) -> dict[str, str]:
     """The chat templates in GGUF metadata, by name. The key `tokenizer.chat_template` holds the
-    default template and `tokenizer.chat_template.<name>` holds a named one."""
+    default template and has the name `default`. The key `tokenizer.chat_template.<name>` holds a
+    named template. A named template that is called `default` keeps its full key as name, so it
+    does not replace the real default template."""
     out: dict[str, str] = {}
     for key, value in gguf_template_texts(kv).items():
-        out[DEFAULT_NAME if key == GGUF_TEMPLATE_KEY else key[len(GGUF_TEMPLATE_KEY) + 1:]] = value
+        if key == GGUF_TEMPLATE_KEY:
+            out[DEFAULT_NAME] = value
+        else:
+            name = key[len(GGUF_TEMPLATE_KEY) + 1:]
+            out[key if name == DEFAULT_NAME else name] = value
     return out
 
 

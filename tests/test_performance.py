@@ -8,9 +8,11 @@ import time
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from gguf_radar import hf_scanner
 from gguf_radar.cdr import _pack_kv, _pack_tensor_info, build_test_gguf
-from gguf_radar.hf_scanner import MAX_NAMED_TEMPLATES, MAX_TEMPLATE_CHARS_TOTAL, scan_local_gguf
+from gguf_radar.hf_scanner import MAX_NAMED_TEMPLATES, MAX_TEMPLATE_CHARS, scan_local_gguf
 from gguf_radar.parser import (
     GGUF_DEFAULT_ALIGNMENT,
     GGUF_MAGIC,
@@ -29,14 +31,24 @@ def _timed(path: Path):
     return res, time.perf_counter() - start
 
 
-def test_many_metadata_entries_and_many_named_templates_scan_quickly(tmp_path: Path) -> None:
-    extra = [(f"tokenizer.chat_template.n{i:05d}", STR, SAFE) for i in range(5000)]
+def _unlimited(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hf_scanner, "MAX_NAMED_TEMPLATES", 10**9)
+    monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_CHARS_TOTAL", 10**9)
+
+
+def test_many_metadata_entries_and_many_named_templates_are_cut_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = [(f"tokenizer.chat_template.n{i:05d}", STR, SAFE) for i in range(40000)]
     extra += [(f"custom.entry.{i}", STR, "value") for i in range(20000)]
     path = build_test_gguf(tmp_path / "many.gguf", extra_kvs=extra)
-    res, elapsed = _timed(path)
-    assert elapsed < 5.0
+    res, limited = _timed(path)
     assert res.verdict == "SUSPICIOUS"
     assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]
+    _unlimited(monkeypatch)
+    _, unlimited = _timed(path)
+    assert limited * 2 < unlimited
+    assert limited < 10.0
 
 
 def _write_large_q8_0_file(path: Path, megabytes: int) -> None:
@@ -75,21 +87,39 @@ def test_a_file_with_a_large_tensor_section_scans_quickly(tmp_path: Path) -> Non
     assert elapsed < 10.0
 
 
-def test_one_template_near_the_character_budget_scans_quickly(tmp_path: Path) -> None:
+def test_one_template_at_the_character_limit_scans_quickly(tmp_path: Path) -> None:
     piece = "{% if messages %}{{ messages[0].content }}{% endif %} plain text of a template. "
-    template = piece * (MAX_TEMPLATE_CHARS_TOTAL // len(piece) - 1)
-    assert len(template) < MAX_TEMPLATE_CHARS_TOTAL
+    template = piece * (MAX_TEMPLATE_CHARS // len(piece) - 1)
+    assert len(template) < MAX_TEMPLATE_CHARS
     path = build_test_gguf(tmp_path / "big_template.gguf", chat_template=template)
     res, elapsed = _timed(path)
     assert elapsed < 20.0
     assert res.verdict == "CLEAN"
 
 
-def test_many_large_templates_are_cut_off_by_the_budget_and_scan_quickly(tmp_path: Path) -> None:
+def test_a_template_beyond_the_character_limit_is_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    piece = "{% if messages %}{{ messages[0].content }}{% endif %} plain text of a template. "
+    template = piece * (3 * MAX_TEMPLATE_CHARS // len(piece))
+    path = build_test_gguf(tmp_path / "huge_template.gguf", chat_template=template)
+    res, elapsed = _timed(path)
+    assert res.verdict == "SUSPICIOUS"
+    assert "chat_template_too_large" in {f.category for f in res.template_findings}
+    monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_CHARS", 10**9)
+    _, unlimited = _timed(path)
+    assert elapsed * 1.5 < unlimited
+    assert elapsed < 20.0
+
+
+def test_many_large_named_templates_are_cut_off_by_the_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     piece = "{{ messages[0].content }} plain text. "
-    big = piece * (MAX_TEMPLATE_CHARS_TOTAL // (2 * len(piece)))
+    big = piece * (128 * 1024 // len(piece))
     extra = [(f"tokenizer.chat_template.n{i:02d}", STR, big) for i in range(MAX_NAMED_TEMPLATES)]
     path = build_test_gguf(tmp_path / "capped.gguf", chat_template=big, extra_kvs=extra)
-    res, elapsed = _timed(path)
-    assert elapsed < 20.0
+    monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_CHARS_TOTAL", 2 * len(big))
+    res, limited = _timed(path)
     assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]
+    _unlimited(monkeypatch)
+    _, unlimited = _timed(path)
+    assert limited * 2 < unlimited

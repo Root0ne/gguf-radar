@@ -29,6 +29,14 @@ from .hf_scanner import (
 )
 from .safe_text import escape_control
 
+MAX_KEY_SHOWN = 200
+
+
+def _short_key(key: object) -> str:
+    """An escaped template key for the text output. A crafted file can hold a very long key."""
+    text = _esc(key)
+    return text if len(text) <= MAX_KEY_SHOWN else text[:MAX_KEY_SHOWN] + "..."
+
 
 def _esc(text: object, keep_newline: bool = False) -> str:
     """Text from a model file or a repository, made safe to print."""
@@ -107,13 +115,13 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             "because their tensors have too few blocks with an ordinary scale. Only their neighbours were checked."
         )
     if f.template_findings:
-        worst_key = f" in {_esc(f.template_key)}" if f.template_key else ""
+        worst_key = f" in {_short_key(f.template_key)}" if f.template_key else ""
         print(
             f"      Chat template findings (highest risk{worst_key}: "
             f"{f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):"
         )
         for tf in f.template_findings:
-            where = f" (in {_esc(tf.template_key)})" if tf.template_key else ""
+            where = f" (in {_short_key(tf.template_key)})" if tf.template_key else ""
             print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}{where}")
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
