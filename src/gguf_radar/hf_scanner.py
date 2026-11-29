@@ -29,6 +29,7 @@ from .parser import (
     open_regular_file,
     parse_gguf_file,
     parse_gguf_partial_bytes,
+    read_regular_file,
 )
 from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_template
 
@@ -570,7 +571,45 @@ ADDITIONAL_TEMPLATES_DIR = "additional_chat_templates"
 # These files hold the default template or its path in version 5 of the Transformers library, and
 # `tool_use.jinja` is the template that llama.cpp asks for. They are always read.
 PRIORITY_ADDITIONAL_STEMS = ("default", "file", "tool_use")
+# A `.jinja` file is one template, and only the first MAX_TEMPLATE_CHARS characters of it are analyzed.
 MAX_TEMPLATE_FILE_BYTES = 4 * 1024 * 1024
+# A JSON file is read completely, because the Transformers library reads it without a limit.
+MAX_TEMPLATE_JSON_BYTES = 32 * 1024 * 1024
+
+
+def template_file_limit(name: str) -> int:
+    """How many bytes of a template file are read. A reader asks for one more byte, to see
+    whether the file is longer."""
+    return MAX_TEMPLATE_FILE_BYTES if name.endswith(".jinja") else MAX_TEMPLATE_JSON_BYTES
+
+
+def audit_template_bytes(res: FileScanResult, name: str, raw: bytes, key: str | None = None) -> FileScanResult | None:
+    """Audits the content of a template file, read with `template_file_limit(name) + 1` bytes at most.
+
+    Local and remote scans share this function. A file longer than the limit is never reported as
+    clean. The finding `chat_template_too_large` says that part of it was not read. A `.jinja` file
+    is still analyzed up to the limit. A JSON file cannot be parsed in part, so it is not analyzed,
+    and the finding is all that the result holds. Returns None when the file holds no template.
+    """
+    limit = template_file_limit(name)
+    too_long = len(raw) > limit
+    raw = raw[:limit]
+    res.bytes_inspected = len(raw)
+    found = None
+    if not (too_long and not name.endswith(".jinja")):
+        found = _audit_template_text(res, name, raw.decode("utf-8", errors="replace"), key)
+    if too_long:
+        res.template_findings.append(
+            TemplateFinding(
+                severity="MEDIUM",
+                category="chat_template_too_large",
+                description=f"The file has more than {limit:,} bytes. Only the first {limit:,} were read, "
+                "and the rest was not read",
+                template_key=res.template_key,
+            )
+        )
+        return res
+    return found
 
 
 def additional_template_key(path: str | Path) -> str | None:
@@ -699,31 +738,12 @@ def scan_local_template_file(path: str | Path) -> FileScanResult:
     try:
         f, size = open_regular_file(p)
         with f:
-            raw = f.read(MAX_TEMPLATE_FILE_BYTES + 1)
+            raw = f.read(template_file_limit(p.name) + 1)
         res.file_size = size
-        res.bytes_inspected = min(len(raw), MAX_TEMPLATE_FILE_BYTES)
-        too_long = len(raw) > MAX_TEMPLATE_FILE_BYTES
-        raw = raw[:MAX_TEMPLATE_FILE_BYTES]
-        text = raw.decode("utf-8", errors="replace")
-        if too_long and not p.name.endswith(".jinja"):
-            # A cut JSON file cannot be read, and the part after the cut cannot be checked.
-            res.error = f"The file is longer than {MAX_TEMPLATE_FILE_BYTES:,} bytes, so it was not read completely"
-        elif _audit_template_text(res, p.name, text, additional_template_key(p)) is None:
+        if audit_template_bytes(res, p.name, raw, additional_template_key(p)) is None:
             res.anomalies.append("No chat template in this file")
             res.verdict = "CLEAN"
             return res
-        if too_long and not res.error:
-            res.template_findings.append(
-                TemplateFinding(
-                    severity="MEDIUM",
-                    category="chat_template_too_large",
-                    description=(
-                        f"The file has {size:,} bytes. Only the first {MAX_TEMPLATE_FILE_BYTES:,} were read, "
-                        "and the rest was not read"
-                    ),
-                    template_key=res.template_key,
-                )
-            )
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
@@ -772,12 +792,11 @@ def _scan_remote_template_file(
     cannot be read is an ERROR, never CLEAN: a gated repository answers 401."""
     res = FileScanResult(target=f"{repo_id}/{filename}", source_type="hf_template")
     try:
-        raw = read_repo_file(repo_id, filename, revision, token, timeout)
+        raw = read_repo_file(
+            repo_id, filename, revision, token, timeout, max_bytes=template_file_limit(filename) + 1
+        )
         res.file_size = len(raw)
-        res.bytes_inspected = len(raw)
-        if _audit_template_text(
-            res, filename, raw.decode("utf-8", errors="replace"), additional_template_key(filename)
-        ) is None:
+        if audit_template_bytes(res, filename, raw, additional_template_key(filename)) is None:
             return None
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -904,15 +923,18 @@ def scan_hf_target(
     return out
 
 
+MAX_TARGET_LIST_BYTES = 4 * 1024 * 1024
+
+
 def load_target_list(list_path: str | Path) -> list[str]:
     """Loads scan targets from a text file (one URL, repo ID, or local path per line)."""
     targets: list[str] = []
-    with Path(list_path).open("r", encoding="utf-8") as f:
-        for line in f:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            targets.append(stripped)
+    text = read_regular_file(list_path, MAX_TARGET_LIST_BYTES).decode("utf-8")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        targets.append(stripped)
     return targets
 
 

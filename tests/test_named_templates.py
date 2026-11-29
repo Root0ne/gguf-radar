@@ -509,6 +509,70 @@ def test_a_chat_template_file_in_the_additional_folder_is_scanned_once(tmp_path:
     assert len(hf_scanner.scan_targets([str(tmp_path)])) == 1
 
 
+def _long_jinja() -> bytes:
+    """Exactly 4 MiB of characters with 4 bytes each, which are 1,048,576 characters, and a payload."""
+    big = ("\U0001F600" * (1024 * 1024)).encode()
+    assert len(big) == hf_scanner.MAX_TEMPLATE_FILE_BYTES
+    return big + EVIL.encode()
+
+
+@pytest.mark.parametrize("name", ["chat_template.jinja", "additional_chat_templates/tool_use.jinja"])
+def test_a_remote_jinja_file_longer_than_the_limit_is_not_clean(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    full = _long_jinja()
+
+    def fake(repo, filename, revision="main", token=None, timeout=20, max_bytes=4 * 1024 * 1024):
+        return full[:max_bytes]
+
+    monkeypatch.setattr(hf_scanner, "read_repo_file", fake)
+    res = hf_scanner._scan_remote_template_file("o/r", name)
+    assert res is not None and res.verdict == "SUSPICIOUS"
+    assert "chat_template_too_large" in {f.category for f in res.template_findings}
+
+
+def test_a_local_jinja_file_longer_than_the_limit_is_not_clean(tmp_path: Path) -> None:
+    p = tmp_path / "chat_template.jinja"
+    p.write_bytes(_long_jinja())
+    res = scan_local_template_file(p)
+    assert res.verdict == "SUSPICIOUS"
+    assert "chat_template_too_large" in {f.category for f in res.template_findings}
+
+
+def _big_json(padding: int) -> bytes:
+    return json.dumps({"pad": "x" * padding, "chat_template": EVIL}).encode()
+
+
+def test_a_large_json_template_file_is_read_completely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _big_json(5 * 1024 * 1024)
+    p = tmp_path / "tokenizer_config.json"
+    p.write_bytes(raw)
+    assert scan_local_template_file(p).verdict == "MALICIOUS"
+
+    def fake(repo, filename, revision="main", token=None, timeout=20, max_bytes=0):
+        return raw[:max_bytes]
+
+    monkeypatch.setattr(hf_scanner, "read_repo_file", fake)
+    res = hf_scanner._scan_remote_template_file("o/r", "tokenizer_config.json")
+    assert res is not None and res.verdict == "MALICIOUS"
+
+
+def test_a_json_template_file_over_the_limit_is_suspicious_not_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_JSON_BYTES", 1000)
+    raw = _big_json(2000)
+    p = tmp_path / "tokenizer_config.json"
+    p.write_bytes(raw)
+    res = scan_local_template_file(p)
+    assert res.verdict == "SUSPICIOUS" and res.error is None
+    assert [f.category for f in res.template_findings] == ["chat_template_too_large"]
+
+    monkeypatch.setattr(hf_scanner, "read_repo_file", lambda *a, max_bytes=0, **k: raw[:max_bytes])
+    remote = hf_scanner._scan_remote_template_file("o/r", "tokenizer_config.json")
+    assert remote is not None and remote.verdict == "SUSPICIOUS" and remote.error is None
+
+
 def test_a_template_file_longer_than_the_read_limit_is_reported(tmp_path: Path) -> None:
     p = tmp_path / "chat_template.jinja"
     p.write_text(SAFE + " " * hf_scanner.MAX_TEMPLATE_FILE_BYTES + EVIL, encoding="utf-8")
@@ -553,3 +617,44 @@ def test_a_named_pipe_is_not_read(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="not a regular file"):
         sanitize_gguf_file(gfifo, tmp_path / "out.gguf")
     assert time.perf_counter() - start < 5.0
+
+
+def test_a_target_list_and_a_replacement_template_are_not_read_from_a_pipe(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no mkfifo")
+    fifo = tmp_path / "list.txt"
+    os.mkfifo(fifo)
+    start = time.perf_counter()
+    with pytest.raises(ValueError, match="not a regular file"):
+        hf_scanner.load_target_list(fifo)
+    src = build_test_gguf(tmp_path / "m.gguf")
+    assert cli.main(["sanitize", str(src), "-o", str(tmp_path / "o.gguf"), "--replace-template", str(fifo)]) == 1
+    assert "not a regular file" in capsys.readouterr().err
+    assert cli.main(["scan", str(src), "-l", str(fifo)]) == 1
+    assert time.perf_counter() - start < 5.0
+
+
+def test_bytes_that_a_text_mode_would_change_survive_parse_and_sanitize(tmp_path: Path) -> None:
+    """On Windows, a file opened in text mode changes 0x0d 0x0a and stops at 0x1a."""
+    p = build_test_gguf(tmp_path / "bytes.gguf")
+    rep = parse_gguf_file(p)
+    data = bytearray(p.read_bytes())
+    first = rep.tensors[0]
+    pattern = b"\r\n\x1a\r\n\x1a\x00\r\n"
+    for offset in (2, 40, 200):
+        data[first.abs_offset + offset : first.abs_offset + offset + len(pattern)] = pattern
+    p.write_bytes(bytes(data))
+    out = tmp_path / "out.gguf"
+    sanitize_gguf_file(p, out)
+
+    def tensor_bytes(path: Path) -> list[bytes]:
+        raw = path.read_bytes()
+        return [raw[t.abs_offset : t.abs_offset + t.byte_size] for t in parse_gguf_file(path).tensors]
+
+    assert tensor_bytes(out) == tensor_bytes(p)
+    assert pattern in tensor_bytes(out)[0]
+    assert len(parse_gguf_file(p).tensors) == len(rep.tensors)

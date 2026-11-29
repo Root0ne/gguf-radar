@@ -27,8 +27,10 @@ from .hf_scanner import (
     resolve_hf_token,
     scan_targets,
 )
+from .parser import read_regular_file
 from .safe_text import escape_control
 
+MAX_REPLACEMENT_BYTES = 4 * 1024 * 1024
 MAX_KEY_SHOWN = 200
 
 
@@ -303,7 +305,11 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     replace_tmpl: str | None = None
     if args.replace_template:
-        replace_tmpl = Path(args.replace_template).read_text(encoding="utf-8")
+        try:
+            replace_tmpl = read_regular_file(args.replace_template, MAX_REPLACEMENT_BYTES).decode("utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"Cannot read the replacement template: {_esc(exc)}", file=sys.stderr)
+            return 1
 
     try:
         res = sanitize_gguf_file(

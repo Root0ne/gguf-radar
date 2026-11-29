@@ -29,7 +29,7 @@ from .hf_scanner import (
     read_remote_gguf_metadata,
     read_repo_file,
 )
-from .parser import parse_gguf_file
+from .parser import parse_gguf_file, read_regular_file
 from .safe_text import escape_control  # noqa: F401  (re-exported)
 from .template_ast import analyze_chat_template
 
@@ -302,10 +302,9 @@ def load_base_templates(base: BaseChoice, hub: HubClient) -> tuple[dict[str, str
     Returns the templates and the name of the file that held them."""
     if base.local_path:
         try:
-            # `Path.read_text` has no `newline` argument before Python 3.13.
-            with open(base.local_path, encoding="utf-8", newline="") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError) as exc:
+            # The bytes are decoded as they are, so line ends stay as written.
+            text = read_regular_file(base.local_path, MAX_TEMPLATE_FILE_BYTES).decode("utf-8")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise CompareError(f"Cannot read the base file {base.local_path}: {exc}") from exc
         if not text.strip():
             raise CompareError(f"The base file {base.local_path} is empty.")

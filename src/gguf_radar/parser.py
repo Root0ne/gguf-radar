@@ -1831,7 +1831,9 @@ def open_regular_file(path: str | Path) -> tuple[io.BufferedReader, int]:
     Reading `/dev/zero` never ends, and opening a pipe can wait forever. The file is opened without
     waiting, and the type is checked on the open file, so the file cannot change between the two.
     """
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    # O_BINARY exists on Windows only. Without it, Windows translates line ends and stops at 0x1a.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -1840,6 +1842,17 @@ def open_regular_file(path: str | Path) -> tuple[io.BufferedReader, int]:
     except BaseException:
         os.close(fd)
         raise
+
+
+def read_regular_file(path: str | Path, max_bytes: int) -> bytes:
+    """Reads a whole regular file of at most `max_bytes`. A longer file, a device or a pipe is
+    refused with `ValueError`."""
+    f, _ = open_regular_file(path)
+    with f:
+        data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} is longer than {max_bytes:,} bytes")
+    return data
 
 
 def parse_gguf_file(
