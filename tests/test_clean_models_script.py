@@ -91,8 +91,10 @@ def test_shipped_file_list_is_pinned_and_covers_all_block_types():
     assert all(i.size <= 700_000_000 for i in items)
     assert len({i.sha256 for i in items}) == len(items)
     text = ccm.DEFAULT_FILE_LIST.read_text(encoding="utf-8")
-    for block_type in ("Q8_0", "Q4_0", "Q5_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-        assert block_type in text
+    block_types = ("Q8_0", "Q4_0", "Q5_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+    block_types += ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS")
+    for block_type in block_types:
+        assert block_type in text, block_type
 
 
 def test_shipped_remote_list_is_pinned_to_commits():
