@@ -81,6 +81,8 @@ class FileScanResult:
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
     zero_scale_data_blocks: int = 0
+    # Zero-scale blocks with data in IQ tensors that have too few ordinary blocks to compare them with.
+    zero_scale_uncompared_blocks: int = 0
     dead_block_payloads: int = 0
     zero_scale_content: list[str] = field(default_factory=list)
     zero_scale_tensors: list[dict[str, Any]] = field(default_factory=list)
@@ -284,6 +286,7 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
 
         if rep.dead_block_report is not None:
             res.zero_scale_data_blocks = rep.dead_block_report.zero_scale_data_blocks
+            res.zero_scale_uncompared_blocks = rep.dead_block_report.uncompared_zero_scale_blocks
             res.dead_block_payloads = rep.dead_block_report.nonzero_payload_in_dead_blocks
             res.zero_scale_content = list(rep.dead_block_report.content_evidence)
             res.zero_scale_tensors = list(rep.dead_block_report.suspicious_tensors[:MAX_ZERO_SCALE_TENSORS_REPORTED])

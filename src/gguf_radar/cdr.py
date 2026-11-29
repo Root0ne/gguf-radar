@@ -105,7 +105,8 @@ def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, i
         return raw, 0, 0
     arr = np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, layout.block_bytes)
     neg_zero, all_zero, only_d = classify_blocks(arr, layout)
-    n_dead = int(unused_data_blocks(arr, layout, all_zero, only_d).size)
+    dead = unused_data_blocks(arr, layout, all_zero, only_d)
+    n_dead = int(dead.size)
     n_neg = int(np.sum(neg_zero))
     if n_neg > 0:
         for offset in (layout.d, layout.dmin):
@@ -113,8 +114,10 @@ def canonicalize_tensor_bytes(raw: bytes, ggml_type: int) -> tuple[bytes, int, i
                 scale = arr[:, offset].astype(np.uint16) | (arr[:, offset + 1].astype(np.uint16) << 8)
                 arr[scale == 0x8000, offset : offset + 2] = 0
     if n_dead > 0:
-        arr[np.flatnonzero(all_zero), layout.unused_all] = 0
-        arr[np.flatnonzero(only_d), layout.unused_values] = 0
+        # Only blocks with data are cleared. A block that holds what the quantizer writes for zero weights
+        # stays as it is, so the result does not depend on which other blocks share its chunk.
+        arr[dead[all_zero[dead]], layout.unused_all] = 0
+        arr[dead[only_d[dead]], layout.unused_values] = 0
     return arr.tobytes(), n_dead, n_neg
 
 

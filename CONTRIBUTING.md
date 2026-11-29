@@ -34,7 +34,7 @@ The unit tests use small synthetic files. Both false positives that reached a re
 Run it from the repository root, after `pip install -e .`:
 
 ```bash
-python scripts/check_clean_models.py --cache-dir /path/with/3GB/free
+python scripts/check_clean_models.py --cache-dir /path/with/4GB/free
 ```
 
 The download is about 3.7 GB. A file that is already in the cache directory with the right hash is not downloaded again. `--skip-remote` and `--skip-files` run only one of the two parts. The script prints one line for each target and the findings of every target that is not `CLEAN`. It exits with code 1 if any target is not `CLEAN` or cannot be read.

@@ -14,7 +14,7 @@ The new file is rebuilt from its parts in a standard layout:
 
 - Everything after the last block of weights is dropped.
 - The padding between the metadata and the weights is filled with zeros.
-- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero, including the ordinary leftover bytes that a scan reports only as a note. In the formats with a second scale, a block whose first scale is zero and whose second scale is not loses only its values and keeps its scales.
+- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero, including the ordinary leftover bytes that a scan reports only as a note. In the formats with a second scale, a block whose first scale is zero and whose second scale is not loses only its values and keeps its scales. In `IQ4_NL` and `IQ4_XS`, a block that holds only the pattern that the quantizer writes for weights that are all zero is kept as it is.
 - Scales stored as negative zero are rewritten as ordinary zero in the `Q8_0` and `Q4_K` formats. The other formats keep them, because their quantizers write negative zero themselves.
 - If a metadata key appears twice, only the first copy is kept. Use `--keep-last-duplicate` to keep the last copy instead.
 

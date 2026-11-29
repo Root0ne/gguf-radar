@@ -101,6 +101,11 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             f"      Note: {f.zero_scale_data_blocks:,} zero-scale block(s) hold unused bytes. "
             "This is normal quantizer output and does not affect the verdict."
         )
+    if f.zero_scale_uncompared_blocks > 0:
+        print(
+            f"      Note: {f.zero_scale_uncompared_blocks:,} zero-scale block(s) in IQ tensors could not be compared, "
+            "because their tensors have too few blocks with an ordinary scale. Only their neighbours were checked."
+        )
     if f.template_findings:
         print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
         for tf in f.template_findings:
