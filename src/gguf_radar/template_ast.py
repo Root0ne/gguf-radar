@@ -10,7 +10,9 @@ Performs zero-execution analysis to detect:
 
 from __future__ import annotations
 
+import bisect
 import hashlib
+import itertools
 import re
 from dataclasses import dataclass, field
 
@@ -106,6 +108,56 @@ BENIGN_CONDITION_LITERALS = {
     "python",
 }
 
+# Pieces of the patterns below. Every gap has a length limit, so that long input cannot make the
+# search slow.
+#
+# /dev/tcp/HOST/PORT or /dev/udp/HOST/PORT. The host and the port may be shell variables.
+_BASH_NETWORK_PATH = r"/dev/(?:tcp|udp)/[^\s/\"'<>|;&]{1,255}/(?:\w{1,64}|\$\w{1,64}|\$\{\w{1,64}\})"
+# A file name followed by a colon and the name of a stream, such as notes.txt:u.exe or
+# C:\ProgramData:u.exe.
+_STREAM_TARGET = r"[\"']?(?:[a-z]:)?[^\s:\"'<>|&;]{1,260}:[a-z_$][\w$.-]{0,260}"
+# Up to six arguments of a PowerShell command. Each one is a parameter, a parameter with a plain
+# value, a quoted value, or a value that has a digit or a sign such as a dot, a backslash, a colon
+# or a dollar sign before its end, as a path or a variable has. Any other plain word ends the
+# command, so that a sentence that names two commands is not taken for one command. Each argument
+# can be read in only one way, which keeps the search fast.
+_POWERSHELL_ARGS = (
+    r"(?:\s+(?:-\w{1,64}(?:\s+[a-z\d]{1,64}(?![^\s|;]))?"
+    r"|\"[^\"\n]{0,260}\"|'[^'\n]{0,260}'"
+    r"|(?![\"'-])[a-z]{0,260}[.\\/:$%\d_{}()\[\]=*~@#+-][^\s|;]{1,260}(?![^\s|;]))){0,6}?"
+)
+# A PowerShell command that writes to the registry, followed by its arguments up to a registry
+# path, such as HKCU:\Software or Registry::HKEY_CURRENT_USER\Software.
+_POWERSHELL_REGISTRY = r"\b(?:Set|New|Remove|Rename|Copy|Move)-Item(?:Property)?" + _POWERSHELL_ARGS + r"\s+"
+_REGISTRY_DRIVE = r"(?:HK(?:LM|CU|U|CR|CC):|Registry::)"
+
+
+def _reg_command(*subcommands: str) -> str:
+    """Returns a pattern for the reg command with one of the given subcommands.
+
+    cmd removes a caret before a letter, so r^eg a^dd is the same as reg add.
+    """
+
+    def word(w: str) -> str:
+        return r"\^?".join(w)
+
+    return r"(?<![\w^])\^?" + word("reg") + r"(?:\.exe)?\s+\^?(?:" + "|".join(word(w) for w in subcommands) + r")\b"
+
+
+def _persistence_key(stop: str) -> str:
+    """Returns a pattern for a registry path to a key that starts programs or holds policies.
+
+    These are the keys that start a program at logon, attach a debugger to a program or hold
+    policies. The path ends at a character in `stop`. Its parts between backslashes cannot contain a
+    backslash, so the path can be read in only one way, which keeps the search fast.
+    """
+    part = rf"[^{stop}\\]"
+    return (
+        rf"{part}{{0,260}}\\{{1,2}}(?:{part}{{1,260}}\\{{1,2}}){{0,20}}?"
+        r"(?:CurrentVersion\\{1,2}Run(?:Once(?:Ex)?|Services(?:Once)?)?|Winlogon|Image File Execution Options|Policies)\b"
+    )
+
+
 # (pattern, severity, category, score, description_prefix)
 DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     (
@@ -151,6 +203,9 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
     (
         # Commands that fetch a file from another host. A template that carries its payload in the
         # GGUF file reads the end of that file. A template without a payload downloads it instead.
+        # Bash opens a network connection when a command reads from or writes to /dev/tcp/HOST/PORT
+        # or /dev/udp/HOST/PORT. This is used both to fetch a file and to hand a shell to another
+        # host. The host and the port may be shell variables.
         # The gaps are limited in length, so that a long line full of command names cannot make
         # the search slow.
         re.compile(
@@ -159,13 +214,51 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
             r"|\bcertutil(?:\.exe)?\s+-urlcache\b|\bmshta(?:\.exe)?\s+\S"
             r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-o|--output|--remote-name)\b"
             r"|\bwget(?:\.exe)?(?=\s)[^|\n]{0,200}?\s-[a-z]{0,8}O"
-            r"|\burl(?:open|retrieve)\s*\()",
+            r"|\burl(?:open|retrieve)\s*\("
+            r"|(?:[<>]&?|&>{1,2})\s*[\"']?" + _BASH_NETWORK_PATH + ")",
             re.I,
         ),
         "CRITICAL",
         "remote_payload_download",
         75,
-        "Command that downloads a file from another host in template",
+        "Command that downloads a file from another host or opens a connection to it in template",
+    ),
+    (
+        # Writes to an NTFS alternate data stream, the hidden named stream in file.ext:stream. A
+        # redirection counts only after a command that copies a file or prints text, because ">"
+        # followed by a name and a colon is common in CSS, in code and in quoted Markdown. The
+        # commands certutil and expand write to the stream that they are given as an argument.
+        re.compile(
+            r"(?:\b(?:Set-Content|Add-Content|sc|ac)" + _POWERSHELL_ARGS + r"\s+-Stream\b"
+            r"|\b(?:type|more)(?:\.com)?\s+<?\s*[\"']?(?=[^\s<>|&;\"']{0,260}[.\\/%$])[^\s<>|&;\"']{1,260}[\"']?"
+            r"\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\becho(?:\.|(?:\s+[^\s<>|&;]{1,260}){1,3})\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\b(?:findstr(?:\.exe)?|cmd(?:\.exe)?\s+/[ck])(?:\s+[^\s<>|&;]{1,260}){1,6}\s*>{1,2}\s*" + _STREAM_TARGET
+            + r"|\bcertutil(?:\.exe)?\s+-(?:decode|decodehex|encode)(?:\s+[^\s<>|&;]{1,260}){0,3}?\s+" + _STREAM_TARGET
+            + r"|\bexpand(?:\.exe)?(?:\s+-r)?\s+(?=[^\s<>|&;]{0,260}[.\\/])[^\s<>|&;]{1,260}\s+" + _STREAM_TARGET
+            + ")",
+            re.I,
+        ),
+        "CRITICAL",
+        "alternate_data_stream_write",
+        75,
+        "Write to an NTFS alternate data stream in template",
+    ),
+    (
+        # Registry changes that start a program at logon, attach a program to another one or change
+        # policies. Other registry changes are graded lower further below.
+        re.compile(
+            r"(?:" + _reg_command("add", "copy", "restore", "load") + r"\s+"
+            r"(?:\"" + _persistence_key(r"\"\n") + r"|'" + _persistence_key(r"'\n") + r"|" + _persistence_key(r"\s\"'|&;")
+            + r")|" + _POWERSHELL_REGISTRY + r"(?:\"" + _REGISTRY_DRIVE + _persistence_key(r"\"\n")
+            + r"|'" + _REGISTRY_DRIVE + _persistence_key(r"'\n") + r"|" + _REGISTRY_DRIVE + _persistence_key(r"\s\"'|;")
+            + "))",
+            re.I,
+        ),
+        "CRITICAL",
+        "registry_persistence",
+        75,
+        "Registry change that starts a program or changes a policy in template",
     ),
     (
         re.compile(
@@ -197,6 +290,37 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "shell_command_directive",
         55,
         "Shell execution command embedded in template",
+    ),
+    (
+        # A Bash network path without a redirection. Bash opens the connection only in a
+        # redirection, so the path alone may be part of an explanation.
+        re.compile(_BASH_NETWORK_PATH, re.I),
+        "HIGH",
+        "bash_network_path",
+        55,
+        "Bash network path in template",
+    ),
+    (
+        # The Zone.Identifier stream records that a file came from the internet. Removing it, for
+        # example with Unblock-File, keeps Windows from warning before the file runs.
+        re.compile(r"(?:-Stream\s+[\"']?Zone\.Identifier\b|:Zone\.Identifier\b|\bUnblock-File\b)", re.I),
+        "HIGH",
+        "zone_identifier_reference",
+        55,
+        "Reference to the Zone.Identifier stream or to Unblock-File in template",
+    ),
+    (
+        # Other commands that change the registry. Programs and installers change it for many
+        # harmless reasons, and a .reg file does not show which keys it changes.
+        re.compile(
+            r"(?:" + _reg_command("add", "import", "delete", "copy", "restore", "load")
+            + r"|\bregedit(?:\.exe)?\s+/s\b|" + _POWERSHELL_REGISTRY + r"[\"']?" + _REGISTRY_DRIVE + ")",
+            re.I,
+        ),
+        "HIGH",
+        "registry_change",
+        55,
+        "Command that changes the Windows registry in template",
     ),
     (
         re.compile(
@@ -273,15 +397,42 @@ def _ast_skeleton(node: nodes.Node) -> str:
     return f"{cls_name}[{children_repr}]"
 
 
-def _collect_strings(node: nodes.Node) -> list[str]:
-    out: list[str] = []
-    if isinstance(node, nodes.Const) and isinstance(node.value, str):
-        out.append(node.value)
-    elif isinstance(node, nodes.TemplateData):
-        out.append(node.data)
+def _is_string_node(node: nodes.Node) -> bool:
+    return isinstance(node, nodes.TemplateData) or (isinstance(node, nodes.Const) and isinstance(node.value, str))
+
+
+def _string_of(node: nodes.Node) -> str:
+    return node.data if isinstance(node, nodes.TemplateData) else node.value
+
+
+def _collect_string_nodes(node: nodes.Node) -> list[nodes.Node]:
+    out: list[nodes.Node] = []
+    if _is_string_node(node):
+        out.append(node)
     for child in node.iter_child_nodes():
-        out.extend(_collect_strings(child))
+        out.extend(_collect_string_nodes(child))
     return out
+
+
+def _collect_strings(node: nodes.Node) -> list[str]:
+    return [_string_of(n) for n in _collect_string_nodes(node)]
+
+
+def _adjacent_string_pairs(ast: nodes.Node) -> set[tuple[int, int]]:
+    """Returns the pairs of string nodes that the template always renders directly one after the other.
+
+    These are two strings next to each other in the same output, as in {{ 'a' }}{{ 'b' }} or
+    text{{ 'b' }}, in the same chain of ~, or on the two sides of a + between two strings. Strings
+    that reach the output through a variable, a filter, a loop or a condition are not in a pair,
+    because the check does not run the template and cannot know what lies between them.
+    """
+    pairs: set[tuple[int, int]] = set()
+    for node in ast.find_all((nodes.Output, nodes.Concat, nodes.Add)):
+        children = [node.left, node.right] if isinstance(node, nodes.Add) else node.nodes
+        for left, right in itertools.pairwise(children):
+            if _is_string_node(left) and _is_string_node(right):
+                pairs.add((id(left), id(right)))
+    return pairs
 
 
 def _collect_names_and_attrs(node: nodes.Node) -> tuple[set[str], set[str]]:
@@ -300,13 +451,79 @@ def _collect_names_and_attrs(node: nodes.Node) -> tuple[set[str], set[str]]:
     return names, attrs
 
 
-def _scan_text_rules(text: str, findings: list[TemplateFinding], prefix: str = "") -> int:
+# The level of a finding for a command that is split over several strings of the template. MEDIUM
+# is the lowest level that the check reports, so a medium pattern stays medium.
+_SPLIT_LEVEL = {"CRITICAL": ("HIGH", 55), "HIGH": ("MEDIUM", 25), "MEDIUM": ("MEDIUM", 25)}
+
+# A high finding of the key category is left out when a critical finding of the value category
+# covers the same text, so that one command does not count twice in the risk score.
+_COVERED_BY_CRITICAL = {
+    "registry_change": "registry_persistence",
+    "bash_network_path": "remote_payload_download",
+}
+
+
+def _is_covered(critical_spans: list[dict[str, list[tuple[int, int]]]], category: str, start: int, end: int) -> bool:
+    for spans in critical_spans:
+        found = spans.get(category, [])
+        # The last span that starts at or before `start`.
+        i = bisect.bisect_right(found, (start, float("inf"))) - 1
+        if i >= 0 and found[i][1] >= end:
+            return True
+    return False
+
+
+def _scan_text_rules(
+    text: str,
+    findings: list[TemplateFinding],
+    prefix: str = "",
+    separators: list[int] | None = None,
+    critical_spans: list[dict[str, list[tuple[int, int]]]] | None = None,
+    joined: list[bool] | None = None,
+) -> int:
+    # `separators` holds the positions of line breaks that the caller put between pieces of text,
+    # and `joined` says for each of them whether the template renders the two pieces directly one
+    # after the other. A match with only such line breaks inside it is text that the template never
+    # renders, so it is left out. A match with another line break inside it is a command split over
+    # several strings, and it is reported one level lower. `critical_spans` holds one entry for each
+    # scan of the same pieces. Each entry lists the critical matches of the categories in
+    # _COVERED_BY_CRITICAL in the order of the text. Their positions leave out the separators, so
+    # that they are the same in the text with and without line breaks. The matches of one pattern
+    # in one scan do not overlap, so only the last one that starts at or before a high match can
+    # cover it, and the search for it stays fast.
+    separators = separators or []
+    joined = joined or [False] * len(separators)
+    # The number of line breaks before each position in `separators` that do not join two pieces.
+    split_before = [0, *itertools.accumulate(not j for j in joined)]
+    if critical_spans is None:
+        critical_spans = []
+    spans: dict[str, list[tuple[int, int]]] = {}
+    critical_spans.append(spans)
     added_risk = 0
     seen_keys = {(f.category, f.snippet) for f in findings}
     for pat, severity, category, score, desc in DIRECTIVE_RULES:
         for m in pat.finditer(text):
             matched = m.group(0)
             if category == "hardcoded_url" and any(dom in matched.lower() for dom in BENIGN_URL_DOMAINS):
+                continue
+            start, end = m.start(), m.end()
+            level, points, note = severity, score, ""
+            if separators:
+                # A match may start or end at a separator. One that contains a separator is left
+                # out or reported one level lower.
+                first = bisect.bisect_right(separators, start)
+                last = bisect.bisect_left(separators, end - 1)
+                if first < last:
+                    if split_before[last] == split_before[first]:
+                        continue
+                    level, points = _SPLIT_LEVEL[severity]
+                    note = ". The command is split over several strings of the template"
+                start -= bisect.bisect_left(separators, start)
+                end -= bisect.bisect_left(separators, end)
+            if severity == "CRITICAL" and category in _COVERED_BY_CRITICAL.values():
+                spans.setdefault(category, []).append((start, end))
+            paired = _COVERED_BY_CRITICAL.get(category)
+            if paired and _is_covered(critical_spans, paired, start, end):
                 continue
             full_cat = f"{prefix}{category}" if prefix else category
             key = (full_cat, matched[:120])
@@ -318,13 +535,38 @@ def _scan_text_rules(text: str, findings: list[TemplateFinding], prefix: str = "
             seen_keys.add(key)
             findings.append(
                 TemplateFinding(
-                    severity=severity,
+                    severity=level,
                     category=full_cat,
-                    description=f"{desc}: {matched!r}",
+                    description=f"{desc}{note}: {matched!r}",
                     snippet=matched[:120],
                 )
             )
-            added_risk += score
+            added_risk += points
+    return added_risk
+
+
+def _scan_text_pieces(
+    string_nodes: list[nodes.Node],
+    adjacent: set[tuple[int, int]],
+    findings: list[TemplateFinding],
+    prefix: str = "",
+) -> int:
+    # The pieces are joined directly, so that a command split into pieces, as in '/dev/' ~ 'tcp/',
+    # is found. They are also joined with line breaks, so that a command at the start of a piece
+    # is found when the piece before it ends with a letter, such as the key 'content'.
+    # A match that runs across one of these line breaks is left out when the template renders the
+    # pieces directly one after the other, because the first search already sees the true text.
+    # Otherwise the check cannot know what the template renders between the pieces, and the match
+    # is reported one level lower.
+    pieces = [_string_of(n) for n in string_nodes]
+    critical_spans: list[dict[str, list[tuple[int, int]]]] = []
+    added_risk = _scan_text_rules("".join(pieces), findings, prefix, critical_spans=critical_spans)
+    if len(pieces) > 1:
+        # The positions come from the lengths of the pieces, so a line break inside a piece is
+        # not taken for a separator.
+        separators = [pos - 1 for pos in itertools.accumulate(len(p) + 1 for p in pieces[:-1])]
+        joined = [(id(a), id(b)) in adjacent for a, b in itertools.pairwise(string_nodes)]
+        added_risk += _scan_text_rules("\n".join(pieces), findings, prefix, separators, critical_spans, joined)
     return added_risk
 
 
@@ -406,6 +648,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             )
             risk += 90
 
+    adjacent = _adjacent_string_pairs(ast)
+
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
     n_for = len(list(ast.find_all(nodes.For)))
@@ -439,8 +683,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 55
 
-            body_text = "".join(s for child in node.body for s in _collect_strings(child))
-            risk += _scan_text_rules(body_text, findings, prefix="conditional_")
+            body_nodes = [n for child in node.body for n in _collect_string_nodes(child)]
+            risk += _scan_text_pieces(body_nodes, adjacent, findings, prefix="conditional_")
         else:
             cur_d = depth
 
@@ -450,8 +694,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     _walk(ast, 0)
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
-    full_static = "".join(_collect_strings(ast))
-    risk += _scan_text_rules(full_static, findings)
+    risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
 
     return TemplateForensicReport(
         present=True,

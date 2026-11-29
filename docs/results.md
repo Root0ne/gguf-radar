@@ -42,18 +42,25 @@ Each finding has a severity and a category.
 | `powershell_dropper_execution` | Critical | The template contains commands that start a program or seek to the end of a file. |
 | `agentic_tool_hijack` | Critical | The template contains hidden orders that tell a coding agent to call a tool, such as a shell. |
 | `covert_script_poisoning` | Critical | The template tells the model to add code to its answers or to keep something secret from the user. |
-| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`. |
+| `remote_payload_download` | Critical | The template contains a command that downloads a file from another host, such as `iwr`, `certutil -urlcache` or `curl -o`, or a Bash redirection to or from `/dev/tcp/HOST/PORT` or `/dev/udp/HOST/PORT`, which opens a network connection. |
+| `alternate_data_stream_write` | Critical | The template writes to an NTFS alternate data stream, a hidden part of a Windows file that is named like `notes.txt:stream`. Examples are `type u.exe > notes.txt:u.exe`, `certutil -decode a.b64 notes.txt:p` and `Set-Content -Stream`. |
+| `registry_persistence` | Critical | The template changes a registry key that starts a program at logon, attaches a program to another program or holds policies. These keys lie under `CurrentVersion\Run`, `CurrentVersion\RunOnce`, `CurrentVersion\RunOnceEx`, `CurrentVersion\RunServices`, `CurrentVersion\RunServicesOnce`, `Winlogon`, `Image File Execution Options` or `Policies`. The check counts `reg add`, `reg copy`, `reg restore` and `reg load` with such a key, and a PowerShell command such as `Set-ItemProperty` or `New-Item` on such a key below `HKLM:`, `HKCU:` or `Registry::`. |
 | `pipe_to_interpreter` | Critical | The template pipes text into a shell or a script interpreter, as in `curl ... \| bash` or `irm ... \| iex`. |
 | `ssti_rce` | Critical | The template uses Python features that can escape the template engine in some runtimes. |
 | `ssti_obfuscated` | Critical | The template builds those Python features in a disguised way, for example by joining pieces of text. |
 | `instruction_override` | High | The template contains phrases that try to override earlier instructions. |
 | `shell_command_directive` | High | The template contains a shell command, such as `powershell`, `pwsh`, `curl` or `wget` with an argument. |
+| `bash_network_path` | High | The template contains a Bash network path such as `/dev/tcp/HOST/PORT` without a redirection. Bash opens a connection only when a command reads from or writes to this path, so the path alone can be part of an explanation. |
+| `zone_identifier_reference` | High | The template names the `Zone.Identifier` stream, which marks a file as downloaded from the internet, or `Unblock-File`, which removes this stream. |
+| `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. A change to one of the keys of `registry_persistence` is critical, and it is then reported only as `registry_persistence`. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
+
+A command that is split over several strings of the template is reported one level lower than the table says, and its description says that the command is split. A critical pattern then gives a high finding, and a high pattern gives a medium finding, so the verdict is `SUSPICIOUS` and not `MALICIOUS`. A medium pattern stays medium, because medium is the lowest level. GGUF Radar does not run the template, so it cannot know how the strings are combined when the template uses variables, filters, loops or conditions. A command keeps its full level when it lies inside one string, or when its strings form the command when they are joined directly, as `'reg '` and `'add ...'` do.
 
 ## The JSON report
 
