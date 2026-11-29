@@ -29,6 +29,7 @@ from gguf_radar.parser import (
     DeadBlockStegoReport,
     GGMLQuantType,
     TensorEntry,
+    _IqReference,
     _SafeReader,
     layout_scale_u16,
     scan_dead_blocks,
@@ -440,6 +441,26 @@ def test_the_iq_report_does_not_depend_on_the_chunk_size(kind: str) -> None:
     assert whole.suspicious_tensors[0]["isolated_blocks"] == 4
 
 
+@pytest.mark.parametrize("kind", ["IQ2_XXS", "IQ4_NL"])
+def test_an_isolated_stretch_of_unlike_blocks_over_many_pieces_is_counted_once(kind: str) -> None:
+    # The stretch lies among ordinary blocks and holds random bytes, so it is both isolated and unlike.
+    # With the smaller pieces it spans many of them, and its blocks must not be counted twice.
+    rng = np.random.default_rng(37)
+    blocks = _model_rows(kind, _profile(kind, rng), rng)
+    n = 2 * _window_blocks(kind) + 5
+    a, b = _unused(kind)
+    blocks[1000 : 1000 + n, a:b] = rng.integers(0, 256, size=(n, b - a), dtype=np.uint8)
+    _put_scale(blocks[1000 : 1000 + n], kind, 0)
+    whole = _scan(kind, blocks)
+    entry = whole.suspicious_tensors[0]
+    assert entry["isolated_blocks"] == n and entry["unlike_blocks"] == n
+    assert whole.nonzero_payload_in_dead_blocks == n
+    for chunk in (1, 3, 7, n // 3):
+        pieces = _scan(kind, blocks, chunk_bytes=chunk * _BLOCK_BYTES[kind])
+        assert pieces.nonzero_payload_in_dead_blocks == n, chunk
+        assert pieces.suspicious_tensors == whole.suspicious_tensors, chunk
+
+
 @pytest.mark.parametrize("kind", ["IQ4_NL", "IQ2_XXS"])
 @pytest.mark.parametrize("before", ["like", "unlike"])
 def test_the_reference_holds_every_ordinary_block(kind: str, before: str) -> None:
@@ -533,6 +554,30 @@ def test_a_neighbour_exactly_at_the_limit_is_tiny(kind: str) -> None:
     assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == 0
     _put_scale(blocks[99:100], kind, 0x2C01)
     assert _scan(kind, blocks).suspicious_tensors[0]["isolated_blocks"] == 5
+
+
+@pytest.mark.parametrize("count", [1, 2, 7, 8, 101, 1000])
+@pytest.mark.parametrize("signs", ["positive", "negative", "mixed"])
+def test_the_limit_is_a_sixteenth_of_the_median_scale(count: int, signs: str) -> None:
+    # The median is taken here by sorting the sizes of the scales that are not zero. For an even count it
+    # is the mean of the two middle values. Zero scales of both signs are mixed in and must be left out.
+    kind = "IQ4_NL"
+    rng = np.random.default_rng(38 + count)
+    sizes = np.abs(rng.normal(size=count) * 0.01).astype(np.float16)
+    sizes[sizes == 0] = np.float16(0.01)
+    scale = sizes.view(np.uint16)
+    if signs == "negative":
+        scale = scale | 0x8000
+    elif signs == "mixed":
+        scale = scale | (rng.integers(0, 2, size=count) << 15).astype(np.uint16)
+    scale = rng.permutation(np.concatenate([scale, np.array([0, 0x8000] * (count // 2 + 1), dtype=np.uint16)]))
+    blocks = np.zeros((scale.size, _BLOCK_BYTES[kind]), dtype=np.uint8)
+    _put_scale(blocks, kind, scale)
+    reference = _IqReference(ZERO_SCALE_LAYOUTS[_IQ[kind]])
+    reference.add(blocks, scale)
+    ordered = np.sort(sizes.astype(np.float64))
+    median = (ordered[(count - 1) // 2] + ordered[count // 2]) / 2
+    assert reference.limit() == pytest.approx(median / 16, rel=1e-6)
 
 
 @pytest.mark.parametrize("kind", ["IQ2_XXS", "IQ1_M"])
