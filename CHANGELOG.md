@@ -4,6 +4,19 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Security
+
+- Scanning and `sanitize` cover named chat templates. A GGUF file can hold `tokenizer.chat_template.<name>` next to the default template, and llama.cpp uses a named template when a request needs it or when the default is empty. Before, `scan` read only the default key, so a payload in `tokenizer.chat_template.tool_use` gave `CLEAN`, and `sanitize` left the named keys in the file. Thanks to @agentik-os for the report in #21 and to @shiwng for the fix in #23.
+
+### Changed
+
+- The findings of every chat template are reported, not only those of the riskiest one. Each finding has a new field `template_key` with the key of its template, and the printed findings name it. The result has a new field `template_key` with the key of the template with the highest risk score. The verdict is still the one of the worst finding. No field was renamed or removed.
+- The templates of a GGUF file are collected by one function, `gguf_template_texts`, which `compare-template` uses as well. It keeps a named template called `default` apart from the default template.
+- `scan` reads the object form of `chat_template` in `tokenizer_config.json`, a mapping from names to templates, as it already read the list form. A list item without a name is read too.
+- `sanitize --replace-template` writes the new text under `tokenizer.chat_template`, adds the key if the file had none, and removes all named templates. `--strip-template` removes the default and all named templates. Both options also remove the array `tokenizer.chat_templates`, so it never lists a name without a template. The summary lists the removed keys in the new fields `named_templates_removed` and `template_names_removed`.
+- A scan analyzes the default template, at most 16 named templates and at most 1,048,576 characters of templates in total, so that a file with thousands of template keys cannot make a scan slow. A file beyond these limits gets the finding `too_many_chat_templates` and the verdict `SUSPICIOUS`.
+- `tests/test_performance.py` has scan-time tests for a file with many metadata entries and named templates, a file with a tensor section of 48 MB and a template near the character limit. Their limits are about ten times the time on a development machine.
+
 ## [0.1.4] - 2026-11-29
 
 ### Added

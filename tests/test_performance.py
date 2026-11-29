@@ -1,0 +1,95 @@
+"""Scan-time tests. The bounds are about ten times the time measured on a development machine,
+so that slow CI runners do not make them fail, but a change that makes a scan much slower does."""
+
+from __future__ import annotations
+
+import struct
+import time
+from pathlib import Path
+
+import numpy as np
+
+from gguf_radar.cdr import _pack_kv, _pack_tensor_info, build_test_gguf
+from gguf_radar.hf_scanner import MAX_NAMED_TEMPLATES, MAX_TEMPLATE_CHARS_TOTAL, scan_local_gguf
+from gguf_radar.parser import (
+    GGUF_DEFAULT_ALIGNMENT,
+    GGUF_MAGIC,
+    GGMLQuantType,
+    GGUFValueType,
+    align_offset,
+)
+
+STR = int(GGUFValueType.STRING)
+SAFE = "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}"
+
+
+def _timed(path: Path):
+    start = time.perf_counter()
+    res = scan_local_gguf(path)
+    return res, time.perf_counter() - start
+
+
+def test_many_metadata_entries_and_many_named_templates_scan_quickly(tmp_path: Path) -> None:
+    extra = [(f"tokenizer.chat_template.n{i:05d}", STR, SAFE) for i in range(5000)]
+    extra += [(f"custom.entry.{i}", STR, "value") for i in range(20000)]
+    path = build_test_gguf(tmp_path / "many.gguf", extra_kvs=extra)
+    res, elapsed = _timed(path)
+    assert elapsed < 5.0
+    assert res.verdict == "SUSPICIOUS"
+    assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]
+
+
+def _write_large_q8_0_file(path: Path, megabytes: int) -> None:
+    """A GGUF file with one `Q8_0` tensor of the given size, written block by block."""
+    n_blocks = megabytes * 1024 * 1024 // 34
+    rng = np.random.default_rng(1)
+    kvs = [
+        ("general.architecture", STR, "llama"),
+        ("general.name", STR, "large-fixture"),
+        ("tokenizer.chat_template", STR, SAFE),
+    ]
+    header = bytearray(GGUF_MAGIC)
+    header.extend(struct.pack("<IQQ", 3, 1, len(kvs)))
+    for k, vt, v in kvs:
+        header.extend(_pack_kv(k, vt, v))
+    header.extend(_pack_tensor_info("blk.0.ffn_down.weight", (32, n_blocks), int(GGMLQuantType.Q8_0), 0))
+    header.extend(b"\x00" * (align_offset(len(header), GGUF_DEFAULT_ALIGNMENT) - len(header)))
+    with path.open("wb") as f:
+        f.write(header)
+        step = 100_000
+        for first in range(0, n_blocks, step):
+            count = min(step, n_blocks - first)
+            blocks = np.zeros((count, 34), dtype=np.uint8)
+            scales = rng.uniform(0.01, 0.25, size=count).astype(np.float16)
+            blocks[:, 0:2] = scales.view(np.uint8).reshape(-1, 2)
+            blocks[:, 2:] = rng.integers(-120, 121, size=(count, 32), dtype=np.int8).view(np.uint8)
+            f.write(blocks.tobytes())
+
+
+def test_a_file_with_a_large_tensor_section_scans_quickly(tmp_path: Path) -> None:
+    path = tmp_path / "large.gguf"
+    _write_large_q8_0_file(path, 48)
+    assert path.stat().st_size > 48 * 1024 * 1024
+    res, elapsed = _timed(path)
+    assert res.verdict == "CLEAN"
+    assert elapsed < 10.0
+
+
+def test_one_template_near_the_character_budget_scans_quickly(tmp_path: Path) -> None:
+    piece = "{% if messages %}{{ messages[0].content }}{% endif %} plain text of a template. "
+    template = piece * (MAX_TEMPLATE_CHARS_TOTAL // len(piece) - 1)
+    assert len(template) < MAX_TEMPLATE_CHARS_TOTAL
+    path = build_test_gguf(tmp_path / "big_template.gguf", chat_template=template)
+    res, elapsed = _timed(path)
+    assert elapsed < 20.0
+    assert res.verdict == "CLEAN"
+
+
+def test_many_large_templates_are_cut_off_by_the_budget_and_scan_quickly(tmp_path: Path) -> None:
+    piece = "{{ messages[0].content }} plain text. "
+    big = piece * (MAX_TEMPLATE_CHARS_TOTAL // (2 * len(piece)))
+    extra = [(f"tokenizer.chat_template.n{i:02d}", STR, big) for i in range(MAX_NAMED_TEMPLATES)]
+    path = build_test_gguf(tmp_path / "capped.gguf", chat_template=big, extra_kvs=extra)
+    res, elapsed = _timed(path)
+    assert elapsed < 20.0
+    assert [f.category for f in res.template_findings] == ["too_many_chat_templates"]

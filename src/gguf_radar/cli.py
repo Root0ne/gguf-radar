@@ -107,9 +107,14 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             "because their tensors have too few blocks with an ordinary scale. Only their neighbours were checked."
         )
     if f.template_findings:
-        print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
+        worst_key = f" in {_esc(f.template_key)}" if f.template_key else ""
+        print(
+            f"      Chat template findings (highest risk{worst_key}: "
+            f"{f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):"
+        )
         for tf in f.template_findings:
-            print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}")
+            where = f" (in {_esc(tf.template_key)})" if tf.template_key else ""
+            print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}{where}")
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
             print(f"      Anomaly: {_esc(anom)}")
@@ -322,6 +327,10 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
         print(f"  Chat template action:       {_esc(res.template_action)}")
+        for key in res.named_templates_removed:
+            print(f"  Named template removed:     {_esc(key)}")
+        if res.template_names_removed:
+            print("  Template names removed:     tokenizer.chat_templates")
         print("  Model weights:              unchanged, only unused bytes were cleared")
     return 0
 

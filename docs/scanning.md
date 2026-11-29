@@ -16,7 +16,7 @@ Scan every GGUF file in a folder and in its subfolders:
 gguf-radar scan ./models/
 ```
 
-GGUF Radar also reads the chat template files that Safetensors and PyTorch models keep next to their weights. These files are `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`. You can scan one of them directly, and a folder scan picks them up automatically.
+GGUF Radar also reads the chat template files that Safetensors and PyTorch models keep next to their weights. These files are `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`. You can scan one of them directly, and a folder scan picks them up automatically. A file can hold several templates, and all of them are checked. [How the checks work](how-it-works.md#named-templates) describes this.
 
 ## Models on Hugging Face
 

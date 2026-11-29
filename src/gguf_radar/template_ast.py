@@ -364,6 +364,8 @@ class TemplateFinding:
     category: str
     description: str
     snippet: str = ""
+    # The metadata key or file key of the template that holds the finding. The scanners fill it in.
+    template_key: str = ""
 
 
 @dataclass

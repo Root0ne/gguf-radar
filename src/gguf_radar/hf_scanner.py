@@ -18,7 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +91,8 @@ class FileScanResult:
     anomalies: list[str] = field(default_factory=list)
     template_risk_score: int = 0
     template_sha256: str = ""
+    # The key of the template with the highest risk score. It is empty when the file has no template.
+    template_key: str = ""
     template_findings: list[TemplateFinding] = field(default_factory=list)
     error: str | None = None
 
@@ -215,19 +217,77 @@ def _http_fetch_range(
 CHAT_TEMPLATE_KEY = "tokenizer.chat_template"
 
 
-def worst_template_report(kv: dict[str, Any]) -> TemplateForensicReport:
-    """Analyzes the default chat template and every named one, and keeps the riskiest.
+def gguf_template_texts(kv: dict[str, Any]) -> dict[str, str]:
+    """The chat templates in GGUF metadata, by metadata key. The default template comes first.
 
-    llama.cpp uses `tokenizer.chat_template.<name>` when the default is empty, so a
-    payload can live in a key that scanning only the default would never read.
+    `tokenizer.chat_template` is the default template and `tokenizer.chat_template.<name>` is a
+    named one. llama.cpp uses a named template when the default is empty, so a payload can live
+    in a key that a scan of the default alone would never read. Templates that are empty or only
+    white space are left out, because they hold nothing to read.
     """
-    templates = [
-        value
+    found = {
+        key: value
         for key, value in kv.items()
-        if isinstance(value, str) and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
-    ]
-    reports = [analyze_chat_template(template) for template in templates]
-    return max(reports, key=lambda report: report.risk_score, default=analyze_chat_template(None))
+        if isinstance(value, str)
+        and value.strip()
+        and (key == CHAT_TEMPLATE_KEY or key.startswith(CHAT_TEMPLATE_KEY + "."))
+    }
+    return dict(sorted(found.items(), key=lambda item: (item[0] != CHAT_TEMPLATE_KEY, item[0])))
+
+
+# A crafted file can hold thousands of named templates, and each one costs analysis time.
+# At most this many named templates are analyzed, next to the default one.
+MAX_NAMED_TEMPLATES = 16
+# At most this many characters of templates are analyzed in total. The first template is always
+# analyzed, however long it is.
+MAX_TEMPLATE_CHARS_TOTAL = 1024 * 1024
+
+
+def audit_templates(res: FileScanResult, templates: dict[str, str]) -> None:
+    """Analyzes every template and stores the result in `res`.
+
+    The findings of all templates are kept, and each one names the key of its template. The
+    risk score, the fingerprint and `template_key` are those of the template with the highest
+    risk score. The verdict follows from all findings, so it is the one of the worst template.
+
+    The work is bounded. If the file holds more than `MAX_NAMED_TEMPLATES` named templates or
+    more than `MAX_TEMPLATE_CHARS_TOTAL` characters of templates, the templates beyond the limit
+    are not analyzed, and a medium finding `too_many_chat_templates` says so. It gives the
+    verdict `SUSPICIOUS`, so a file is never reported as `CLEAN` with templates left unread.
+    """
+    findings: list[TemplateFinding] = []
+    worst: tuple[str, TemplateForensicReport] | None = None
+    skipped = 0
+    chars = 0
+    named = 0
+    for key, text in templates.items():
+        is_named = key != CHAT_TEMPLATE_KEY and key != "chat_template"
+        chars += len(text)
+        named += is_named
+        if worst is not None and (named > MAX_NAMED_TEMPLATES or chars > MAX_TEMPLATE_CHARS_TOTAL):
+            skipped += 1
+            continue
+        rep = analyze_chat_template(text)
+        findings.extend(replace(f, template_key=key) for f in rep.findings)
+        if worst is None or rep.risk_score > worst[1].risk_score:
+            worst = (key, rep)
+    if skipped:
+        findings.append(
+            TemplateFinding(
+                severity="MEDIUM",
+                category="too_many_chat_templates",
+                description=(
+                    f"The file holds {len(templates)} chat templates. {skipped} of them were not analyzed, "
+                    f"because the limits are {MAX_NAMED_TEMPLATES} named templates and "
+                    f"{MAX_TEMPLATE_CHARS_TOTAL:,} characters in total"
+                ),
+            )
+        )
+    if worst is not None:
+        res.template_key = worst[0]
+        res.template_risk_score = worst[1].risk_score
+        res.template_sha256 = worst[1].sha256
+    res.template_findings = findings
 
 
 def compute_verdict(res: FileScanResult) -> str:
@@ -310,10 +370,7 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
             res.zero_scale_tensors = list(rep.dead_block_report.suspicious_tensors[:MAX_ZERO_SCALE_TENSORS_REPORTED])
             res.neg_zero_scales = rep.dead_block_report.neg_zero_scale_blocks
 
-        t_rep = worst_template_report(kv)
-        res.template_risk_score = t_rep.risk_score
-        res.template_sha256 = t_rep.sha256
-        res.template_findings = list(t_rep.findings)
+        audit_templates(res, gguf_template_texts(kv))
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
@@ -425,10 +482,7 @@ def scan_remote_gguf_file(
                     )
 
         # Audit every embedded tokenizer.chat_template, named ones included
-        t_rep = worst_template_report(kv)
-        res.template_risk_score = t_rep.risk_score
-        res.template_sha256 = t_rep.sha256
-        res.template_findings = list(t_rep.findings)
+        audit_templates(res, gguf_template_texts(kv))
 
         # Inspect trailing bytes STRICTLY past `expected_eof_offset` (head + tail!)
         if total_sz is not None and rep.expected_eof_offset > 0 and total_sz > rep.expected_eof_offset:
@@ -473,26 +527,41 @@ def scan_remote_gguf_file(
 TEMPLATE_FILES = ("tokenizer_config.json", "chat_template.jinja", "chat_template.json")
 
 
-def _template_from_text(name: str, text: str) -> str | None:
-    """The chat template held by a template file: the whole `.jinja` file, or
-    the `chat_template` key of `tokenizer_config.json` / `chat_template.json`."""
+def _templates_from_text(name: str, text: str) -> dict[str, str]:
+    """The chat templates held by a template file, by key.
+
+    A `.jinja` file is one template. In `tokenizer_config.json` and `chat_template.json`, the
+    `chat_template` value is a string, a list of `{"name": ..., "template": ...}` objects or a
+    mapping from names to templates. The default template has the key `chat_template` and a
+    named one has the key `chat_template.<name>`. A list item without a name gets its position
+    as name, so that no template is skipped.
+    """
     if name.endswith(".jinja"):
-        return text if text.strip() else None
+        return {"chat_template": text} if text.strip() else {}
     cfg = json.loads(text)
     tmpl = cfg.get("chat_template") if isinstance(cfg, dict) else None
-    if isinstance(tmpl, list):
-        tmpl = "\n".join(str(x.get("template", "")) for x in tmpl if isinstance(x, dict))
-    return tmpl if isinstance(tmpl, str) and tmpl.strip() else None
+    if isinstance(tmpl, str):
+        return {"chat_template": tmpl} if tmpl.strip() else {}
+    items: list[tuple[str, Any]] = []
+    if isinstance(tmpl, dict):
+        items = [(str(k), v) for k, v in tmpl.items()]
+    elif isinstance(tmpl, list):
+        for i, x in enumerate(tmpl):
+            if isinstance(x, dict):
+                label = x.get("name") if isinstance(x.get("name"), str) else str(i)
+                items.append((label, x.get("template")))
+    out: dict[str, str] = {}
+    for label, value in items:
+        if isinstance(value, str) and value.strip():
+            out[f"chat_template.{label}"] = value
+    return out
 
 
 def _audit_template_text(res: FileScanResult, name: str, text: str) -> FileScanResult | None:
-    tmpl = _template_from_text(name, text)
-    if tmpl is None:
+    templates = _templates_from_text(name, text)
+    if not templates:
         return None
-    t_rep = analyze_chat_template(tmpl)
-    res.template_risk_score = t_rep.risk_score
-    res.template_sha256 = t_rep.sha256
-    res.template_findings = list(t_rep.findings)
+    audit_templates(res, templates)
     return res
 
 

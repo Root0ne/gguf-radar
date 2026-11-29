@@ -19,6 +19,14 @@ GGUF Radar never runs the template. It parses the template into a syntax tree, w
 
 Safetensors and PyTorch models keep the same kind of template in a separate file, so GGUF Radar checks those files too.
 
+### Named templates
+
+A GGUF file can hold more than one chat template. The key `tokenizer.chat_template` holds the default template, and `tokenizer.chat_template.<name>` holds a named one, such as `tokenizer.chat_template.tool_use`. llama.cpp asks for the `tool_use` template when a request contains tools, and it uses that template as the default when the default template is empty. A payload in a named template therefore reaches the model, so GGUF Radar analyzes every template in the file. In `tokenizer_config.json`, the `chat_template` value can also be a list of named templates or a mapping from names to templates, and these are read in the same way.
+
+The findings of all templates are reported, and each finding names the key of its template. The verdict follows from all findings, so it is the verdict of the worst template. The risk score, the fingerprint and `template_key` in the JSON report are those of the template with the highest risk score.
+
+A crafted file can hold thousands of named templates, and the analysis takes time for each one. GGUF Radar therefore analyzes the default template, at most 16 named templates and at most 1,048,576 characters of templates in total. The first template is always analyzed. If a file holds more, the templates beyond the limit are not analyzed, and the finding `too_many_chat_templates` gives the verdict `SUSPICIOUS`. Real models hold a few templates of a few thousand characters each, so the limits are far above normal use.
+
 ## Data after the last tensor
 
 The tensor table tells GGUF Radar where the last tensor ends. The file should end there. When it does not, the extra bytes are reported together with how random they look and whether they start with a known file signature, such as a Windows program or a ZIP archive.

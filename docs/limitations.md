@@ -37,6 +37,8 @@ The pattern that counts as an empty block follows llama.cpp's quantizers. Anothe
 
 **Evenly spread small weights can look like encrypted data.** If a model has a region of very small weights that are spread evenly between a lowest and a highest value, the bytes left under its zero scales are flat, and GGUF Radar reports them as `SUSPICIOUS` in every format where the flatness test is used. In a test model with nine kinds of small weights, two evenly spread regions were reported in `Q4_K` and one in `Q8_0`. In `Q3_K` and `Q6_K` the same regions came close to the limit without crossing it. Small weights that follow a bell shape, that are mostly zero or that all have the same sign are not affected. If this is the only finding in a model that you built yourself, the file is fine.
 
-**Rebuilding does not repair a harmful template.** The `sanitize` command removes hidden data, but it keeps the chat template unless you replace or remove it.
+**Rebuilding does not repair a harmful template.** The `sanitize` command removes hidden data, but it keeps the chat templates unless you replace or remove them.
+
+**A file with very many chat templates is not analyzed completely.** GGUF Radar analyzes the default template, at most 16 named templates and at most 1,048,576 characters of templates in total, so that a crafted file cannot make a scan slow. A file beyond these limits gets the finding `too_many_chat_templates` and the verdict `SUSPICIOUS`. The templates beyond the limit are not read, so read them yourself before you trust the file. No known model comes near these limits.
 
 **A clean result is not a guarantee.** It means that none of the checks found anything. Download models from publishers you trust, and keep scanning them, because files in a repository can change after you first check them.

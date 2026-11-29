@@ -23,6 +23,7 @@ from .hf_scanner import (
     HF_API_BASE,
     ParsedHFTarget,
     _http_get_json,
+    gguf_template_texts,
     list_repo_files,
     parse_hf_target,
     read_remote_gguf_metadata,
@@ -161,17 +162,12 @@ def normalize_template(text: str) -> str:
 
 
 def templates_from_gguf_metadata(kv: dict[str, Any]) -> dict[str, str]:
-    """The chat templates in GGUF metadata. The key `tokenizer.chat_template` holds the
+    """The chat templates in GGUF metadata, by name. The key `tokenizer.chat_template` holds the
     default template and `tokenizer.chat_template.<name>` holds a named one."""
     out: dict[str, str] = {}
-    for key, value in kv.items():
-        if not isinstance(value, str):
-            continue
-        if key == GGUF_TEMPLATE_KEY:
-            out[DEFAULT_NAME] = value
-        elif key.startswith(GGUF_TEMPLATE_KEY + "."):
-            out[key[len(GGUF_TEMPLATE_KEY) + 1:]] = value
-    return {k: v for k, v in out.items() if v.strip()}
+    for key, value in gguf_template_texts(kv).items():
+        out[DEFAULT_NAME if key == GGUF_TEMPLATE_KEY else key[len(GGUF_TEMPLATE_KEY) + 1:]] = value
+    return out
 
 
 def templates_from_config_text(name: str, text: str) -> dict[str, str]:
