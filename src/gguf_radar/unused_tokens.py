@@ -52,6 +52,8 @@ def unused_token_conflicts(
     for i in unused_token_ids(token_types):
         if i < len(tokens):
             unused.setdefault(tokens[i], i)
+    if not unused:
+        return []
     found: dict[int, str] = {}
     for text, i in unused.items():
         if len(text) == 1:
@@ -78,6 +80,8 @@ def tokenizer_conflict(rep: GGUFForensicReport) -> str | None:
     if rep.get_kv_dict_last_wins().get(TOKENIZER_MODEL_KEY) != BPE_TOKENIZER_MODEL:
         return None
     if not isinstance(tokens, list) or not isinstance(types, list) or not isinstance(merges, list):
+        return None
+    if UNUSED_TOKEN_TYPE not in types:
         return None
     conflicts = unused_token_conflicts(tokens, types, merges)
     if not conflicts:

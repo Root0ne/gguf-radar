@@ -166,8 +166,6 @@ def test_a_template_file_of_the_size_limit_with_small_objects_is_read(tmp_path: 
 
 
 def test_a_large_vocabulary_with_unused_tokens_scans_quickly(tmp_path: Path) -> None:
-    # 300,000 tokens and merges with 1,000 tokens of type UNUSED. The check of the tokenizer reads each
-    # merge once. The scan took 1.0 s on a development machine, 0.07 s more than without the check.
     n = 300_000
     tokens = [f"t{i}" for i in range(n - 1000)] + [f"<placeholder_{i}>" for i in range(n - 1000, n)]
     types = [1] * (n - 1000) + [5] * 1000
