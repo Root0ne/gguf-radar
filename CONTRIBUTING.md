@@ -58,9 +58,9 @@ The maintainer makes a release in these steps.
 1. Set the new version in `pyproject.toml`, `src/gguf_radar/__init__.py`, the `USER_AGENT` in `src/gguf_radar/hf_scanner.py`, `CITATION.cff` and the pinned install examples in `docs/`, and move the "Unreleased" entries of `CHANGELOG.md` under the new version, in a pull request to `dev`.
 2. Run the `Clean models` workflow on `dev` and wait for it to pass.
 3. Open a pull request from `dev` to `main` and merge it with a merge commit. If `main` carries a revert of a change that is on `dev`, that revert must be reverted on the release branch before `dev` is merged, or the change will be missing from the release.
-4. Tag the merge commit as `v` followed by the version and push the tag.
+4. The `Tag release` workflow sees the new version on `main`, tags the merge commit as `v` followed by the version and starts the `Release` workflow. If it does not run, tag the merge commit by hand and push the tag.
 
-The `Release` workflow then checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. After the maintainer approves the `pypi` environment, it uploads the same packages to PyPI with trusted publishing, so no API token is stored anywhere. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
+The `Release` workflow checks that the tag is on `main` and matches the version, runs the tests, builds the packages, attests them and attaches them to a GitHub release together with their SHA-256 hashes. After the maintainer approves the `pypi` environment, it uploads the same packages to PyPI with trusted publishing, so no API token is stored anywhere. You can check a downloaded package with `gh attestation verify <file> --repo Root0ne/gguf-radar`.
 
 The actions in the workflows are pinned to commit hashes. Dependabot proposes their updates.
 

@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+
+- The release tag is created by a workflow. When `main` receives a new version, the `Tag release` workflow tags the merge commit and starts the `Release` workflow. The upload to PyPI still waits for the maintainer's approval.
+
 ## [0.1.5] - 2026-11-30
 
 ### Security
