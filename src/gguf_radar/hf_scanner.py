@@ -36,7 +36,7 @@ from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.1.4"
+USER_AGENT = "gguf-radar/0.1.5"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
