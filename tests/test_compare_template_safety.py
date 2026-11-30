@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sys
 import urllib.error
 from pathlib import Path
 
@@ -242,6 +243,7 @@ def test_control_characters_are_escaped() -> None:
     assert escape_control("plain text é") == "plain text é"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not allow control characters in file names")
 def test_command_output_has_no_raw_control_characters(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

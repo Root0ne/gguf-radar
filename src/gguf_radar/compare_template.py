@@ -23,12 +23,13 @@ from .hf_scanner import (
     HF_API_BASE,
     ParsedHFTarget,
     _http_get_json,
+    gguf_template_texts,
     list_repo_files,
     parse_hf_target,
     read_remote_gguf_metadata,
     read_repo_file,
 )
-from .parser import parse_gguf_file
+from .parser import parse_gguf_file, read_regular_file
 from .safe_text import escape_control  # noqa: F401  (re-exported)
 from .template_ast import analyze_chat_template
 
@@ -161,17 +162,18 @@ def normalize_template(text: str) -> str:
 
 
 def templates_from_gguf_metadata(kv: dict[str, Any]) -> dict[str, str]:
-    """The chat templates in GGUF metadata. The key `tokenizer.chat_template` holds the
-    default template and `tokenizer.chat_template.<name>` holds a named one."""
+    """The chat templates in GGUF metadata, by name. The key `tokenizer.chat_template` holds the
+    default template and has the name `default`. The key `tokenizer.chat_template.<name>` holds a
+    named template. A named template that is called `default` keeps its full key as name, so it
+    does not replace the real default template."""
     out: dict[str, str] = {}
-    for key, value in kv.items():
-        if not isinstance(value, str):
-            continue
+    for key, value in gguf_template_texts(kv).items():
         if key == GGUF_TEMPLATE_KEY:
             out[DEFAULT_NAME] = value
-        elif key.startswith(GGUF_TEMPLATE_KEY + "."):
-            out[key[len(GGUF_TEMPLATE_KEY) + 1:]] = value
-    return {k: v for k, v in out.items() if v.strip()}
+        else:
+            name = key[len(GGUF_TEMPLATE_KEY) + 1:]
+            out[key if name == DEFAULT_NAME else name] = value
+    return out
 
 
 def templates_from_config_text(name: str, text: str) -> dict[str, str]:
@@ -300,10 +302,9 @@ def load_base_templates(base: BaseChoice, hub: HubClient) -> tuple[dict[str, str
     Returns the templates and the name of the file that held them."""
     if base.local_path:
         try:
-            # `Path.read_text` has no `newline` argument before Python 3.13.
-            with open(base.local_path, encoding="utf-8", newline="") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError) as exc:
+            # The bytes are decoded as they are, so line ends stay as written.
+            text = read_regular_file(base.local_path, MAX_TEMPLATE_FILE_BYTES).decode("utf-8")
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise CompareError(f"Cannot read the base file {base.local_path}: {exc}") from exc
         if not text.strip():
             raise CompareError(f"The base file {base.local_path} is empty.")
@@ -344,7 +345,9 @@ def _finding_dicts(template: str) -> list[dict[str, str]]:
 
 
 def _finding_key(f: dict[str, str]) -> tuple[str, str, str]:
-    return f["severity"], f["category"], f["description"]
+    # Only these three fields identify a finding. Fields that later versions add, such as
+    # trigger_literals or absent_literals, do not make two findings differ.
+    return f.get("severity", ""), f.get("category", ""), f.get("description", "")
 
 
 def compare_templates(base: dict[str, str], target: dict[str, str]) -> list[TemplateComparison]:

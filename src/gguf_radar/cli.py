@@ -27,7 +27,30 @@ from .hf_scanner import (
     resolve_hf_token,
     scan_targets,
 )
+from .parser import read_regular_file
 from .safe_text import escape_control
+
+MAX_REPLACEMENT_BYTES = 4 * 1024 * 1024
+MAX_KEY_SHOWN = 200
+
+
+def _short_key(key: object) -> str:
+    """An escaped template key for the text output. A crafted file can hold a very long key."""
+    text = _esc(key)
+    return text if len(text) <= MAX_KEY_SHOWN else text[:MAX_KEY_SHOWN] + "..."
+
+
+def _print_branch_details(tf: object) -> None:
+    """Prints the strings and the fixed text of a branch that tests the content of a message."""
+    triggers = getattr(tf, "trigger_literals", [])
+    absent = getattr(tf, "absent_literals", [])
+    text = getattr(tf, "branch_text", "")
+    if not (triggers or absent or text):
+        return
+    print(f"            trigger literals: {_esc(triggers)}")
+    if absent:
+        print(f"            required to be absent for this branch: {_esc(absent)}")
+    print(f"            text written in the branch: {_esc(repr(text)) if text else '(none)'}")
 
 
 def _esc(text: object, keep_newline: bool = False) -> str:
@@ -107,9 +130,15 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             "because their tensors have too few blocks with an ordinary scale. Only their neighbours were checked."
         )
     if f.template_findings:
-        print(f"      Chat template findings (risk={f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):")
+        worst_key = f" in {_short_key(f.template_key)}" if f.template_key else ""
+        print(
+            f"      Chat template findings (highest risk{worst_key}: "
+            f"{f.template_risk_score}/100, sha256={f.template_sha256[:16]}...):"
+        )
         for tf in f.template_findings:
-            print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}")
+            where = f" (in {_short_key(tf.template_key)})" if tf.template_key else ""
+            print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}{where}")
+            _print_branch_details(tf)
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
             print(f"      Anomaly: {_esc(anom)}")
@@ -290,7 +319,11 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     replace_tmpl: str | None = None
     if args.replace_template:
-        replace_tmpl = Path(args.replace_template).read_text(encoding="utf-8")
+        try:
+            replace_tmpl = read_regular_file(args.replace_template, MAX_REPLACEMENT_BYTES).decode("utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"Cannot read the replacement template: {_esc(exc)}", file=sys.stderr)
+            return 1
 
     try:
         res = sanitize_gguf_file(
@@ -322,6 +355,10 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
         print(f"  0x8000 scales normalized:   {res.neg_zero_scales_normalized}")
         print(f"  Duplicate keys removed:     {res.duplicate_keys_removed}")
         print(f"  Chat template action:       {_esc(res.template_action)}")
+        for key in res.named_templates_removed:
+            print(f"  Named template removed:     {_esc(key)}")
+        if res.template_names_removed:
+            print("  Template names removed:     tokenizer.chat_templates")
         print("  Model weights:              unchanged, only unused bytes were cleared")
     return 0
 

@@ -2,3 +2,4 @@
 include tests/reference_dequant.py
 include scripts/check_clean_models.py scripts/clean_models_files.txt scripts/clean_models_remote.txt
 global-exclude __pycache__ *.py[cod]
+recursive-include tests/data *

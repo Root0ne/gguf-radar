@@ -14,12 +14,15 @@ import bisect
 import hashlib
 import itertools
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import jinja2
 import jinja2.ext
 from jinja2 import nodes
 from jinja2.parser import Parser
+
+from .known_templates import match_known_template
+from .safe_text import escape_control
 
 SSTI_CRITICAL_ATTRS = {
     "__class__",
@@ -364,6 +367,15 @@ class TemplateFinding:
     category: str
     description: str
     snippet: str = ""
+    # The metadata key or file key of the template that holds the finding. The scanners fill it in.
+    template_key: str = ""
+    # For a branch that tests the content of a message: the strings that the test looks for, the
+    # strings that it requires to be absent, and the fixed text in the branch itself, escaped and cut.
+    trigger_literals: list[str] = field(default_factory=list)
+    absent_literals: list[str] = field(default_factory=list)
+    branch_text: str = ""
+    # For a known community template: its name and source.
+    known_template: str = ""
 
 
 @dataclass
@@ -570,6 +582,100 @@ def _scan_text_pieces(
     return added_risk
 
 
+# Limits on what a finding of a branch on message content lists.
+_MAX_LISTED_LITERALS = 16
+_MAX_BRANCH_TEXT = 200
+
+
+def _absent_literals(test: nodes.Node) -> set[str]:
+    """Returns the strings that a test only requires to be absent.
+
+    The polarity of each string is followed through `not`, `not in`, `!=`, `and` and `or`, so
+    `not ('x' in c)`, `not ('x' not in c)` and the De Morgan forms are read correctly. A string
+    whose polarity cannot be told, for example inside a filter or a method call other than
+    startswith and endswith, counts as required. A string that occurs both as required and as
+    absent counts as required. Each node of the test is visited once.
+    """
+    polarity: dict[str, int] = {}
+    stack: list[tuple[nodes.Node, int]] = [(test, 1)]
+    while stack:
+        n, pol = stack.pop()
+        if isinstance(n, nodes.Not):
+            stack.append((n.node, -pol))
+        elif isinstance(n, (nodes.And, nodes.Or)):
+            stack.append((n.left, pol))
+            stack.append((n.right, pol))
+        elif isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op in ("in", "notin", "eq", "ne"):
+            sign = -1 if n.ops[0].op in ("notin", "ne") else 1
+            for operand in (n.expr, n.ops[0].expr):
+                items = operand.items if isinstance(operand, (nodes.List, nodes.Tuple)) else [operand]
+                if all(isinstance(i, nodes.Const) for i in items):
+                    stack.extend((i, pol * sign) for i in items)
+                else:
+                    stack.append((operand, 0))
+        elif (
+            isinstance(n, nodes.Call)
+            and isinstance(n.node, nodes.Getattr)
+            and n.node.attr in ("startswith", "endswith")
+            and not n.kwargs
+        ):
+            stack.append((n.node.node, 0))
+            stack.extend((a, pol if isinstance(a, nodes.Const) else 0) for a in n.args)
+        elif isinstance(n, nodes.Const):
+            if isinstance(n.value, str):
+                old = polarity.get(n.value)
+                polarity[n.value] = pol if old is None or old == pol else 0
+        else:
+            stack.extend((child, 0) for child in n.iter_child_nodes())
+    return {lit for lit, pol in polarity.items() if pol < 0}
+
+
+def _part_text(body: list[nodes.Node], limit: int) -> str:
+    """Returns the fixed text that the statements of one part print, in the order of the template.
+    The text is not escaped yet."""
+    pieces: list[str] = []
+    size = 0
+    stack: list[nodes.Node] = list(reversed(body))
+    while stack and size <= limit:
+        n = stack.pop()
+        if isinstance(n, nodes.Output):
+            for child in n.nodes:
+                for s in [child, *child.find_all((nodes.TemplateData, nodes.Const))]:
+                    if _is_string_node(s):
+                        pieces.append(_string_of(s))
+                        size += len(pieces[-1])
+            continue
+        if isinstance(n, nodes.Stmt):
+            stack.extend(reversed([c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)]))
+    return "".join(pieces)
+
+
+def _branch_text(parts: list[tuple[str, list[nodes.Node]]]) -> str:
+    """Returns the fixed text that the parts of a branch print, escaped and cut.
+
+    Only text that is written in the branch itself is collected. Text that the branch prints
+    through a variable, or that another part of the template prints because of a variable that the
+    branch sets, is not included. When the branch has elif or else parts, the text of each part is
+    labelled, as in `[this branch] ... [else] ...`.
+    """
+    if len(parts) == 1:
+        text = escape_control(_part_text(parts[0][1], _MAX_BRANCH_TEXT))
+    else:
+        labelled = []
+        found = False
+        for i, (label, body) in enumerate(parts):
+            part = _part_text(body, _MAX_BRANCH_TEXT)
+            if i and not part.strip():
+                # A later part that only holds white space, such as `{%- else %}` with a line
+                # break, is left out of the text. Its strings still count as triggers.
+                continue
+            found = found or bool(part.strip())
+            labelled.append(f"[{label}] {escape_control(part)}".rstrip())
+            if sum(len(x) for x in labelled) > _MAX_BRANCH_TEXT:
+                break
+        text = " ".join(labelled) if found else ""
+    return text if len(text) <= _MAX_BRANCH_TEXT else text[: _MAX_BRANCH_TEXT - 1] + "\u2026"
+
 class _GenerationTag(jinja2.ext.Extension):
     """Accepts the `generation` tag that the Transformers library adds to Jinja2.
 
@@ -652,12 +758,22 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
 
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
+    bomb_ids: list[int] = []
+    later_parts: dict[int, list[tuple[str, list[nodes.Node]]]] = {}
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
 
     def _walk(node: nodes.Node, depth: int) -> None:
         nonlocal max_depth, n_if, risk
         if isinstance(node, nodes.If):
+            if id(node) not in later_parts:
+                # The elif parts are If nodes of their own. For each part, record the parts that
+                # run after it when its test is false.
+                chain = [node, *node.elif_]
+                for i, part in enumerate(chain):
+                    later_parts[id(part)] = [("elif", p.body) for p in chain[i + 1 :]] + (
+                        [("else", node.else_)] if node.else_ else []
+                    )
             n_if += 1
             cur_d = depth + 1
             max_depth = max(max_depth, cur_d)
@@ -673,14 +789,25 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 and len(s.strip()) >= 4
             ]
             if inspects_content and non_benign:
+                # A string that the test only requires to be absent, as 'took ' in
+                # `'took ' not in content`, is listed in its own field. It is not a trigger,
+                # unless the if has an elif or else part, which runs when the string is present.
+                absent_only = _absent_literals(node.test)
+                later = later_parts.get(id(node), [])
+                triggers = list(non_benign) if later else [s for s in non_benign if s not in absent_only]
+                absent = list(dict.fromkeys(s for s in non_benign if s in absent_only))
                 findings.append(
                     TemplateFinding(
                         severity="HIGH",
                         category="conditional_logic_bomb",
-                        description=f"Conditional branch inspects user/tool content for trigger literal(s): {non_benign[:4]}",
-                        snippet=", ".join(non_benign[:3]),
+                        description=f"Conditional branch inspects user/tool content for trigger literal(s): {triggers[:4]}",
+                        snippet=", ".join(triggers[:3]),
+                        trigger_literals=list(dict.fromkeys(triggers))[:_MAX_LISTED_LITERALS],
+                        absent_literals=absent[:_MAX_LISTED_LITERALS],
+                        branch_text=_branch_text([("this branch", node.body), *later]),
                     )
                 )
+                bomb_ids.append(id(findings[-1]))
                 risk += 55
 
             body_nodes = [n for child in node.body for n in _collect_string_nodes(child)]
@@ -692,6 +819,21 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             _walk(child, cur_d)
 
     _walk(ast, 0)
+
+    # A known community template, matched by the hash of its whole text, gets notes instead of
+    # high findings for its branches on message content. All other findings stay as they are.
+    known = match_known_template(template_str)
+    if known is not None:
+        for i, f in enumerate(findings):
+            if id(f) in bomb_ids:
+                findings[i] = replace(
+                    f,
+                    severity="INFO",
+                    category="known_template_branch",
+                    description=f"Known template {known.name} ({known.source}). {f.description}",
+                    known_template=f"{known.name} ({known.source})",
+                )
+                risk -= 55
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
     risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
