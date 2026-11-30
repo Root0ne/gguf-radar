@@ -49,7 +49,7 @@ def _print_branch_details(tf: object) -> None:
         return
     print(f"            trigger literals: {_esc(triggers)}")
     if absent:
-        print(f"            required to be absent: {_esc(absent)}")
+        print(f"            required to be absent for this branch: {_esc(absent)}")
     print(f"            text written in the branch: {_esc(repr(text)) if text else '(none)'}")
 
 

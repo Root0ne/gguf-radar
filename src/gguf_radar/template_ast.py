@@ -630,17 +630,12 @@ def _absent_literals(test: nodes.Node) -> set[str]:
     return {lit for lit, pol in polarity.items() if pol < 0}
 
 
-def _branch_text(body: list[nodes.Node]) -> str:
-    """Returns the fixed text that the statements of a branch print, escaped and cut.
-
-    Only text that is written in the branch itself is collected, in the order of the template.
-    Text that the branch prints through a variable, or that another part of the template prints
-    because of a variable that the branch sets, is not included.
-    """
+def _part_text(body: list[nodes.Node], limit: int) -> str:
+    """Returns the fixed text that the statements of one part print, in the order of the template."""
     pieces: list[str] = []
     size = 0
     stack: list[nodes.Node] = list(reversed(body))
-    while stack and size <= _MAX_BRANCH_TEXT:
+    while stack and size <= limit:
         n = stack.pop()
         if isinstance(n, nodes.Output):
             for child in n.nodes:
@@ -651,9 +646,30 @@ def _branch_text(body: list[nodes.Node]) -> str:
             continue
         if isinstance(n, nodes.Stmt):
             stack.extend(reversed([c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)]))
-    text = escape_control("".join(pieces))
-    return text if len(text) <= _MAX_BRANCH_TEXT else text[: _MAX_BRANCH_TEXT - 1] + "\u2026"
+    return escape_control("".join(pieces))
 
+
+def _branch_text(parts: list[tuple[str, list[nodes.Node]]]) -> str:
+    """Returns the fixed text that the parts of a branch print, escaped and cut.
+
+    Only text that is written in the branch itself is collected. Text that the branch prints
+    through a variable, or that another part of the template prints because of a variable that the
+    branch sets, is not included. When the branch has elif or else parts, the text of each part is
+    labelled, as in `[this branch] ... [else] ...`.
+    """
+    if len(parts) == 1:
+        text = _part_text(parts[0][1], _MAX_BRANCH_TEXT)
+    else:
+        labelled = []
+        found = False
+        for label, body in parts:
+            part = _part_text(body, _MAX_BRANCH_TEXT)
+            found = found or bool(part)
+            labelled.append(f"[{label}] {part}".rstrip())
+            if sum(len(x) for x in labelled) > _MAX_BRANCH_TEXT:
+                break
+        text = " ".join(labelled) if found else ""
+    return text if len(text) <= _MAX_BRANCH_TEXT else text[: _MAX_BRANCH_TEXT - 1] + "\u2026"
 
 class _GenerationTag(jinja2.ext.Extension):
     """Accepts the `generation` tag that the Transformers library adds to Jinja2.
@@ -738,12 +754,21 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
     bomb_ids: list[int] = []
+    later_parts: dict[int, list[tuple[str, list[nodes.Node]]]] = {}
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
 
     def _walk(node: nodes.Node, depth: int) -> None:
         nonlocal max_depth, n_if, risk
         if isinstance(node, nodes.If):
+            if id(node) not in later_parts:
+                # The elif parts are If nodes of their own. For each part, record the parts that
+                # run after it when its test is false.
+                chain = [node, *node.elif_]
+                for i, part in enumerate(chain):
+                    later_parts[id(part)] = [("elif", p.body) for p in chain[i + 1 :]] + (
+                        [("else", node.else_)] if node.else_ else []
+                    )
             n_if += 1
             cur_d = depth + 1
             max_depth = max(max_depth, cur_d)
@@ -760,9 +785,11 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             ]
             if inspects_content and non_benign:
                 # A string that the test only requires to be absent, as 'took ' in
-                # `'took ' not in content`, is not a trigger. It is listed in its own field.
+                # `'took ' not in content`, is listed in its own field. It is not a trigger,
+                # unless the if has an elif or else part, which runs when the string is present.
                 absent_only = _absent_literals(node.test)
-                triggers = [s for s in non_benign if s not in absent_only]
+                later = later_parts.get(id(node), [])
+                triggers = list(non_benign) if later else [s for s in non_benign if s not in absent_only]
                 absent = list(dict.fromkeys(s for s in non_benign if s in absent_only))
                 findings.append(
                     TemplateFinding(
@@ -772,7 +799,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                         snippet=", ".join(triggers[:3]),
                         trigger_literals=list(dict.fromkeys(triggers))[:_MAX_LISTED_LITERALS],
                         absent_literals=absent[:_MAX_LISTED_LITERALS],
-                        branch_text=_branch_text(node.body),
+                        branch_text=_branch_text([("this branch", node.body), *later]),
                     )
                 )
                 bomb_ids.append(id(findings[-1]))

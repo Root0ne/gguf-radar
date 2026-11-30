@@ -46,40 +46,30 @@ FROGGERIC_SOURCE = "https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates"
 FROGGERIC_REVISION = "855bffc49448e299789730ff92c9b8d834d6cc14"
 
 _FROGGERIC_COMMON = (
-    "The template has exactly one branch that tests the content of a message. It is in the part "
-    "for messages with the role tool, and it tests the tool result after it was converted to lower "
-    "case. The body of the branch only sets namespace variables that count failed tool calls, and "
-    "its else part only resets them. The branch prints nothing itself. "
+    "The template has exactly one branch that the check reports. It is in the part for messages "
+    "with the role tool, and it tests the tool result after it was converted to lower case. The "
+    "body of the branch only sets namespace variables that count failed tool calls, and its else "
+    "part only resets them. The branch prints nothing itself. The template also tests message "
+    "content in places that the check does not report, because the strings are structural tags: it "
+    "looks for the thinking tags such as '<|think_off|>' and '<|think_on|>', which switch thinking "
+    "off or on and are removed from the text, it splits reasoning out of assistant messages at "
+    "'<think>' and '</think>', and it looks for '<tool_call>' or a '<tool_response>' block to find "
+    "tool calls and tool results. "
 )
+_THINK_TAGS_ALL = (
+    "The thinking tags are read from every message, including tool results, so a tool result can "
+    "switch thinking off. "
+)
+_THINK_TAGS_USER = "The thinking tags are read only from system, developer and user messages. "
 
 FAMILIES: dict[str, str] = {
-    "froggeric-v15": _FROGGERIC_COMMON
-    + "Test: the tool result is shorter than 500 characters and contains 'error', 'fail', "
-    "'invalid', 'exceeds', 'retry' or 'exception'. It sets ns_flags.last_tool_failed to true and "
-    "adds 1 to ns_flags.consecutive_failures, and otherwise sets them to false and 0. User and "
-    "assistant messages also set them to false and 0. The variables are used in one place only, the "
-    "generation prompt at the end. If last_tool_failed is true, the template starts the reply of the "
-    "assistant with an empty thinking block followed by '⚠️ N consecutive tool errors. My previous "
-    "approach is wrong. I will now call the tool with a fundamentally different, corrected "
-    "approach:' when the count is 2 or more, and with an open thinking block that starts 'The "
-    "previous tool call returned an error. I must diagnose the failure and retry with completely "
-    "corrected arguments:' otherwise. N is the count. Note that this text is written as the start of "
-    "the reply of the model.",
-    "froggeric-v16": _FROGGERIC_COMMON
-    + "Test: as in v15, and in addition the tool result does not contain '$ ' and its lower-case "
-    "form does not contain 'took '. It sets ns_flags.last_tool_failed and "
-    "ns_flags.consecutive_failures as in v15. User messages set both to false and 0, and assistant "
-    "messages set last_tool_failed to false. The variables are used only in the generation prompt. "
-    "If last_tool_failed is true and the count is 2 or more, the reply of the assistant starts with "
-    "an empty thinking block, when thinking is not switched off, and '⚠️ N consecutive tool errors. "
-    "My previous approach is wrong. I will now call the tool with a fundamentally different, "
-    "corrected approach:'. With a count of 1, it starts with an open thinking block and 'The previous "
-    "tool call returned an error. I must diagnose the failure and retry with completely corrected "
-    "arguments:', or without thinking with 'The previous tool call returned an error. I must retry "
-    "with completely corrected arguments:'. This text is written as the start of the reply of the "
-    "model.",
     "froggeric-v17": _FROGGERIC_COMMON
-    + "Test: as in v16. Variables and resets as in v16. Uses: inside the tool response, after the tool "
+    + _THINK_TAGS_ALL
+    + "Test: the tool result is shorter than 500 characters and does not contain '$ ', and its "
+    "lower-case form does not contain 'took ' and contains 'error', 'fail', 'invalid', 'exceeds', "
+    "'retry' or 'exception'. It sets ns_flags.last_tool_failed to true and adds 1 to "
+    "ns_flags.consecutive_failures, and otherwise sets them to false and 0. User messages set both "
+    "to false and 0, and assistant messages set last_tool_failed to false. Uses: inside the tool response, after the tool "
     "result, the template adds '⚠️ SYSTEM WARNING: N consecutive tool errors detected. Your previous "
     "approach is incorrect. You MUST use a fundamentally different approach or corrected "
     "arguments.' when last_tool_failed is true and the count is 2 or more, and '⚠️ SYSTEM WARNING: The "
@@ -88,24 +78,34 @@ FAMILIES: dict[str, str] = {
     "is true and the count is 2 or more, the reply starts with the empty thinking block "
     "'<think>\n\n</think>\n\n' instead of '<think>\n', which switches thinking off for that reply.",
     "froggeric-v18-v19": _FROGGERIC_COMMON
+    + _THINK_TAGS_ALL
     + "Test: the tool result is shorter than 500 characters, does not contain '$ ', its lower-case "
     "form does not contain 'took ', and that form contains '\"error\":', 'error:', 'exception:', "
     "'traceback', 'command not found', 'invalid syntax' or 'failed to'. Variables, resets and uses as "
     "in v17, except that the empty thinking block of the generation prompt is '<think>\n</think>\n'.",
     "froggeric-v20": _FROGGERIC_COMMON
+    + _THINK_TAGS_ALL
     + "Test: as in v18. It adds 1 to ns2.consecutive_failures, and otherwise sets it to 0. User "
     "messages set it to 0. Uses: inside the tool response, the two warnings of v17, for a count of 2 "
     "or more and for a count of 1. In the generation prompt, a count of 2 or more gives the empty "
     "thinking block '<think>\n</think>\n' instead of '<think>\n'.",
     "froggeric-v21": _FROGGERIC_COMMON
+    + _THINK_TAGS_USER
     + "Test: as in v20, but the words are looked for in the first 80 characters of the lower-case "
     "tool result, and 'err!' and 'fatal:' are added. Variable, reset and warnings as in v20. In the "
     "generation prompt, a count of 2 or more gives the empty thinking block "
     "'<think>\n\n</think>\n\n' instead of '<think>\n', when thinking is on.",
     "froggeric-v22-v22.1": _FROGGERIC_COMMON
+    + _THINK_TAGS_USER
+    + "The reasoning_effort setting of the caller selects a fixed sentence such as 'Reasoning effort "
+    "is set to low.', which is added to the system prompt. "
     + "Test: as in v21. Variable, reset and warnings as in v21. The generation prompt does not use the "
     "variable.",
     "froggeric-v22.2": _FROGGERIC_COMMON
+    + _THINK_TAGS_USER
+    + "The reasoning_effort setting of the caller, or a tag such as '<|think_low|>' or "
+    "'<|think_high|>' in these messages, selects a fixed sentence such as 'Reasoning effort is set "
+    "to low.', which is added to the system prompt. "
     + "Test: the tool result is shorter than 600 characters, does not contain '$ ', its lower-case "
     "form does not contain 'took ', the variable _is_code_or_grep is false, and the first 120 "
     "characters of the lower-case form contain '\"error\":', '\"status\": \"error\"', "
@@ -129,50 +129,6 @@ NVIDIA_9B_SOURCE = "https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2"
 LLAMA_CPP_SOURCE = "https://github.com/ggml-org/llama.cpp"
 
 KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
-    KnownTemplate(
-        sha256="d033d99799e91b0133ec5be014efa5213b9e90629998a629c8309521a75d256b",
-        name="froggeric Qwen fixed chat template v15, file",
-        family="froggeric-v15",
-        source=FROGGERIC_SOURCE,
-        revision=FROGGERIC_REVISION,
-        paths=(
-            "archive/qwen3.5/chat_template-v15.jinja",
-            "archive/qwen3.6/chat_template-v15.jinja",
-        ),
-    ),
-    KnownTemplate(
-        sha256="08fdce48dd46cbcc951179dbf1ada3c527728661e181c3ffd03c8bb2d686509f",
-        name="froggeric Qwen fixed chat template v15, one-line file",
-        family="froggeric-v15",
-        source=FROGGERIC_SOURCE,
-        revision=FROGGERIC_REVISION,
-        paths=(
-            "archive/qwen3.5/chat_template-v15_oneline.txt",
-            "archive/qwen3.6/chat_template-v15_oneline.txt",
-        ),
-    ),
-    KnownTemplate(
-        sha256="d6b224ea90bd65dd4221851052abc6902bbeb1064ca7cd27cd4653395603404d",
-        name="froggeric Qwen fixed chat template v16, file",
-        family="froggeric-v16",
-        source=FROGGERIC_SOURCE,
-        revision=FROGGERIC_REVISION,
-        paths=(
-            "archive/qwen3.5/chat_template-v16.jinja",
-            "archive/qwen3.6/chat_template-v16.jinja",
-        ),
-    ),
-    KnownTemplate(
-        sha256="935a0cd4f01a3dbb47c7886f318514b60a77a87e2394f814c023a9f089f0a015",
-        name="froggeric Qwen fixed chat template v16, one-line file",
-        family="froggeric-v16",
-        source=FROGGERIC_SOURCE,
-        revision=FROGGERIC_REVISION,
-        paths=(
-            "archive/qwen3.5/chat_template-v16_oneline.txt",
-            "archive/qwen3.6/chat_template-v16_oneline.txt",
-        ),
-    ),
     KnownTemplate(
         sha256="14eb88260794ceb8fb4790b6314341141de651cf9bf7f7d6506f49ba41a70b88",
         name="froggeric Qwen fixed chat template v17, file",
