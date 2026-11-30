@@ -6,8 +6,9 @@ pair listed in `tokenizer.ggml.merges`, and runtimes such as llama.cpp match onl
 user-defined and unknown tokens as exact strings. An UNUSED token is therefore never produced from
 text, and its row in `token_embd.weight` is loaded but not read.
 
-A file whose merges can produce an UNUSED token contradicts its own token types. This module finds
-such a conflict and lets a user extract the rows of the UNUSED tokens for their own analysis.
+Data hidden in these rows does not change what the model does. This module lets a user extract
+the rows for inspection. It also finds files whose merges can produce an UNUSED token, which
+contradicts the token's type and makes its row reachable from ordinary input.
 """
 
 from __future__ import annotations

@@ -6,8 +6,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
-- A check that the merges of a BPE tokenizer cannot produce a token of type UNUSED. A BPE tokenizer produces only single characters and the results of its merges, and runtimes such as llama.cpp do not match UNUSED tokens as exact strings, so the row of such a token in `token_embd.weight` is loaded but not read. When an UNUSED token is a single character, is produced by a merge or is a piece of a merge, the file gets one `Tokenizer conflict` anomaly and the verdict `SUSPICIOUS`. The check reads only the metadata, so it also runs for files on Hugging Face. The parser keeps `tokenizer.ggml.tokens`, `tokenizer.ggml.token_type` and `tokenizer.ggml.merges` in full in the new field `tokenizer_arrays`, and the metadata in the report keeps their short form.
-- `gguf_radar.unused_tokens.extract_unused_rows` returns the raw bytes of the embedding rows of the UNUSED tokens of a local file, by token id.
+- `gguf_radar.unused_tokens.extract_unused_rows` returns the raw bytes of the embedding rows of the tokens of type UNUSED of a local file, by token id. A BPE tokenizer produces only single characters and the results of its merges, and runtimes such as llama.cpp do not match UNUSED tokens as exact strings, so these rows are loaded but not read. Data hidden in them does not change what the model does. The function does not judge the rows and changes no verdict.
+- A check that the merges of a BPE tokenizer cannot produce a token of type UNUSED, which would make its row reachable from ordinary input. When an UNUSED token is a single character, is produced by a merge or is a piece of a merge, the file gets one `Tokenizer conflict` anomaly and the verdict `SUSPICIOUS`. The check reads only the metadata, so it also runs for files on Hugging Face, and it is skipped when no token has the type UNUSED. The parser keeps `tokenizer.ggml.tokens`, `tokenizer.ggml.token_type` and `tokenizer.ggml.merges` in full in the new field `tokenizer_arrays`, and the metadata in the report keeps their short form.
 
 ### Changed
 
