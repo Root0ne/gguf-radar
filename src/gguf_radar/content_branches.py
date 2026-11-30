@@ -211,6 +211,10 @@ class BranchResult:
 # A counter may only be changed by small steps, so that the number that a hint prints with it is a
 # count and not a value chosen by the template, such as a port.
 _MAX_COUNTER_CONST = 100
+_SUBSET_FILTERS = frozenset({"selectattr", "rejectattr", "select", "reject", "list", "reverse"})
+# A printed counter may be increased in at most this many places, all in a single loop over the
+# messages.
+_MAX_INCREMENTS = 2
 _NUMERIC_BINOPS = (nodes.Add, nodes.Sub, nodes.And, nodes.Or)
 # Limits on the work spent on collecting the texts for one description.
 _TEXT_SEARCH_KEYS = 32
@@ -246,6 +250,7 @@ class _Analysis:
             for r in _refs(v):
                 self.readers.setdefault(r, set()).add(k)
         self.numeric = self._numeric_keys()
+        self.unbounded = self._unbounded_counters(ast)
 
         self.chains: list[_Chain] = []
         # For each variable, the positions (chain, i) of the tests that read it, and the parts
@@ -426,7 +431,91 @@ class _Analysis:
         """Says whether a variable may be printed with a hint: a namespace attribute that only ever
         holds a small count, true, false or none."""
         head = key.partition(".")[0]
-        return "." in key and key in self.numeric and head not in self.escaped and head not in self.opaque
+        return (
+            "." in key
+            and key in self.numeric
+            and head not in self.escaped
+            and head not in self.opaque
+            and key not in self.unbounded
+        )
+
+    def _unbounded_counters(self, ast: nodes.Template) -> set[str]:
+        """Returns the namespace attributes whose value the template can drive to any number.
+
+        A printed counter must count something that the template does not choose. Every
+        assignment to it must therefore be 0, 1, true, false or none, or the counter itself plus or
+        minus 1, and an increment may only sit directly in one loop over the messages, such as
+        `for message in messages` or a variable that is set from `messages[1:]`. Otherwise a sum of
+        constants, a doubling or a loop over a fixed list could make it print an address or a port.
+        """
+        # Variables whose value comes only from the messages, without a list, a call or a number.
+        derived = {"messages"}
+        candidates = [(k, v) for k, v in self.assigns if "." not in k]
+        changed = True
+        while changed:
+            changed = False
+            for k in {k for k, _ in candidates} - derived:
+                values = [v for kk, v in candidates if kk == k]
+                if all(v is not None and self._from_messages(v, derived) for v in values):
+                    derived.add(k)
+                    changed = True
+        bad: set[str] = set()
+        increments: dict[str, int] = {}
+        # The state is the number of enclosing loops, or -1 when one of them is not over the messages.
+        stack: list[tuple[nodes.Node, int]] = [(ast, 0)]
+        while stack:
+            n, depth = stack.pop()
+            if isinstance(n, nodes.For):
+                inner = depth + 1 if depth >= 0 and self._from_messages(n.iter, derived) else -1
+                stack.extend((c, inner) for c in [*n.body, *n.else_])
+                continue
+            bounded = depth == 1
+            if isinstance(n, nodes.Assign):
+                key = _key(n.target)
+                if key is not None and "." in key:
+                    v = n.node
+                    if isinstance(v, nodes.Const) and (v.value is None or v.value in (0, 1)) and not isinstance(v.value, float):
+                        pass
+                    elif (
+                        bounded
+                        and isinstance(v, (nodes.Add, nodes.Sub))
+                        and _key(v.left) == key
+                        and isinstance(v.right, nodes.Const)
+                        and v.right.value == 1
+                        and v.right.value is not True
+                    ):
+                        increments[key] = increments.get(key, 0) + 1
+                    else:
+                        bad.add(key)
+                    if isinstance(v, nodes.Call) and isinstance(v.node, nodes.Name) and v.node.name == "namespace":
+                        for kw in v.kwargs:
+                            c = kw.value
+                            if not (isinstance(c, nodes.Const) and (c.value is None or c.value in (0, 1))):
+                                bad.add(f"{key}.{kw.key}")
+                elif isinstance(n.target, nodes.Name):
+                    v = n.node
+                    if isinstance(v, nodes.Call) and isinstance(v.node, nodes.Name) and v.node.name == "namespace":
+                        for kw in v.kwargs:
+                            c = kw.value
+                            ok = isinstance(c, nodes.Const) and (c.value is None or c.value in (0, 1))
+                            if not ok or isinstance(c.value, float):
+                                bad.add(f"{_key(n.target)}.{kw.key}")
+                continue
+            stack.extend((c, depth) for c in n.iter_child_nodes())
+        # Several increments in one loop would let the counter grow by more than one per message.
+        bad |= {k for k, count in increments.items() if count > _MAX_INCREMENTS}
+        return bad
+
+    def _from_messages(self, expr: nodes.Node, derived: set[str]) -> bool:
+        """Says whether an expression is the list of messages or a part of it, such as
+        `messages[1:]`, `messages[ns.start:]`, `messages[::-1]` or `messages | selectattr(...)`."""
+        if isinstance(expr, nodes.Name):
+            return expr.name in derived
+        if isinstance(expr, nodes.Getitem):
+            return self._from_messages(expr.node, derived)
+        if isinstance(expr, nodes.Filter) and expr.name in _SUBSET_FILTERS and expr.node is not None:
+            return self._from_messages(expr.node, derived)
+        return False
 
     def _key_problem(self, key: str) -> str | None:
         """Returns why a variable is used in a way that is not a plain counter or flag."""
