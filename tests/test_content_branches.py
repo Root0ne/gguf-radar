@@ -411,3 +411,9 @@ def test_else_text_is_labelled_by_part() -> None:
     )]
     (g,) = elif_finding
     assert g.branch_text == "[this branch] B [else] C" and g.trigger_literals == ["magic"]
+
+
+def test_whitespace_only_else_is_left_out_of_the_text() -> None:
+    (f,) = _bombs("{% for m in messages %}{% if 'magic' not in m.content %}A{% else %}\n  {% endif %}{% endfor %}")
+    assert f.branch_text == "[this branch] A"
+    assert f.trigger_literals == ["magic"] and f.absent_literals == ["magic"]

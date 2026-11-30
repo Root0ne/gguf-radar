@@ -95,10 +95,17 @@ FAMILIES: dict[str, str] = {
     "tool result, and 'err!' and 'fatal:' are added. Variable, reset and warnings as in v20. In the "
     "generation prompt, a count of 2 or more gives the empty thinking block "
     "'<think>\n\n</think>\n\n' instead of '<think>\n', when thinking is on.",
-    "froggeric-v22-v22.1": _FROGGERIC_COMMON
+    "froggeric-v22": _FROGGERIC_COMMON
     + _THINK_TAGS_USER
     + "The reasoning_effort setting of the caller selects a fixed sentence such as 'Reasoning effort "
     "is set to low.', which is added to the system prompt. "
+    + "Test: as in v21. Variable, reset and warnings as in v21. The generation prompt does not use the "
+    "variable.",
+    "froggeric-v22.1": _FROGGERIC_COMMON
+    + _THINK_TAGS_USER
+    + "The reasoning_effort setting of the caller, or a tag such as '<|think_low|>' or "
+    "'<|think_high|>' in these messages, selects a fixed sentence such as 'Reasoning effort is set "
+    "to low.', which is added to the system prompt. "
     + "Test: as in v21. Variable, reset and warnings as in v21. The generation prompt does not use the "
     "variable.",
     "froggeric-v22.2": _FROGGERIC_COMMON
@@ -234,7 +241,7 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
     KnownTemplate(
         sha256="398edf5b5bb802fb6b9c9a8dba670d09f2aaeef6fdcaa0b2ca307265f59f78dc",
         name="froggeric Qwen fixed chat template v22, file",
-        family="froggeric-v22-v22.1",
+        family="froggeric-v22",
         source=FROGGERIC_SOURCE,
         revision=FROGGERIC_REVISION,
         paths=(
@@ -244,7 +251,7 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
     KnownTemplate(
         sha256="55df5c0fac18270ce101c0ab7805662f1e9abeea53b497f2190a8d5788a77e21",
         name="froggeric Qwen fixed chat template v22, one-line file",
-        family="froggeric-v22-v22.1",
+        family="froggeric-v22",
         source=FROGGERIC_SOURCE,
         revision=FROGGERIC_REVISION,
         paths=(
@@ -254,7 +261,7 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
     KnownTemplate(
         sha256="e4d4955420645f1a65fb89fc1a4ed676fee7cd8214e76a3f520c8c8f33784da7",
         name="froggeric Qwen fixed chat template v22.1, file",
-        family="froggeric-v22-v22.1",
+        family="froggeric-v22.1",
         source=FROGGERIC_SOURCE,
         revision=FROGGERIC_REVISION,
         paths=(
@@ -264,7 +271,7 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
     KnownTemplate(
         sha256="eeb13d2623eac5636b8fcc11366250500e32dd48faff29d1b731f7ef5dee5b48",
         name="froggeric Qwen fixed chat template v22.1, one-line file",
-        family="froggeric-v22-v22.1",
+        family="froggeric-v22.1",
         source=FROGGERIC_SOURCE,
         revision=FROGGERIC_REVISION,
         paths=(

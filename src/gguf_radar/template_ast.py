@@ -631,7 +631,8 @@ def _absent_literals(test: nodes.Node) -> set[str]:
 
 
 def _part_text(body: list[nodes.Node], limit: int) -> str:
-    """Returns the fixed text that the statements of one part print, in the order of the template."""
+    """Returns the fixed text that the statements of one part print, in the order of the template.
+    The text is not escaped yet."""
     pieces: list[str] = []
     size = 0
     stack: list[nodes.Node] = list(reversed(body))
@@ -646,7 +647,7 @@ def _part_text(body: list[nodes.Node], limit: int) -> str:
             continue
         if isinstance(n, nodes.Stmt):
             stack.extend(reversed([c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)]))
-    return escape_control("".join(pieces))
+    return "".join(pieces)
 
 
 def _branch_text(parts: list[tuple[str, list[nodes.Node]]]) -> str:
@@ -658,14 +659,18 @@ def _branch_text(parts: list[tuple[str, list[nodes.Node]]]) -> str:
     labelled, as in `[this branch] ... [else] ...`.
     """
     if len(parts) == 1:
-        text = _part_text(parts[0][1], _MAX_BRANCH_TEXT)
+        text = escape_control(_part_text(parts[0][1], _MAX_BRANCH_TEXT))
     else:
         labelled = []
         found = False
-        for label, body in parts:
+        for i, (label, body) in enumerate(parts):
             part = _part_text(body, _MAX_BRANCH_TEXT)
-            found = found or bool(part)
-            labelled.append(f"[{label}] {part}".rstrip())
+            if i and not part.strip():
+                # A later part that only holds white space, such as `{%- else %}` with a line
+                # break, is left out of the text. Its strings still count as triggers.
+                continue
+            found = found or bool(part.strip())
+            labelled.append(f"[{label}] {escape_control(part)}".rstrip())
             if sum(len(x) for x in labelled) > _MAX_BRANCH_TEXT:
                 break
         text = " ".join(labelled) if found else ""
