@@ -40,6 +40,19 @@ def _short_key(key: object) -> str:
     return text if len(text) <= MAX_KEY_SHOWN else text[:MAX_KEY_SHOWN] + "..."
 
 
+def _print_branch_details(tf: object) -> None:
+    """Prints the strings and the fixed text of a branch that tests the content of a message."""
+    triggers = getattr(tf, "trigger_literals", [])
+    absent = getattr(tf, "absent_literals", [])
+    text = getattr(tf, "branch_text", "")
+    if not (triggers or absent or text):
+        return
+    print(f"            trigger literals: {_esc(triggers)}")
+    if absent:
+        print(f"            required to be absent: {_esc(absent)}")
+    print(f"            text written in the branch: {_esc(repr(text)) if text else '(none)'}")
+
+
 def _esc(text: object, keep_newline: bool = False) -> str:
     """Text from a model file or a repository, made safe to print."""
     return escape_control(str(text), keep_newline=keep_newline)
@@ -125,6 +138,7 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
         for tf in f.template_findings:
             where = f" (in {_short_key(tf.template_key)})" if tf.template_key else ""
             print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}{where}")
+            _print_branch_details(tf)
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:
             print(f"      Anomaly: {_esc(anom)}")

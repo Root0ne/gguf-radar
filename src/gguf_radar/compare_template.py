@@ -345,7 +345,9 @@ def _finding_dicts(template: str) -> list[dict[str, str]]:
 
 
 def _finding_key(f: dict[str, str]) -> tuple[str, str, str]:
-    return f["severity"], f["category"], f["description"]
+    # Only these three fields identify a finding. Fields that later versions add, such as
+    # trigger_literals or absent_literals, do not make two findings differ.
+    return f.get("severity", ""), f.get("category", ""), f.get("description", "")
 
 
 def compare_templates(base: dict[str, str], target: dict[str, str]) -> list[TemplateComparison]:

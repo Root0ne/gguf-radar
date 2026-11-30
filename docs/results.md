@@ -34,7 +34,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 
 ## Chat template findings
 
-Each finding has a severity and a category.
+Each finding has a severity and a category. Critical findings give the verdict `MALICIOUS`, high and medium findings give `SUSPICIOUS`, and info findings are notes that do not change the verdict.
 
 | Category | Severity | What it means |
 | --- | --- | --- |
@@ -55,6 +55,7 @@ Each finding has a severity and a category.
 | `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. When a command that `registry_persistence` counts changes one of its keys, the finding is critical and is reported only as `registry_persistence`. `reg delete`, `reg import` and `regedit /s` stay high for every key. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
 | `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
+| `known_template_branch` | Info | The same kind of branch in a known community template whose whole text matches the list in `src/gguf_radar/known_templates.py`. The note names the template and its source. It does not change the verdict. Any change to the template gives `conditional_logic_bomb` instead. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
 | `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. Besides the default template and `tool_use`, it analyzes at most 16 templates and 1,048,576 characters in total. The other templates were not read. |
@@ -85,6 +86,8 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `neg_zero_scales` | How many scales are stored as negative zero in the formats where the quantizer never writes one. |
 | `duplicate_keys` | Metadata keys that appear more than once. |
 | `template_findings`, `template_risk_score`, `template_sha256` | The findings of all templates, and the risk score and fingerprint of the template with the highest risk score. |
+| `template_findings[].trigger_literals`, `absent_literals`, `branch_text` | For `conditional_logic_bomb` and `known_template_branch`: the strings that the test looks for, the strings that it requires to be absent, and up to 200 characters of the fixed text written in the branch itself, with control characters in a visible form. They are empty for other findings. |
+| `template_findings[].known_template` | For `known_template_branch`: the name and source of the known template. |
 | `template_key` | The key of the template with the highest risk score, for example `tokenizer.chat_template.tool_use`. It is empty when the file has no template. In a `tokenizer_config.json` file, the keys are `chat_template` and `chat_template.<name>`. |
 | `anomalies` | Plain-text notes about anything unusual in the file structure. |
 | `error` | The reason, when the file could not be read. |

@@ -17,6 +17,25 @@ The chat template is a small Jinja2 program. Before every reply, the runtime pas
 
 GGUF Radar never runs the template. It parses the template into a syntax tree, which shows its structure without executing it, and looks for patterns that attacks use. These include file, process, network and registry commands, hidden orders to agents, conditions that wait for a trigger word, and Python features that can escape the template engine. A command that attacks use, such as a download, a write to a hidden stream or a change to a registry key that starts programs, gives a critical finding and the verdict `MALICIOUS`. When the text only names a command or a path, for example in an explanation for the user, the finding is high and the verdict is `SUSPICIOUS`. [Understanding the results](results.md) lists every pattern.
 
+### Branches that test a message for a word
+
+A template can test the content of a message for a word and change what the model reads only when the word is there. Attackers use this to keep a payload hidden until a trigger word appears in a user message or in the output of a tool. GGUF Radar reports every branch whose test names the content of a message and contains a string that is not a common structural word, such as `{% if 'magic' in message.content %}`, as `conditional_logic_bomb` with the verdict `SUSPICIOUS`. It does not try to decide whether the branch is harmless. Any fixed text that a template adds to the conversation is read by the model as part of its instructions, so even a short hint built from harmless words can change roles or instructions.
+
+To help you judge the branch, the finding lists the strings that the test looks for, the strings that it requires to be absent and the fixed text that is written in the branch itself:
+
+```text
+- [HIGH] conditional_logic_bomb: Conditional branch inspects user/tool content for trigger literal(s): ['"error":', 'error:', 'err!', 'fatal:']
+    trigger literals: ['"error":', 'error:', 'err!', 'fatal:', 'exception:', 'traceback', 'command not found', 'invalid syntax', 'failed to']
+    required to be absent: ['took ']
+    text written in the branch: (none)
+```
+
+A string that the test only requires to be absent, such as `'took '` in `'took ' not in content`, is not a trigger. GGUF Radar follows `not`, `not in`, `!=`, `and` and `or` to tell them apart, so `not ('x' not in content)` counts `'x'` as a trigger. A string whose role cannot be told, for example inside a filter, counts as a trigger. The text written in the branch is the text that the branch itself prints, up to 200 characters, with control characters in a visible form. Text that the branch prints through a variable, or that another part of the template prints because of a variable that the branch sets, is not included. In the example, the branch only counts failed tool calls, and a warning is printed elsewhere when the count is high enough. Read the template to see such effects.
+
+### Known community templates
+
+Some widely used community templates contain such branches. GGUF Radar keeps a short list of them in `src/gguf_radar/known_templates.py`, identified by the SHA-256 hash of the whole template text. For each listed template, a maintainer has read every branch on message content and every place that uses what the branch sets, and the result is written next to the list. When a template has one of these hashes, its branches on message content are reported as `known_template_branch` notes that name the template and its source, and they do not change the verdict. All other findings of the template apply in full. The only differences that are accepted are CRLF line ends instead of LF and one trailing newline more or less. Any other change gives a different hash, and the template gets `conditional_logic_bomb` and `SUSPICIOUS` like any other. The list holds the community templates of `froggeric/Qwen-Fixed-Chat-Templates` from v15 to v22.2 and the chat template of NVIDIA Nemotron Nano v2. `scripts/known_template_hashes.py` downloads the listed files at their recorded revisions and checks the hashes.
+
 Safetensors and PyTorch models keep the same kind of template in a separate file, so GGUF Radar checks those files too.
 
 ### Named templates
