@@ -1,14 +1,16 @@
 name: Release
 
-# Builds a release when a version tag is pushed. The tag must point to a commit on main, and its
-# name must match the version in pyproject.toml. The packages are attested, attached to a
-# GitHub release together with their SHA-256 hashes, and uploaded to PyPI with trusted
-# publishing. The upload waits for the maintainer's approval of the pypi environment.
+# Builds a release when a version tag is pushed, or when the Tag release workflow starts it on a
+# new tag. The tag must point to a commit on main, and its name must match the version in
+# pyproject.toml, so a run that is started on a branch stops at these checks. The packages are
+# attested, attached to a GitHub release together with their SHA-256 hashes, and uploaded to PyPI
+# with trusted publishing. The upload waits for the maintainer's approval of the pypi environment.
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
