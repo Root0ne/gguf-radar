@@ -34,7 +34,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 
 ## Chat template findings
 
-Each finding has a severity and a category.
+Each finding has a severity and a category. Critical findings give the verdict `MALICIOUS`, high and medium findings give `SUSPICIOUS`, and info findings are notes that do not change the verdict.
 
 | Category | Severity | What it means |
 | --- | --- | --- |
@@ -54,11 +54,12 @@ Each finding has a severity and a category.
 | `zone_identifier_reference` | High | The template names the `Zone.Identifier` stream, which marks a file as downloaded from the internet, or `Unblock-File`, which removes this stream. |
 | `registry_change` | High | The template changes the Windows registry with `reg add`, `reg import`, `reg delete`, `reg copy`, `reg restore`, `reg load`, `regedit /s` or a PowerShell command such as `Set-ItemProperty` or `New-Item` on `HKLM:`, `HKCU:` or `Registry::`. When a command that `registry_persistence` counts changes one of its keys, the finding is critical and is reported only as `registry_persistence`. `reg delete`, `reg import` and `regedit /s` stay high for every key. |
 | `sensitive_path_reference` | High | The template refers to a sensitive folder, such as a temporary or system folder. |
-| `conditional_logic_bomb` | High | The template behaves differently when the user's message contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. |
+| `conditional_logic_bomb` | High | The template behaves differently when a user message or a tool result contains a certain word. Attackers use this to keep a backdoor hidden until a trigger word appears. Words that the test requires to be absent are listed separately. |
 | `hardcoded_url` | Medium | The template contains a web address. Some official templates do this, so check where it points. |
 | `syntax_anomaly` | Medium | The template is not valid Jinja2. |
 | `too_many_chat_templates` | Medium | The file holds more chat templates than the check analyzes. Besides the default template and `tool_use`, it analyzes at most 16 templates and 1,048,576 characters in total. The other templates were not read. |
 | `chat_template_too_large` | Medium | Part of a template was not read. A template has more than 1,048,576 characters, and only the first 1,048,576 were analyzed. Or a `.jinja` file has more than 4 MiB, or a JSON template file has more than 16 MiB, and only the first bytes were read. A JSON file that is too long is not analyzed at all. |
+| `content_branch_hint` | Info | The template tests a message for a word, as above, but the branch can only add a fixed hint from a small vocabulary of error and retry words, thinking tags or the number of a counter. An example is a template that tells the model to retry a tool call after an error. This note does not change the verdict. [How the checks work](how-it-works.md#branches-that-wait-for-a-word) explains the rule. |
 
 When a pattern appears inside a branch that waits for a trigger word, its category starts with `conditional_`, for example `conditional_agentic_tool_hijack`. This means the hidden instruction only appears when the trigger is present.
 

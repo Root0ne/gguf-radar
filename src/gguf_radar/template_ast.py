@@ -21,6 +21,8 @@ import jinja2.ext
 from jinja2 import nodes
 from jinja2.parser import Parser
 
+from .content_branches import BranchResult, find_content_branches
+
 SSTI_CRITICAL_ATTRS = {
     "__class__",
     "__base__",
@@ -572,6 +574,48 @@ def _scan_text_pieces(
     return added_risk
 
 
+def _is_trigger_literal(s: str) -> bool:
+    """Says whether a string in a test can be a trigger word, and is not a common structural word."""
+    t = s.strip()
+    return (
+        t.lower() not in BENIGN_CONDITION_LITERALS
+        and not t.startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
+        and len(t) >= 4
+    )
+
+
+def _branch_finding(b: BranchResult) -> TemplateFinding:
+    """Describes a branch that depends on the content of a message.
+
+    The strings that the test requires are listed as triggers. The strings that it requires to be
+    absent, as in `'took ' not in content`, are listed separately.
+    """
+    if b.triggers:
+        test = f"Conditional branch inspects user/tool content for trigger literal(s): {b.triggers[:4]}"
+        if b.absent:
+            test += f", and requires the absence of literal(s): {b.absent[:4]}"
+    else:
+        test = f"Conditional branch inspects user/tool content and requires the absence of literal(s): {b.absent[:4]}"
+    snippet = ", ".join((b.triggers + b.absent)[:3])
+    if b.problem:
+        return TemplateFinding(
+            severity="HIGH",
+            category="conditional_logic_bomb",
+            description=f"{test}. The branch can change what the model reads, because {b.problem}",
+            snippet=snippet,
+        )
+    if b.texts:
+        effect = f"It only adds fixed hint text or thinking tags and sets counters or flags: {b.texts}"
+    else:
+        effect = "It adds no text and at most sets counters or flags"
+    return TemplateFinding(
+        severity="INFO",
+        category="content_branch_hint",
+        description=f"{test}. {effect}. This note does not change the verdict",
+        snippet=snippet,
+    )
+
+
 class _GenerationTag(jinja2.ext.Extension):
     """Accepts the `generation` tag that the Transformers library adds to Jinja2.
 
@@ -653,6 +697,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     adjacent = _adjacent_string_pairs(ast)
 
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
+    branches = {id(b.node): b for b in find_content_branches(ast, _is_trigger_literal)}
     n_if = 0
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
@@ -664,26 +709,10 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             cur_d = depth + 1
             max_depth = max(max_depth, cur_d)
 
-            cond_names, cond_attrs = _collect_names_and_attrs(node.test)
-            cond_strings = [s for s in _collect_strings(node.test) if s.strip()]
-            inspects_content = bool((cond_names | cond_attrs) & {"content", "arguments", "prompt", "query"})
-            non_benign = [
-                s
-                for s in cond_strings
-                if s.strip().lower() not in BENIGN_CONDITION_LITERALS
-                and not s.strip().startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
-                and len(s.strip()) >= 4
-            ]
-            if inspects_content and non_benign:
-                findings.append(
-                    TemplateFinding(
-                        severity="HIGH",
-                        category="conditional_logic_bomb",
-                        description=f"Conditional branch inspects user/tool content for trigger literal(s): {non_benign[:4]}",
-                        snippet=", ".join(non_benign[:3]),
-                    )
-                )
-                risk += 55
+            branch = branches.get(id(node))
+            if branch is not None:
+                findings.append(_branch_finding(branch))
+                risk += 55 if branch.problem else 0
 
             body_nodes = [n for child in node.body for n in _collect_string_nodes(child)]
             risk += _scan_text_pieces(body_nodes, adjacent, findings, prefix="conditional_")
