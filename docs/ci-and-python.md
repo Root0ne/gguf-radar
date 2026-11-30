@@ -43,6 +43,16 @@ if result.verdict != "CLEAN":
 
 `scan_targets` accepts the same mix of paths and Hugging Face addresses as the command line and returns one result for each target.
 
+`extract_unused_rows` returns the rows of `token_embd.weight` that belong to [tokens of type UNUSED](how-it-works.md#tokens-of-type-unused), as raw bytes in the format of the tensor, by token id. It reads only the metadata and these rows, and it decodes and runs nothing.
+
+```python
+from gguf_radar.unused_tokens import extract_unused_rows
+
+rows = extract_unused_rows("model.gguf")
+for token_id, raw in rows.items():
+    print(token_id, len(raw), raw[:16].hex())
+```
+
 ## YARA rules
 
 The file `rules/gguf_supply_chain_threats.yar` contains YARA rules for the attacks described in the research post. They match the recovered Windows program, templates that unpack data from the end of a GGUF file, templates that give hidden orders to coding agents, and Python template-injection patterns. You can load them into any tool that reads YARA rules.

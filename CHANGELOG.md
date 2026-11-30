@@ -4,6 +4,11 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- A check that the merges of a BPE tokenizer cannot produce a token of type UNUSED. A BPE tokenizer produces only single characters and the results of its merges, and runtimes such as llama.cpp do not match UNUSED tokens as exact strings, so the row of such a token in `token_embd.weight` is loaded but not read. When an UNUSED token is a single character, is produced by a merge or is a piece of a merge, the file gets one `Tokenizer conflict` anomaly and the verdict `SUSPICIOUS`. The check reads only the metadata, so it also runs for files on Hugging Face. The parser keeps `tokenizer.ggml.tokens`, `tokenizer.ggml.token_type` and `tokenizer.ggml.merges` in full in the new field `tokenizer_arrays`, and the metadata in the report keeps their short form.
+- `gguf_radar.unused_tokens.extract_unused_rows` returns the raw bytes of the embedding rows of the UNUSED tokens of a local file, by token id.
+
 ### Changed
 
 - The release tag is created by a workflow. When `main` receives a new version, the `Tag release` workflow tags the merge commit and starts the `Release` workflow. The upload to PyPI still waits for the maintainer's approval.

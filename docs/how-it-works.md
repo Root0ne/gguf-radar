@@ -128,6 +128,16 @@ All the layouts follow the block definitions and the dequantization functions of
 
 These checks read every tensor of the formats in the table, so a scan takes about as long as reading the file once. They read the file in pieces of 64 MiB, so a large tensor does not have to fit into memory, and the result does not depend on the size of the pieces. The `IQ` checks keep only a fixed amount of data for each tensor, however many zero-scale blocks it has. An `IQ` tensor that holds zero-scale blocks with data is read twice. The first time, its ordinary blocks are counted from the first piece with such a block onwards. The second time, the pieces before it are counted too, and then the two tests run. A file in which every `IQ` tensor holds such a block is therefore read twice, and all its ordinary blocks are counted. In a synthetic `IQ2_XXS` file of 528 MB that was held in memory, the scan took 1.2 seconds instead of 0.4 seconds when one block of the file had a zero scale, and 7 to 11 seconds instead of 3 to 6 seconds when half or all of its blocks had one. The checks need the whole file, so they run only on files on your disk.
 
+## Tokens of type UNUSED
+
+The embedding table `token_embd.weight` has one row for every token, and the runtime reads the row of each input token. Some models have more rows than real tokens. Converters fill the extra places with placeholder tokens and give them the type UNUSED (`5`) in `tokenizer.ggml.token_type`.
+
+A BPE tokenizer splits text into single characters and joins two pieces only when `tokenizer.ggml.merges` lists the pair. A token can therefore come out of it only when its text is a single character or is produced by a merge. Runtimes also match some tokens as exact strings. llama.cpp, for example, matches only control, user-defined and unknown tokens this way. In such a runtime an UNUSED token is never produced from text, and its row is loaded but not read. Data written into such a row does not change what the model does, so the row can carry a hidden payload. If the merges can produce the token after all, ordinary input reaches the row, and a crafted file can use it as a hidden trigger: a row that only takes effect when a chosen word appears in the text.
+
+This holds only while the merges agree with the token types. For files with a BPE tokenizer, GGUF Radar checks that no UNUSED token is a single character, is produced by a merge or is one of the two pieces of a merge. Such a token contradicts its type, and a normal conversion does not create one. The file then gets one anomaly, `Tokenizer conflict`, which names the number of such tokens and one example, and the verdict `SUSPICIOUS`. The check reads only the metadata, so it also runs for files on Hugging Face.
+
+GGUF Radar does not judge the content of these rows. The function `extract_unused_rows` returns their raw bytes for your own analysis. [Using GGUF Radar from Python](ci-and-python.md#using-gguf-radar-from-python) shows how to call it.
+
 ## Rebuilding a clean copy
 
 The `sanitize` command uses the same knowledge in reverse. It writes a new file that contains only the parts a runtime reads, in a standard layout, and clears the unused bytes in zero-scale blocks. [Building a clean copy](sanitizing.md) explains the details.

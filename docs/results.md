@@ -7,7 +7,7 @@ GGUF Radar gives every file a verdict. When a target contains several files, suc
 | Verdict | When GGUF Radar gives it |
 | --- | --- |
 | `CLEAN` | No check found anything. |
-| `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero or zero-scale blocks whose bytes do not look like quantizer output. |
+| `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero, zero-scale blocks whose bytes do not look like quantizer output or a tokenizer that can produce a token of type UNUSED. |
 | `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or a file signature or readable text inside zero-scale blocks. |
 | `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. A Hugging Face repository is also `ERROR` when `--max-files` left GGUF files out and nothing else was found, because it was not checked completely. |
 
@@ -89,7 +89,7 @@ Each item in `results` has a `target`, a `verdict` and a `files` list. Each file
 | `template_findings[].trigger_literals`, `absent_literals`, `branch_text` | For `conditional_logic_bomb` and `known_template_branch`: the strings that the test looks for, the strings that it requires to be absent, and up to 200 characters of the fixed text written in the branch itself, with control characters in a visible form. They are empty for other findings. |
 | `template_findings[].known_template` | For `known_template_branch`: the name and source of the known template. |
 | `template_key` | The key of the template with the highest risk score, for example `tokenizer.chat_template.tool_use`. It is empty when the file has no template. In a `tokenizer_config.json` file, the keys are `chat_template` and `chat_template.<name>`. |
-| `anomalies` | Plain-text notes about anything unusual in the file structure. |
+| `anomalies` | Plain-text notes about anything unusual in the file structure. A note that starts with `Tokenizer conflict` means that the merges can produce a token of type UNUSED. |
 | `error` | The reason, when the file could not be read. |
 
 Every entry of `template_findings` has a `template_key` next to `severity`, `category`, `description` and `snippet`. It names the template that holds the finding. It is empty for `too_many_chat_templates`, which concerns the file as a whole.

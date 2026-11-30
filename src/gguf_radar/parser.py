@@ -24,6 +24,12 @@ import numpy as np
 GGUF_MAGIC = b"GGUF"
 GGUF_DEFAULT_ALIGNMENT = 32
 
+TOKENS_KEY = "tokenizer.ggml.tokens"
+TOKEN_TYPES_KEY = "tokenizer.ggml.token_type"
+MERGES_KEY = "tokenizer.ggml.merges"
+# Arrays that are kept in full in `GGUFForensicReport.tokenizer_arrays`, even when large arrays are shortened.
+TOKENIZER_ARRAY_KEYS = frozenset({TOKENS_KEY, TOKEN_TYPES_KEY, MERGES_KEY})
+
 
 class GGUFValueType(IntEnum):
     UINT8 = 0
@@ -254,6 +260,8 @@ class GGUFForensicReport:
     dead_block_report: DeadBlockStegoReport | None = None
     tensor_dir_complete: bool = True
     is_partial_buffer: bool = False
+    # The full values of the keys in TOKENIZER_ARRAY_KEYS, last value wins.
+    tokenizer_arrays: dict[str, list[Any]] = field(default_factory=dict)
 
     def get_kv_dict_last_wins(self) -> dict[str, Any]:
         """Returns metadata mapping using last-write-wins key semantics."""
@@ -386,6 +394,15 @@ def _read_gguf_value(
     raise ValueError(f"Unknown GGUF value type: {vtype}")
 
 
+def _summarize_array(vals: list[Any], elem_type: int | None) -> Any:
+    """The short form that `_read_gguf_value` gives a large array when it shortens arrays."""
+    if elem_type in SCALAR_FORMATS and len(vals) > 64:
+        return f"<scalar_array len={len(vals)} head={vals[:8]}>"
+    if elem_type == GGUFValueType.STRING and len(vals) > 32:
+        return f"<string_array len={len(vals)} sample={vals[:8]}>"
+    return vals
+
+
 def parse_gguf_stream(
     stream: BinaryIO,
     source_name: str = "<stream>",
@@ -427,13 +444,19 @@ def parse_gguf_stream(
     key_positions: dict[str, list[int]] = {}
     alignment = GGUF_DEFAULT_ALIGNMENT
 
+    tokenizer_arrays: dict[str, list[Any]] = {}
     for idx in range(n_kv):
         start_off = reader.tell()
         key = reader.read_string(max_len=65536)
         vtype = reader.read_u32()
-        val, arr_elem_t, arr_len = _read_gguf_value(
-            reader, vtype, summarize_large_arrays=summarize_large_arrays
-        )
+        if key in TOKENIZER_ARRAY_KEYS and vtype == GGUFValueType.ARRAY:
+            full, arr_elem_t, arr_len = _read_gguf_value(reader, vtype, summarize_large_arrays=False)
+            tokenizer_arrays[key] = full
+            val = _summarize_array(full, arr_elem_t) if summarize_large_arrays else full
+        else:
+            val, arr_elem_t, arr_len = _read_gguf_value(
+                reader, vtype, summarize_large_arrays=summarize_large_arrays
+            )
         end_off = reader.tell()
         entry = RawKVEntry(
             index=idx,
@@ -617,6 +640,7 @@ def parse_gguf_stream(
         dead_block_report=dead_report,
         tensor_dir_complete=tensor_dir_complete,
         is_partial_buffer=is_partial_buffer,
+        tokenizer_arrays=tokenizer_arrays,
     )
 
 
