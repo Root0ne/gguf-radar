@@ -1,6 +1,6 @@
 # Building a clean copy
 
-The `sanitize` command reads a GGUF file and writes a new copy without any of the places where data can hide. The model in the new copy gives exactly the same answers, because its weights do not change.
+The `sanitize` command reads a GGUF file and writes a new copy without the unused bytes and bits where data can hide. The model in the new copy gives the same answers, because its weights decode to the same values.
 
 ```bash
 gguf-radar sanitize suspicious.gguf -o clean.gguf
@@ -18,7 +18,7 @@ The new file is rebuilt from its parts in a standard layout:
 - Scales stored as negative zero are rewritten as ordinary zero in the `Q8_0`, `Q8_1` and `Q4_K` formats. The other formats keep them, because their quantizers write negative zero themselves.
 - If a metadata key appears twice, only the first copy is kept. Use `--keep-last-duplicate` to keep the last copy instead.
 
-None of these changes alter a value that the model uses. Negative zero and ordinary zero are the same number, and the cleared bits are either multiplied by zero or not read when the model loads, so their value never reaches the weights. The test suite confirms this by converting the weights of a test file back to numbers before and after the rebuild and checking that they are identical.
+None of these changes alter a value that the dequantizer of llama.cpp on the CPU computes. Negative zero and ordinary zero are the same number, and the cleared bits are either multiplied by zero or not read by that dequantizer, so their value never reaches the weights. The test suite confirms this by converting the weights of a test file back to numbers before and after the rebuild, with small dequantizers written from the functions of llama.cpp, and checking that they are identical. In `NVFP4`, the top bit of each scale byte is cleared where `ggml_ue4m3_to_fp32`, the function that decodes these scales, does not read it. GGUF Radar does not check other code paths of llama.cpp, and one of them may read this bit differently.
 
 ## Replacing or removing the chat template
 
