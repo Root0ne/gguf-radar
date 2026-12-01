@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-02
+
 ### Added
 
 - A tensor whose data does not lie completely inside the file gets the anomaly `Tensor data outside the file` and the verdict `SUSPICIOUS`, whatever its type. Before, such a tensor of a type without a block layout or of an unknown type was not reported, and one of a type with a layout made the scan fail. The check needs only the tensor table, so it also runs on Hugging Face.
@@ -148,7 +150,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...v0.1.4
