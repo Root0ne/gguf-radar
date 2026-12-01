@@ -30,7 +30,7 @@ ruff check src tests
 The unit tests use small synthetic files. Both false positives that reached a release were found only with the output of real quantizers, so a second check scans known clean public models and fails if any of them is not `CLEAN`.
 
 - `scripts/clean_models_remote.txt` lists Hugging Face repositories, each pinned to a commit. They are scanned without a download, which covers the chat template check, the data after the last tensor and the padding.
-- `scripts/clean_models_files.txt` lists single GGUF files, each pinned to a commit and a SHA-256 hash. They are downloaded completely and scanned as local files, which also runs the zero-scale block check. The files together hold all seventeen block types that this check inspects.
+- `scripts/clean_models_files.txt` lists single GGUF files, each pinned to a commit and a SHA-256 hash. They are downloaded completely and scanned as local files, which also runs the zero-scale block check. The files together hold seventeen of the block types that this check inspects.
 
 Run it from the repository root, after `pip install -e .`:
 

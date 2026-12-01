@@ -842,6 +842,9 @@ def test_sanitize_clears_the_unused_bytes_of_iq_zero_scale_blocks(kind: str) -> 
     profile = _profile(kind, rng)
     blocks = _model_rows(kind, profile, rng, rows=1)
     _put_scale(blocks[40:60], kind, 0)
+    if kind == "IQ4_XS":
+        # No sub-scale of the other blocks stands for zero.
+        blocks[:, 2:4] = 0
     out, n_dead, n_neg = canonicalize_tensor_bytes(blocks.tobytes(), int(_IQ[kind]))
     after = np.frombuffer(out, dtype=np.uint8).reshape(blocks.shape)
     a, b = _unused(kind)
@@ -849,6 +852,11 @@ def test_sanitize_clears_the_unused_bytes_of_iq_zero_scale_blocks(kind: str) -> 
     assert not after[40:60, a:b].any()
     keep = np.ones(blocks.shape, dtype=bool)
     keep[40:60, a:b] = False
+    if kind == "IQ1_M":
+        # The 3-bit sub-scales in the low 12 bits of the words that hold the scale are cleared as well.
+        assert not (after[40:60, 48:56].view("<u2") & 0x0FFF).any()
+        keep[40:60, 48:56] = False
+        assert np.array_equal(after[40:60, 48:56].view("<u2") >> 12, blocks[40:60, 48:56].copy().view("<u2") >> 12)
     assert np.array_equal(after[keep], blocks[keep])
 
 
