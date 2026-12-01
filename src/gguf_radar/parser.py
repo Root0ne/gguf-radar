@@ -21,14 +21,24 @@ from typing import Any, BinaryIO
 
 import numpy as np
 
+from .unused_tokens import (
+    MERGES_KEY,
+    PRE_TOKENIZER_KEY,
+    PREPEND_SCHEME_KEY,
+    TOKEN_TYPES_KEY,
+    TOKENIZER_MODEL_KEY,
+    TOKENS_KEY,
+    UnusedTokenCheck,
+    check_unused_tokens,
+)
+
 GGUF_MAGIC = b"GGUF"
 GGUF_DEFAULT_ALIGNMENT = 32
 
-TOKENS_KEY = "tokenizer.ggml.tokens"
-TOKEN_TYPES_KEY = "tokenizer.ggml.token_type"
-MERGES_KEY = "tokenizer.ggml.merges"
-# Arrays that are kept in full in `GGUFForensicReport.tokenizer_arrays`, even when large arrays are shortened.
+# The arrays that the check of UNUSED tokens reads. See `gguf_radar.unused_tokens`.
 TOKENIZER_ARRAY_KEYS = frozenset({TOKENS_KEY, TOKEN_TYPES_KEY, MERGES_KEY})
+# Keys whose last value the check of UNUSED tokens needs.
+_TOKENIZER_SETTING_KEYS = frozenset({TOKENIZER_MODEL_KEY, PRE_TOKENIZER_KEY, PREPEND_SCHEME_KEY})
 
 
 class GGUFValueType(IntEnum):
@@ -260,8 +270,11 @@ class GGUFForensicReport:
     dead_block_report: DeadBlockStegoReport | None = None
     tensor_dir_complete: bool = True
     is_partial_buffer: bool = False
-    # The full values of the keys in TOKENIZER_ARRAY_KEYS, last value wins.
+    # The full values of the keys in TOKENIZER_ARRAY_KEYS, last value wins. Filled only when the parser
+    # keeps large arrays in full, so that a scan does not hold them in memory.
     tokenizer_arrays: dict[str, list[Any]] = field(default_factory=dict)
+    # The ids of the UNUSED tokens and the result of the check against the tokenizer.
+    unused_tokens: UnusedTokenCheck | None = None
 
     def get_kv_dict_last_wins(self) -> dict[str, Any]:
         """Returns metadata mapping using last-write-wins key semantics."""
@@ -394,15 +407,6 @@ def _read_gguf_value(
     raise ValueError(f"Unknown GGUF value type: {vtype}")
 
 
-def _summarize_array(vals: list[Any], elem_type: int | None) -> Any:
-    """The short form that `_read_gguf_value` gives a large array when it shortens arrays."""
-    if elem_type in SCALAR_FORMATS and len(vals) > 64:
-        return f"<scalar_array len={len(vals)} head={vals[:8]}>"
-    if elem_type == GGUFValueType.STRING and len(vals) > 32:
-        return f"<string_array len={len(vals)} sample={vals[:8]}>"
-    return vals
-
-
 def parse_gguf_stream(
     stream: BinaryIO,
     source_name: str = "<stream>",
@@ -445,18 +449,27 @@ def parse_gguf_stream(
     alignment = GGUF_DEFAULT_ALIGNMENT
 
     tokenizer_arrays: dict[str, list[Any]] = {}
+    # For each tokenizer array: the offset of its first entry, its element type and its length.
+    tokenizer_layout: dict[str, tuple[int, int, int]] = {}
+    tokenizer_settings: dict[str, Any] = {}
     for idx in range(n_kv):
         start_off = reader.tell()
         key = reader.read_string(max_len=65536)
         vtype = reader.read_u32()
-        if key in TOKENIZER_ARRAY_KEYS and vtype == GGUFValueType.ARRAY:
-            full, arr_elem_t, arr_len = _read_gguf_value(reader, vtype, summarize_large_arrays=False)
-            tokenizer_arrays[key] = full
-            val = _summarize_array(full, arr_elem_t) if summarize_large_arrays else full
-        else:
-            val, arr_elem_t, arr_len = _read_gguf_value(
-                reader, vtype, summarize_large_arrays=summarize_large_arrays
-            )
+        # An array value starts with its element type (4 bytes) and its length (8 bytes).
+        first_entry = reader.tell() + 12
+        val, arr_elem_t, arr_len = _read_gguf_value(
+            reader, vtype, summarize_large_arrays=summarize_large_arrays
+        )
+        if key in TOKENIZER_ARRAY_KEYS:
+            tokenizer_layout.pop(key, None)
+            tokenizer_arrays.pop(key, None)
+            if vtype == GGUFValueType.ARRAY and arr_elem_t is not None and arr_len is not None:
+                tokenizer_layout[key] = (first_entry, arr_elem_t, arr_len)
+                if not summarize_large_arrays and isinstance(val, list):
+                    tokenizer_arrays[key] = val
+        elif key in _TOKENIZER_SETTING_KEYS:
+            tokenizer_settings[key] = val
         end_off = reader.tell()
         entry = RawKVEntry(
             index=idx,
@@ -477,6 +490,14 @@ def parse_gguf_stream(
                 anomalies.append(f"Non-power-of-two general.alignment={alignment}")
 
     header_end_offset = reader.tell()
+    unused_tokens = check_unused_tokens(
+        reader,
+        tokenizer_layout,
+        tokenizer_settings.get(TOKENIZER_MODEL_KEY),
+        tokenizer_settings.get(PRE_TOKENIZER_KEY),
+        tokenizer_settings.get(PREPEND_SCHEME_KEY),
+    )
+    reader.seek(header_end_offset)
     duplicate_keys = {k: idxs for k, idxs in key_positions.items() if len(idxs) > 1}
     for dk, idxs in duplicate_keys.items():
         anomalies.append(f"Duplicate metadata key {dk!r} at indices {idxs}")
@@ -641,6 +662,7 @@ def parse_gguf_stream(
         tensor_dir_complete=tensor_dir_complete,
         is_partial_buffer=is_partial_buffer,
         tokenizer_arrays=tokenizer_arrays,
+        unused_tokens=unused_tokens,
     )
 
 
