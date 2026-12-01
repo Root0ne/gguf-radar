@@ -881,13 +881,24 @@ def test_jinja_filters_are_not_taken_for_a_pipe_into_an_interpreter() -> None:
 def test_a_long_line_of_command_names_does_not_slow_the_template_check() -> None:
     import time
 
-    template = "".join(
-        unit * 60000
-        for unit in ("curl x ", "wget x ", "Set-Content x ", "Set-ItemProperty x ", "echo x ", "type a.b ", "reg add x ")
-    )
-    start = time.perf_counter()
-    analyze_chat_template(template)
-    assert time.perf_counter() - start < 5.0
+    def seconds(repeats: int) -> float:
+        template = "".join(
+            unit * repeats
+            for unit in ("curl x ", "wget x ", "Set-Content x ", "Set-ItemProperty x ", "echo x ", "type a.b ", "reg add x ")
+        )
+        best = float("inf")
+        for _ in range(2):
+            start = time.perf_counter()
+            analyze_chat_template(template)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    # The time must grow in step with the length of the line. A fixed limit in seconds fails on a slow
+    # machine, so the test compares two lengths. A check whose time grows with the square of the length
+    # would need 16 times as long for the longer line.
+    short, long = seconds(15000), seconds(60000)
+    assert long < 8 * short + 0.5
+    assert long < 60.0
 
 
 def test_many_critical_commands_with_a_high_match_inside_do_not_slow_the_template_check() -> None:
