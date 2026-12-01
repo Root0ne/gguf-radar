@@ -6,7 +6,9 @@ import struct
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from gguf_radar import unused_tokens
 from gguf_radar.cdr import _pack_kv, _pack_tensor_info
 from gguf_radar.hf_scanner import scan_local_gguf
 from gguf_radar.parser import (
@@ -16,6 +18,7 @@ from gguf_radar.parser import (
     GGUFValueType,
     align_offset,
     parse_gguf_partial_bytes,
+    parse_gguf_stream,
 )
 from gguf_radar.unused_tokens import (
     UNUSED_TOKEN_TYPE,
@@ -42,7 +45,15 @@ def _vocab(n_unused: int = 3) -> tuple[list[str], list[int], list[str]]:
     return tokens, types, merges
 
 
-def _build(path: Path, tokens: list[str], types: list[int], merges: list[str], model: str = "gpt2") -> Path:
+def _build(
+    path: Path,
+    tokens: list[str],
+    types: list[int],
+    merges: list[str],
+    model: str = "gpt2",
+    pre: str | None = None,
+    prepend_scheme: str | None = None,
+) -> Path:
     n_vocab = len(tokens)
     rows = np.arange(n_vocab * N_EMBD, dtype=np.float32).reshape(n_vocab, N_EMBD)
     kvs = [
@@ -52,6 +63,10 @@ def _build(path: Path, tokens: list[str], types: list[int], merges: list[str], m
         ("tokenizer.ggml.token_type", ARR, types, I32),
         ("tokenizer.ggml.merges", ARR, merges, STR),
     ]
+    if pre is not None:
+        kvs.append(("tokenizer.ggml.pre", STR, pre))
+    if prepend_scheme is not None:
+        kvs.append(("tokenizer.ggml.metaspace.prepend_scheme", STR, prepend_scheme))
     buf = bytearray(GGUF_MAGIC)
     buf.extend(struct.pack("<IQQ", 3, 1, len(kvs)))
     for kv in kvs:
@@ -74,9 +89,10 @@ def test_merge_that_produces_an_unused_token_is_a_conflict(tmp_path: Path) -> No
     tokens[types.index(UNUSED)] = "helo"
     res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges + ["hel o"]))
     assert res.verdict == "SUSPICIOUS"
-    conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict")]
+    conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
     assert len(conflicts) == 1
-    assert "'hel o'" in conflicts[0]
+    assert "type UNUSED are inconsistent with the merges" in conflicts[0]
+    assert "which is produced by the merge 'hel o'" in conflicts[0]
 
 
 def test_conflict_is_reported_once_for_many_tokens(tmp_path: Path) -> None:
@@ -84,7 +100,7 @@ def test_conflict_is_reported_once_for_many_tokens(tmp_path: Path) -> None:
     for i, text in zip([i for i, t in enumerate(types) if t == UNUSED], ["helo", "x", "y"], strict=True):
         tokens[i] = text
     res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges + ["hel o"]))
-    conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict")]
+    conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
     assert len(conflicts) == 1
     assert "3 token(s)" in conflicts[0]
 
@@ -128,7 +144,126 @@ def test_metadata_keeps_the_short_form_of_the_tokenizer_arrays(tmp_path: Path) -
     kv = rep.get_kv_dict_last_wins()
     assert kv["tokenizer.ggml.tokens"].startswith(f"<string_array len={len(tokens)} ")
     assert kv["tokenizer.ggml.token_type"].startswith(f"<scalar_array len={len(tokens)} ")
+    assert rep.tokenizer_arrays == {}
+    assert rep.unused_tokens is not None
+    assert rep.unused_tokens.unused_ids.tolist() == [i for i, t in enumerate(types) if t == UNUSED]
+
+
+def test_full_arrays_are_kept_when_the_parser_keeps_arrays_in_full(tmp_path: Path) -> None:
+    tokens, types, merges = _vocab(n_unused=100)
+    path = _build(tmp_path / "m.gguf", tokens, types, merges)
+    with path.open("rb") as f:
+        rep = parse_gguf_stream(f, summarize_large_arrays=False, inspect_slack=False)
     assert rep.tokenizer_arrays["tokenizer.ggml.tokens"] == tokens
+    assert rep.tokenizer_arrays["tokenizer.ggml.token_type"] == types
+    assert rep.tokenizer_arrays["tokenizer.ggml.merges"] == merges
+
+
+def _limits(monkeypatch: pytest.MonkeyPatch, tokens: int = 10**9, merges: int = 10**9, unused: int = 10**9, chars: int = 10**9):
+    monkeypatch.setattr(unused_tokens, "MAX_TOKENIZER_TOKENS", tokens)
+    monkeypatch.setattr(unused_tokens, "MAX_TOKENIZER_MERGES", merges)
+    monkeypatch.setattr(unused_tokens, "MAX_UNUSED_TOKENS", unused)
+    monkeypatch.setattr(unused_tokens, "MAX_UNUSED_TOKEN_CHARS", chars)
+
+
+def _conflicting_file(tmp_path: Path) -> tuple[Path, int, int, int, int]:
+    """A file with one conflict, and its numbers of tokens, merges, UNUSED tokens and UNUSED characters."""
+    tokens, types, merges = _vocab()
+    tokens[types.index(UNUSED)] = "helo"
+    merges = merges + ["hel o"]
+    unused = [tokens[i] for i, t in enumerate(types) if t == UNUSED]
+    path = _build(tmp_path / "m.gguf", tokens, types, merges)
+    return path, len(tokens), len(merges), len(unused), sum(len(u) for u in unused)
+
+
+@pytest.mark.parametrize("limit", ["tokens", "merges", "unused", "chars"])
+def test_a_file_at_a_limit_is_checked_in_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str) -> None:
+    path, n_tokens, n_merges, n_unused, n_chars = _conflicting_file(tmp_path)
+    _limits(monkeypatch, **{limit: {"tokens": n_tokens, "merges": n_merges, "unused": n_unused, "chars": n_chars}[limit]})
+    res = scan_local_gguf(path)
+    assert res.verdict == "SUSPICIOUS"
+    assert [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
+    assert not [a for a in res.anomalies if a.startswith("Tokenizer arrays not checked completely")]
+
+
+@pytest.mark.parametrize("limit", ["tokens", "merges", "unused", "chars"])
+def test_a_file_beyond_a_limit_is_reported_as_not_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    path, n_tokens, n_merges, n_unused, n_chars = _conflicting_file(tmp_path)
+    _limits(monkeypatch, **{limit: {"tokens": n_tokens, "merges": n_merges, "unused": n_unused, "chars": n_chars}[limit] - 1})
+    res = scan_local_gguf(path)
+    assert res.verdict == "SUSPICIOUS"
+    assert not [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
+    notes = [a for a in res.anomalies if a.startswith("Tokenizer arrays not checked completely")]
+    assert len(notes) == 1, res.anomalies
+
+
+def test_a_consistent_file_beyond_a_limit_is_not_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tokens, types, merges = _vocab()
+    _limits(monkeypatch, merges=len(merges) - 1)
+    res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges))
+    assert res.verdict == "SUSPICIOUS"
+    assert res.anomalies[0].startswith("Tokenizer arrays not checked completely: the file has 4 merges")
+
+
+def test_limits_do_not_apply_without_unused_tokens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tokens, types, merges = _vocab(n_unused=0)
+    _limits(monkeypatch, tokens=1, merges=1)
+    res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges))
+    assert res.verdict == "CLEAN", res.anomalies
+
+
+@pytest.mark.parametrize(
+    ("pre", "word"), [("llama-bpe", "trigger"), ("lfm2", "Trigger"), ("tekken", "HTTPserver"), ("glm4", "ok")]
+)
+def test_a_whole_word_is_a_conflict_when_llama_cpp_ignores_the_merges(tmp_path: Path, pre: str, word: str) -> None:
+    tokens, types, merges = _vocab()
+    tokens[types.index(UNUSED)] = word
+    res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges, pre=pre))
+    assert res.verdict == "SUSPICIOUS"
+    conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
+    assert len(conflicts) == 1
+    assert f"{word!r}, which is a whole word" in conflicts[0]
+    assert repr(pre) in conflicts[0]
+
+
+@pytest.mark.parametrize(
+    ("pre", "scheme"), [("qwen2", None), ("default", None), (None, None), ("llama-bpe", "always")]
+)
+def test_a_whole_word_is_not_a_conflict_otherwise(tmp_path: Path, pre: str | None, scheme: str | None) -> None:
+    tokens, types, merges = _vocab()
+    tokens[types.index(UNUSED)] = "trigger"
+    res = scan_local_gguf(_build(tmp_path / "m.gguf", tokens, types, merges, pre=pre, prepend_scheme=scheme))
+    assert res.verdict == "CLEAN", res.anomalies
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "[PAD151669]",
+        "[PAD64400]",
+        "<unused0>",
+        "<|reserved_special_token_0|>",
+        "<placeholder_12>",
+        "<pad>",
+        "PAD",
+        "tRigger",
+        "trigger1",
+    ],
+)
+def test_placeholder_names_and_other_texts_are_not_whole_words(name: str) -> None:
+    tokens = ["a", "b", "ab", name]
+    types = [NORMAL, NORMAL, NORMAL, UNUSED]
+    assert unused_token_conflicts(tokens, types, ["a b"], pre="llama-bpe") == []
+
+
+def test_a_word_of_newlines_is_a_conflict_for_gemma4() -> None:
+    tokens = ["a", "b", "ab", "\n\n\n"]
+    types = [NORMAL, NORMAL, NORMAL, UNUSED]
+    assert unused_token_conflicts(tokens, types, ["a b"], pre="llama-bpe") == []
+    found = unused_token_conflicts(tokens, types, ["a b"], pre="gemma4")
+    assert [i for i, _ in found] == [3]
 
 
 def test_extract_returns_the_rows_of_the_unused_tokens(tmp_path: Path) -> None:
@@ -143,3 +278,11 @@ def test_extract_returns_the_rows_of_the_unused_tokens(tmp_path: Path) -> None:
 def test_extract_is_empty_without_unused_tokens(tmp_path: Path) -> None:
     tokens, types, merges = _vocab(n_unused=0)
     assert extract_unused_rows(_build(tmp_path / "m.gguf", tokens, types, merges)) == {}
+
+
+def test_extract_refuses_a_file_beyond_the_token_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tokens, types, merges = _vocab()
+    path = _build(tmp_path / "m.gguf", tokens, types, merges, model="llama")
+    _limits(monkeypatch, tokens=len(tokens) - 1)
+    with pytest.raises(ValueError, match="token types"):
+        extract_unused_rows(path)

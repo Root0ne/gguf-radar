@@ -4,7 +4,10 @@ so that slow CI runners do not make them fail, but a change that makes a scan mu
 from __future__ import annotations
 
 import json
+import os
 import struct
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -20,6 +23,12 @@ from gguf_radar.parser import (
     GGMLQuantType,
     GGUFValueType,
     align_offset,
+)
+from gguf_radar.unused_tokens import (
+    MAX_TOKENIZER_MERGES,
+    MAX_TOKENIZER_TOKENS,
+    MAX_UNUSED_TOKEN_CHARS,
+    MAX_UNUSED_TOKENS,
 )
 
 STR = int(GGUFValueType.STRING)
@@ -189,3 +198,105 @@ def test_a_large_vocabulary_with_unused_tokens_scans_quickly(tmp_path: Path) -> 
     res, elapsed = _timed(path)
     assert res.verdict == "CLEAN", res.anomalies
     assert elapsed < 10.0, elapsed
+
+
+def _unused_text(i: int) -> str:
+    return f"<p{i}>".ljust(16, "_")
+
+
+def _write_vocab_file(path: Path, n_tokens: int, n_merges: int, n_unused: int, conflict: bool = False) -> None:
+    """A BPE file whose last `n_unused` tokens have the type UNUSED, written piece by piece.
+
+    Each UNUSED text has 16 characters. With `conflict`, the last merge produces the last UNUSED token."""
+    first_unused = n_tokens - n_unused
+
+    def strings(items) -> bytes:
+        return b"".join(struct.pack("<Q", len(raw)) + raw for raw in (s.encode() for s in items))
+
+    def array_head(key: str, elem_type: int, n: int) -> bytes:
+        return strings([key]) + struct.pack("<IIQ", int(GGUFValueType.ARRAY), elem_type, n)
+
+    types = np.ones(n_tokens, dtype=np.int32)
+    types[first_unused:] = 5
+    with path.open("wb") as f:
+        f.write(GGUF_MAGIC + struct.pack("<IQQ", 3, 1, 4))
+        f.write(_pack_kv("tokenizer.ggml.model", STR, "gpt2"))
+        f.write(array_head("tokenizer.ggml.tokens", STR, n_tokens))
+        step = 200_000
+        for start in range(0, n_tokens, step):
+            ids = range(start, min(n_tokens, start + step))
+            f.write(strings(f"t{i}" if i < first_unused else _unused_text(i) for i in ids))
+        f.write(array_head("tokenizer.ggml.token_type", int(GGUFValueType.INT32), n_tokens))
+        f.write(types.tobytes())
+        f.write(array_head("tokenizer.ggml.merges", STR, n_merges))
+        for start in range(0, n_merges, step):
+            ids = range(start, min(n_merges, start + step))
+            f.write(strings(f"t{i} t{i + 1}" for i in ids))
+        if conflict:
+            f.seek(-len(strings([f"t{n_merges - 1} t{n_merges}"])), os.SEEK_END)
+            f.truncate()
+            last = _unused_text(n_tokens - 1)
+            f.write(strings([last[:2] + " " + last[2:]]))
+        header = _pack_tensor_info("token_embd.weight", (8, n_tokens), int(GGMLQuantType.F32), 0)
+        f.write(header)
+        end = f.tell()
+        f.write(b"\x00" * (align_offset(end, GGUF_DEFAULT_ALIGNMENT) - end))
+        f.write(np.zeros(8 * 1024, dtype=np.float32).tobytes())
+        f.truncate(f.tell() + (n_tokens - 1024) * 8 * 4)
+
+
+# The child process sets a limit on its address space, the scan's extra memory included, and then scans the file.
+_CHILD = """
+import json, resource, sys
+from gguf_radar.hf_scanner import scan_local_gguf
+size = next(int(line.split()[1]) * 1024 for line in open("/proc/self/status") if line.startswith("VmSize:"))
+limit = size + int(sys.argv[2])
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+res = scan_local_gguf(sys.argv[1])
+print(json.dumps([res.verdict, res.anomalies, res.error]))
+"""
+
+# The address space that a scan may add. The tokenizer check added about 55 MB to the peak memory of a scan
+# of the file at the limits, and before the limits a scan of the 2,000,000 file needed more than this.
+_TOKENIZER_MEMORY_BOUND = 160 * 1024 * 1024
+
+
+def _scan_in_child(path: Path) -> tuple[str, list[str], str]:
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    out = subprocess.run(
+        [sys.executable, "-c", _CHILD, str(path), str(_TOKENIZER_MEMORY_BOUND)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    verdict, anomalies, error = json.loads(out.stdout)
+    return verdict, anomalies, error
+
+
+needs_linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc and limits the address space")
+
+
+@needs_linux
+def test_tokenizer_arrays_beyond_the_limits_are_not_kept_in_memory(tmp_path: Path) -> None:
+    path = tmp_path / "huge_vocab.gguf"
+    _write_vocab_file(path, 2_000_000, 2_000_000, 1000)
+    verdict, anomalies, error = _scan_in_child(path)
+    assert error is None
+    assert verdict == "SUSPICIOUS"
+    assert [a for a in anomalies if a.startswith("Tokenizer arrays not checked completely")], anomalies
+
+
+@needs_linux
+def test_a_vocabulary_at_the_limits_is_checked_in_full_within_the_memory_bound(tmp_path: Path) -> None:
+    path = tmp_path / "vocab_at_limits.gguf"
+    assert MAX_UNUSED_TOKENS * 16 == MAX_UNUSED_TOKEN_CHARS
+    _write_vocab_file(path, MAX_TOKENIZER_TOKENS, MAX_TOKENIZER_MERGES, MAX_UNUSED_TOKENS, conflict=True)
+    verdict, anomalies, error = _scan_in_child(path)
+    assert error is None
+    assert verdict == "SUSPICIOUS"
+    conflicts = [a for a in anomalies if a.startswith("Tokenizer conflict:")]
+    assert len(conflicts) == 1, anomalies
+    assert repr(_unused_text(MAX_TOKENIZER_TOKENS - 1)) in conflicts[0]
+    assert not [a for a in anomalies if a.startswith("Tokenizer arrays not checked completely")]

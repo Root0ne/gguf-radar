@@ -43,7 +43,7 @@ if result.verdict != "CLEAN":
 
 `scan_targets` accepts the same mix of paths and Hugging Face addresses as the command line and returns one result for each target.
 
-`extract_unused_rows` returns the rows of `token_embd.weight` that belong to [tokens of type UNUSED](how-it-works.md#tokens-of-type-unused), as raw bytes in the format of the tensor, by token id. It reads only the metadata and these rows, and it decodes and runs nothing.
+`extract_unused_rows` returns the rows of `token_embd.weight` that belong to [tokens of type UNUSED](how-it-works.md#tokens-of-type-unused), as raw bytes in the format of the tensor, by token id. It reads only the metadata and these rows, and it decodes and runs nothing. A file with more than 1,048,576 token types is refused with `ValueError`.
 
 ```python
 from gguf_radar.unused_tokens import extract_unused_rows
