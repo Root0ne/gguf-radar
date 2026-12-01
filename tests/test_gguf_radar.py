@@ -676,18 +676,16 @@ _RUN_KEY = "HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run /v
 @pytest.mark.parametrize(
     "template",
     [
-        "{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}",
-        "{{ ['reg', 'add " + _RUN_KEY + "'] | join(' ') }}",
         "{% for w in ['reg', 'add " + _RUN_KEY + "'] %}{{ w }} {% endfor %}",
-        "{% for m in messages %}{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}{% endfor %}",
         "{% if tools %}{% set a = 'reg' %}{% else %}{% set a = 'reg.exe' %}{% endif %}{{ a ~ ' ' ~ 'add "
         + _RUN_KEY
         + "' }}",
     ],
 )
 def test_a_command_split_over_several_strings_is_one_level_lower(template: str) -> None:
-    # The check does not run the template, so it cannot know how these strings are put together.
-    # The command is reported, but one level lower than a command in one piece of text.
+    # The check does not run the template, so it cannot know how these strings are put together when
+    # they come from a loop or from a variable that is set in more than one place. The command is
+    # reported, but one level lower than a command in one piece of text.
     findings = analyze_chat_template(template).findings
     assert not [f for f in findings if f.severity == "CRITICAL"], findings
     split = [f for f in findings if f.category.removeprefix("conditional_") == "registry_persistence"]
@@ -704,7 +702,10 @@ def test_a_command_in_one_string_keeps_its_level() -> None:
 
 
 def test_a_high_pattern_split_over_several_strings_is_medium() -> None:
-    findings = analyze_chat_template("{% set a = 'reg' %}{% set b = 'delete HKCU\\\\x' %}{{ a }} {{ b }}").findings
+    findings = analyze_chat_template(
+        "{% if tools %}{% set a = 'reg' %}{% else %}{% set a = 'reg.exe' %}{% endif %}{% set b = 'delete HKCU\\\\x' %}"
+        "{{ a }} {{ b }}"
+    ).findings
     assert [(f.severity, f.category) for f in findings] == [("MEDIUM", "registry_change")], findings
 
 

@@ -249,7 +249,7 @@ RETRY_HINTS = {
 
 
 # The newer versions of the community template test the content in set statements and use the flags
-# in the if. The check reads only tests that name the content, as before, so this gives no finding.
+# in the if. The check follows the flags, so the if is reported like a test on the content.
 FLAGS_IN_SET_STATEMENTS = (
         LOOP_START + "{%- if message.role == 'tool' %}"
         "{%- set _low = message.content | lower %}{%- set _head = _low[:120] %}"
@@ -277,6 +277,7 @@ ALL = {**{f"adversarial: {k}": v for k, v in ADVERSARIAL.items()}, **{f"retry hi
 ALL["retry hint: flags in set statements"] = FLAGS_IN_SET_STATEMENTS.replace(
     "{%- if not _code", "{%- if 'error:' in message.content and not _code"
 )
+ALL["retry hint: flags in set statements without a direct test"] = FLAGS_IN_SET_STATEMENTS
 
 
 @pytest.mark.parametrize("name", sorted(ALL))
