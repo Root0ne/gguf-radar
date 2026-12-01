@@ -163,3 +163,29 @@ def test_a_template_file_of_the_size_limit_with_small_objects_is_read(tmp_path: 
     start = time.perf_counter()
     assert hf_scanner.scan_local_template_file(path).verdict == "CLEAN"
     assert time.perf_counter() - start < 10.0
+
+
+def test_a_large_vocabulary_with_unused_tokens_scans_quickly(tmp_path: Path) -> None:
+    n = 300_000
+    tokens = [f"t{i}" for i in range(n - 1000)] + [f"<placeholder_{i}>" for i in range(n - 1000, n)]
+    types = [1] * (n - 1000) + [5] * 1000
+    merges = [f"t{i} t{i + 1}" for i in range(n)]
+    arr, i32 = int(GGUFValueType.ARRAY), int(GGUFValueType.INT32)
+    kvs = [
+        ("tokenizer.ggml.model", STR, "gpt2"),
+        ("tokenizer.ggml.tokens", arr, tokens, STR),
+        ("tokenizer.ggml.token_type", arr, types, i32),
+        ("tokenizer.ggml.merges", arr, merges, STR),
+    ]
+    buf = bytearray(GGUF_MAGIC)
+    buf.extend(struct.pack("<IQQ", 3, 1, len(kvs)))
+    for kv in kvs:
+        buf.extend(_pack_kv(*kv))
+    buf.extend(_pack_tensor_info("token_embd.weight", (8, n), int(GGMLQuantType.F32), 0))
+    buf.extend(b"\x00" * (align_offset(len(buf), GGUF_DEFAULT_ALIGNMENT) - len(buf)))
+    buf.extend(np.zeros((n, 8), dtype=np.float32).tobytes())
+    path = tmp_path / "vocab.gguf"
+    path.write_bytes(bytes(buf))
+    res, elapsed = _timed(path)
+    assert res.verdict == "CLEAN", res.anomalies
+    assert elapsed < 10.0, elapsed
