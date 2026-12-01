@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-01
+
 ### Added
 
 - `gguf_radar.unused_tokens.extract_unused_rows` returns the raw bytes of the embedding rows of the tokens of type UNUSED of a local file, by token id. llama.cpp matches only control, user-defined and unknown tokens as exact strings, so in most files no text gives an UNUSED token, and its row is loaded but not read while the model reads its input. This is not true in every case. For some values of `tokenizer.ggml.pre`, among them the Llama 3 family, llama.cpp takes a word that is in the vocabulary as one token without the merges, whatever its type. In a model without a separate `output.weight`, the rows of `token_embd.weight` also score the next token, so data in them can change what the model does. The function does not judge the rows and changes no verdict. A file with more than 1,048,576 token types is refused with `ValueError`. Thanks to @rujui7142 for #31.
@@ -125,7 +127,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...v0.1.3
