@@ -1015,6 +1015,9 @@ _MAX_FLOW_PASSES = 8
 # comparison of a value derived from the content with any other number is reported like a string.
 _PLAIN_NUMBERS = frozenset({-1, 0, 1})
 
+# Filters whose arguments name a test, a filter or an attribute and are not compared with the content.
+_NAMING_FILTERS = frozenset({"selectattr", "rejectattr", "select", "reject", "map", "groupby"})
+
 # A literal is a string, or a number that a value derived from the content is compared with.
 _Literal = tuple[str, bool]
 
@@ -1063,7 +1066,8 @@ def _system_messages(test: nodes.Node) -> set[str]:
 
 def _system_guards(ast: nodes.Node) -> dict[int, frozenset[str]]:
     """Returns, for each statement inside the body of an if that requires a message to have the role
-    system, the paths of those messages. The elif and else parts do not get the guard of the if."""
+    system, the paths of those messages. The elif and else parts do not get the guard of the if, and
+    neither does a message whose root name the body binds again."""
     guards: dict[int, frozenset[str]] = {}
     stack: list[tuple[nodes.Node, frozenset[str]]] = [(ast, frozenset())]
     while stack:
@@ -1071,7 +1075,12 @@ def _system_guards(ast: nodes.Node) -> dict[int, frozenset[str]]:
         if guard:
             guards[id(n)] = guard
         if isinstance(n, nodes.If):
-            inner = guard | _system_messages(n.test)
+            # A message stops being the system message when the body binds its root name again,
+            # as in `{% set messages = messages[1:] %}` or an inner loop over `m`.
+            bound = {
+                b.name for c in n.body for b in [c, *c.find_all(nodes.Name)] if isinstance(b, nodes.Name) and b.ctx != "load"
+            }
+            inner = guard | {p for p in _system_messages(n.test) if re.split(r"[.\[]", p, maxsplit=1)[0] not in bound}
             stack.append((n.test, guard))
             stack.extend((c, inner) for c in n.body)
             stack.extend((c, guard) for c in [*n.elif_, *n.else_])
@@ -1097,12 +1106,46 @@ def _only_system_content(values: list[nodes.Node], guard: frozenset[str]) -> boo
     return found
 
 
-def _target_keys(target: nodes.Node) -> list[tuple[str, ...]]:
+def _local_names(ast: nodes.Node) -> dict[int, tuple[str, ...]]:
+    """Returns the key of each name that refers to a loop variable, a macro parameter or a `with`
+    variable. Jinja binds these names only inside their loop, macro or `with` block, so the key
+    names that block, and the same name elsewhere is another variable. Names that are not listed
+    are global and have the key ("name", name)."""
+    keys: dict[int, tuple[str, ...]] = {}
+    stack: list[tuple[nodes.Node, dict[str, int]]] = [(ast, {})]
+    while stack:
+        n, scope = stack.pop()
+        if isinstance(n, nodes.Name):
+            if n.name in scope:
+                keys[id(n)] = ("name", n.name, scope[n.name])
+            continue
+        if isinstance(n, (nodes.For, nodes.Macro, nodes.CallBlock, nodes.With)):
+            if isinstance(n, nodes.For):
+                outer, params, inner = [n.iter, *n.else_], [n.target], [*([n.test] if n.test else []), *n.body]
+            elif isinstance(n, nodes.With):
+                outer, params, inner = list(n.values), list(n.targets), list(n.body)
+            elif isinstance(n, nodes.Macro):
+                outer, params, inner = list(n.defaults), list(n.args), list(n.body)
+            else:
+                outer, params, inner = [n.call, *n.defaults], list(n.args), list(n.body)
+            local = dict(scope)
+            for param in params:
+                for name in [param, *param.find_all(nodes.Name)]:
+                    if isinstance(name, nodes.Name):
+                        local[name.name] = id(n)
+                        keys[id(name)] = ("name", name.name, id(n))
+            stack.extend((c, scope) for c in outer)
+            stack.extend((c, local) for c in inner)
+        else:
+            stack.extend((c, scope) for c in n.iter_child_nodes())
+    return keys
+
+
+def _target_keys(target: nodes.Node, local: dict[int, tuple[str, ...]]) -> list[tuple[str, ...]]:
     if isinstance(target, nodes.NSRef):
         return [("attr", target.name, target.attr)]
-    if isinstance(target, nodes.Name):
-        return [("name", target.name)]
-    return [("name", n.name) for n in target.find_all(nodes.Name)]
+    names = [target] if isinstance(target, nodes.Name) else list(target.find_all(nodes.Name))
+    return [local.get(id(n), ("name", n.name)) for n in names]
 
 
 class _ContentFlow:
@@ -1120,21 +1163,24 @@ class _ContentFlow:
     def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
         self.folder = folder
         self.derived: dict[tuple[str, ...], dict[_Literal, int]] = {}
+        self.local = _local_names(ast)
+        local = self.local
         macros = {m.name: m for m in ast.find_all(nodes.Macro)}
         sites: list[tuple[nodes.Node, list[tuple[str, ...]], list[nodes.Node]]] = []
         for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With, nodes.Call)):
             if isinstance(n, nodes.Assign):
-                sites.append((n, _target_keys(n.target), [n.node]))
+                sites.append((n, _target_keys(n.target, local), [n.node]))
             elif isinstance(n, nodes.AssignBlock):
-                sites.append((n, _target_keys(n.target), list(n.body)))
+                sites.append((n, _target_keys(n.target, local), list(n.body)))
             elif isinstance(n, nodes.For):
-                sites.append((n, _target_keys(n.target), [n.iter]))
+                sites.append((n, _target_keys(n.target, local), [n.iter]))
             elif isinstance(n, nodes.With):
-                sites.extend((n, _target_keys(t), [v]) for t, v in zip(n.targets, n.values, strict=False))
+                sites.extend((n, _target_keys(t, local), [v]) for t, v in zip(n.targets, n.values, strict=False))
             elif isinstance(n.node, nodes.Name) and n.node.name in macros:
-                params = [a.name for a in macros[n.node.name].args]
-                sites.extend((n, [("name", p)], [a]) for p, a in zip(params, n.args, strict=False))
-                sites.extend((n, [("name", k.key)], [k.value]) for k in n.kwargs if k.key in params)
+                macro = macros[n.node.name]
+                params = {a.name: local.get(id(a), ("name", a.name)) for a in macro.args}
+                sites.extend((n, [key], [a]) for key, a in zip(params.values(), n.args, strict=False))
+                sites.extend((n, [params[k.key]], [k.value]) for k in n.kwargs if k.key in params)
         # What each expression reads is stored for every node, so that a long chain such as
         # `a + b + c` is walked once and not once for each of its parts.
         self._read_cache: dict[int, tuple[bool, frozenset[tuple[str, ...]]]] = {}
@@ -1194,7 +1240,7 @@ class _ContentFlow:
             own: set[tuple[str, ...]] = set()
             if isinstance(n, nodes.Name):
                 direct = n.name in _CONTENT_NAMES
-                own.add(("name", n.name))
+                own.add(self.local.get(id(n), ("name", n.name)))
             elif isinstance(n, nodes.Getattr):
                 direct = n.attr in _CONTENT_NAMES
                 if isinstance(n.node, nodes.Name):
@@ -1223,7 +1269,7 @@ class _ContentFlow:
         if isinstance(n, nodes.Const):
             return [((n.value, False), 1)] if isinstance(n.value, str) else None
         if isinstance(n, nodes.Name) and n.ctx == "load" or isinstance(n, nodes.Getattr) and isinstance(n.node, nodes.Name):
-            key = ("name", n.name) if isinstance(n, nodes.Name) else ("attr", n.node.name, n.attr)
+            key = self.local.get(id(n), ("name", n.name)) if isinstance(n, nodes.Name) else ("attr", n.node.name, n.attr)
             if key in self.derived:
                 return list(self.derived[key].items())
         if self._reads(n)[0]:
@@ -1259,6 +1305,14 @@ class _ContentFlow:
             parts = [p for p in (n.expr1, n.expr2) if p is not None]
         elif isinstance(n, nodes.Filter) and n.name in ("format", "join"):
             parts = [p for p in (n.node, *n.args) if p is not None]
+        elif isinstance(n, nodes.Filter) and n.name in _NAMING_FILTERS:
+            # The arguments of these filters name a test, a filter or an attribute, as 'equalto' in
+            # selectattr('type', 'equalto', 'text') or 'upper' in map('upper'). They are not text that
+            # is compared with the content.
+            return [*n.args, *n.kwargs]
+        elif isinstance(n, nodes.Keyword) and n.key == "attribute":
+            # attribute= names an attribute in every filter that takes it.
+            return [n.value]
         else:
             return None
         return [p for p in parts if not self.reads_content(p)]
@@ -1437,7 +1491,16 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
 
-    def _report_branch(test: nodes.Node, parts: list[tuple[str, list[nodes.Node]]]) -> None:
+    def _is_benign(s: str) -> bool:
+        s = s.strip()
+        return (
+            not s
+            or s.lower() in BENIGN_CONDITION_LITERALS
+            or s.startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
+            or len(s) < 4
+        )
+
+    def _report_branch(test: nodes.Node, parts: list[tuple[str, list[nodes.Node]]], expression: bool = False) -> None:
         # A test reads the content when it names the content or a value derived from it. Its
         # literals include the strings and numbers that such a derived value carries, and strings
         # that the template computes from constants.
@@ -1446,17 +1509,21 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         if not flow.reads_content(test):
             return
         literals = flow.literals(test)
-        non_benign = [
-            s
-            for (s, number) in literals
-            if number
-            or s.strip()
-            and s.strip().lower() not in BENIGN_CONDITION_LITERALS
-            and not s.strip().startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
-            and len(s.strip()) >= 4
-        ]
+        non_benign = [s for (s, number) in literals if number or not _is_benign(s)]
         if not non_benign:
             return
+        # Only an if whose own test names the content and contains a string that is not a common
+        # structural word is a high finding. A test that reaches the content or its strings only
+        # through the data flow, a conditional expression and a comparison with a number are notes
+        # that do not change the verdict. Official templates of several vendors use such tests for
+        # documented switches, and the check cannot yet tell a switch from a trigger by what the
+        # branch writes.
+        names, attrs = _collect_names_and_attrs(test)
+        direct = (
+            not expression
+            and bool((names | attrs) & _CONTENT_NAMES)
+            and any(not _is_benign(s) for s in _collect_strings(test))
+        )
         # A string that the test only requires to be absent, as 'took ' in
         # `'took ' not in content`, is listed in its own field. It is not a trigger,
         # unless the branch has an elif or else part, which runs when the string is present.
@@ -1464,11 +1531,19 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         later = parts[1:]
         triggers = list(non_benign) if later else [s for s in non_benign if s not in absent_only]
         absent = [s for s in non_benign if s in absent_only]
+        if direct:
+            description = f"Conditional branch inspects user/tool content for trigger literal(s): {triggers[:4]}"
+        else:
+            kind = "Conditional expression" if expression else "Conditional branch"
+            description = (
+                f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}. "
+                "It is shown as a note and does not change the verdict"
+            )
         findings.append(
             TemplateFinding(
-                severity="HIGH",
+                severity="HIGH" if direct else "INFO",
                 category="conditional_logic_bomb",
-                description=f"Conditional branch inspects user/tool content for trigger literal(s): {triggers[:4]}",
+                description=description,
                 snippet=", ".join(triggers[:3]),
                 trigger_literals=list(dict.fromkeys(triggers))[:_MAX_LISTED_LITERALS],
                 absent_literals=list(dict.fromkeys(absent))[:_MAX_LISTED_LITERALS],
@@ -1476,7 +1551,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             )
         )
         bomb_ids.append(id(findings[-1]))
-        risk += 55
+        risk += 55 if direct else 0
 
     def _walk(node: nodes.Node, depth: int) -> None:
         nonlocal max_depth, n_if, risk
@@ -1503,7 +1578,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             parts = [("this branch", [nodes.Output([node.expr1])])]
             if node.expr2 is not None:
                 parts.append(("else", [nodes.Output([node.expr2])]))
-            _report_branch(node.test, parts)
+            _report_branch(node.test, parts, expression=True)
             cur_d = depth
         else:
             cur_d = depth
@@ -1526,7 +1601,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                     description=f"Known template {known.name} ({known.source}). {f.description}",
                     known_template=f"{known.name} ({known.source})",
                 )
-                risk -= 55
+                risk -= 55 if f.severity == "HIGH" else 0
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
     risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
