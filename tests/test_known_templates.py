@@ -49,7 +49,11 @@ def test_recorded_text_matches_the_hash(entry) -> None:
     (note,) = rep.findings
     assert entry.name in note.description and FROGGERIC_SOURCE in note.description
     assert note.known_template == f"{entry.name} ({entry.source})"
-    assert note.absent_literals in ([], ["took "])
+    # v22.2 tests the content in set statements and reads the flags in the if. The strings that mark
+    # code are then required to be absent as well.
+    assert note.absent_literals in ([], ["took "]) or (
+        "v22.2" in entry.paths[0] and "import " in note.absent_literals and note.absent_literals[-1] == "took "
+    )
     assert _verdict(text) == "CLEAN"
 
 
