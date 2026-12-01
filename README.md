@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Root0ne/gguf-radar/main/assets/gguf-radar-logo-white.svg">
-    <img alt="GGUF Radar" src="https://raw.githubusercontent.com/Root0ne/gguf-radar/main/assets/gguf-radar-logo-black.svg" width="282">
-  </picture>
+  <img alt="GGUF Radar" src="https://raw.githubusercontent.com/Root0ne/gguf-radar/main/assets/gguf-radar-logo.svg" width="282">
 </p>
 
 <p align="center">
