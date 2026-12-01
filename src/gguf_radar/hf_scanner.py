@@ -33,10 +33,11 @@ from .parser import (
     read_regular_file,
 )
 from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_template
+from .unused_tokens import tokenizer_anomalies
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.1.5"
+USER_AGENT = "gguf-radar/0.1.6"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
@@ -392,6 +393,7 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
         res.expected_eof = rep.expected_eof_offset
         res.duplicate_keys = list(rep.duplicate_keys.keys())
         res.anomalies = list(rep.parser_anomalies)
+        res.anomalies.extend(tokenizer_anomalies(rep))
 
         kv = rep.get_kv_dict_last_wins()
         res.architecture = str(kv.get("general.architecture", ""))
@@ -501,6 +503,7 @@ def scan_remote_gguf_file(
         res.expected_eof = rep.expected_eof_offset
         res.duplicate_keys = list(rep.duplicate_keys.keys())
         res.anomalies = list(rep.parser_anomalies)
+        res.anomalies.extend(tokenizer_anomalies(rep))
 
         kv = rep.get_kv_dict_last_wins()
         res.architecture = str(kv.get("general.architecture", ""))

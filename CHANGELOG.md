@@ -4,6 +4,18 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-01
+
+### Added
+
+- `gguf_radar.unused_tokens.extract_unused_rows` returns the raw bytes of the embedding rows of the tokens of type UNUSED of a local file, by token id. llama.cpp matches only control, user-defined and unknown tokens as exact strings, so in most files no text gives an UNUSED token, and its row is loaded but not read while the model reads its input. This is not true in every case. For some values of `tokenizer.ggml.pre`, among them the Llama 3 family, llama.cpp takes a word that is in the vocabulary as one token without the merges, whatever its type. In a model without a separate `output.weight`, the rows of `token_embd.weight` also score the next token, so data in them can change what the model does. The function does not judge the rows and changes no verdict. A file with more than 1,048,576 token types is refused with `ValueError`. Thanks to @rujui7142 for #31.
+- A check that finds a BPE tokenizer that contradicts its own token types. When a token of type UNUSED is a single character, is produced by a merge or is a piece of a merge, the file gets one anomaly that starts with `Tokenizer conflict:` and says that the token is inconsistent with the merges, and the verdict `SUSPICIOUS`. For the values of `tokenizer.ggml.pre` for which llama.cpp sets `ignore_merges`, an UNUSED token that is a run of ASCII capital letters followed by a run of lowercase ASCII letters is reported too, because llama.cpp can take it as one word. For `gemma4`, `granite-embed-multi-311m` and `mmbert`, an UNUSED token of only newlines is reported. Other whole words are not checked, because that needs the split patterns of each pre-tokenizer. The check reads only the metadata, so it also runs for files on Hugging Face, and it is skipped when no token has the type UNUSED. On real model files of Qwen3, LFM2, OLMo 2, Llama 3.2 and other models, it gives no anomaly. Thanks to @rujui7142 for #31.
+- The work of this check is limited. The parser does not keep the tokenizer arrays during a scan. The check reads the token types and the merges in pieces and keeps only the ids and texts of the UNUSED tokens. It checks a BPE file with UNUSED tokens only up to 1,048,576 tokens, 1,048,576 merges, 262,144 UNUSED tokens and 4,194,304 characters in their texts. A file beyond a limit gets the anomaly `Tokenizer arrays not checked completely` and the verdict `SUSPICIOUS`. On a crafted file with 9,999,999 tokens and merges, a scan peaked at 76 MB of memory instead of 1,475 MB, and for a file at all four limits the check added about 55 MB to the peak. The field `tokenizer_arrays` of the parser report is filled only when the parser keeps arrays in full, and the new field `unused_tokens` holds the ids of the UNUSED tokens and the result of the check. `tests/test_performance.py` scans a file with 2,000,000 tokens and merges and a file at the limits in a child process with a limit on its memory.
+
+### Changed
+
+- The release tag is created by a workflow. When `main` receives a new version, the `Tag release` workflow tags the merge commit and starts the `Release` workflow. The upload to PyPI still waits for the maintainer's approval.
+
 ## [0.1.5] - 2026-11-30
 
 ### Security
@@ -115,7 +127,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/Root0ne/gguf-radar/compare/v0.1.2...v0.1.3

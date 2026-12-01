@@ -7,7 +7,7 @@
 ```yaml
 - name: Scan models with GGUF Radar
   run: |
-    pip install gguf-radar==0.1.5
+    pip install gguf-radar==0.1.6
     gguf-radar scan ./models/ --json gguf-radar-report.json
 
 - name: Keep the report
@@ -42,6 +42,16 @@ if result.verdict != "CLEAN":
 ```
 
 `scan_targets` accepts the same mix of paths and Hugging Face addresses as the command line and returns one result for each target.
+
+`extract_unused_rows` returns the rows of `token_embd.weight` that belong to [tokens of type UNUSED](how-it-works.md#tokens-of-type-unused), as raw bytes in the format of the tensor, by token id. It reads only the metadata and these rows, and it decodes and runs nothing. A file with more than 1,048,576 token types is refused with `ValueError`.
+
+```python
+from gguf_radar.unused_tokens import extract_unused_rows
+
+rows = extract_unused_rows("model.gguf")
+for token_id, raw in rows.items():
+    print(token_id, len(raw), raw[:16].hex())
+```
 
 ## YARA rules
 
