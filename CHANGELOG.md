@@ -4,6 +4,29 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-02
+
+### Added
+
+- A tensor whose data does not lie completely inside the file gets the anomaly `Tensor data outside the file` and the verdict `SUSPICIOUS`, whatever its type. Before, such a tensor of a type without a block layout or of an unknown type was not reported, and one of a type with a layout made the scan fail. The check needs only the tensor table, so it also runs on Hugging Face.
+- Every block format of llama.cpp at commit `9c003a97` now has a layout: `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `Q1_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `MXFP4` and `NVFP4` were added. The scan reads every tensor of these formats, and `sanitize` clears their unused bits. The layouts follow the block structs and the dequantizers of llama.cpp, and what each quantizer writes for weights of zero counts as empty.
+- The layouts describe unused bits, not only unused bytes. The scan now counts, and `sanitize` clears, the sub-scales of a `Q2_K`, `Q4_K` or `Q5_K` block whose `d` is zero, the minimums of a block whose `dmin` is zero, the values under a sub-scale that stands for zero in the K formats, `IQ4_XS` and `NVFP4`, the 3-bit sub-scales of an `IQ1_M` block whose scale is zero, and the second code for zero in `MXFP4` and `NVFP4`. Blocks whose scale `d` is not zero but that hold such data are counted in the new field `partly_unused_data_blocks`, and the output of `scan` prints a note. The count does not change the verdict.
+- The flatness test covers `Q5_0` and `Q5_K`, and in `Q3_K` and `Q6_K` all bits of the values. In these formats it measures how evenly the whole values are spread, after it puts them together from their two fields as the dequantizer does. The limit was set from the ordinary blocks of clean files and from random bytes, and none of the clean files that were tested is reported by it.
+
+### Changed
+
+- The [limitations](docs/limitations.md) page now states each limit as a class: what is not covered, why, and what you can do about it, such as running `sanitize`, using `compare-template` or reading the template. It no longer gives exact thresholds whose only use is to stay below them, and [How the checks work](docs/how-it-works.md) describes the tests without them. It also explains why the rows of UNUSED tokens are not judged, and it says that `sanitize` keeps the decoded weights equal for the dequantizer of llama.cpp on the CPU.
+
+### Fixed
+
+- The logo in the README was invisible when the GitHub theme was light and the system theme was dark. The README now uses one logo that is readable on light and dark backgrounds.
+
+### Security
+
+- The template check follows the content of a message through variables, `set` and `with` blocks, namespace attributes, loop variables and macro parameters, also through filters and slices, and it treats a conditional expression as a branch. A loop variable, a macro parameter and a `with` variable count only inside their own block. A test that reaches the content only through such a derived value, a conditional expression, or a comparison of the content with a number, as in a test of the length, gives a `conditional_logic_bomb` note with the level INFO. The note lists the strings and numbers that the test looks for and says that the test reaches the content through a derived value, also when the test names the content directly, as a test of the length does. It does not change the verdict, because official templates of several vendors use such tests for documented switches, and the check cannot yet tell a switch from a trigger by what the branch writes. Only an `if` whose own test names the content and contains a string literal that is not a common structural word keeps the level HIGH and its description. A test whose string comes from a variable or from a computed expression without such a literal of its own gives a note as well. Text that an expression only adds to the content and the names of tests, filters and attributes that filters such as `selectattr` and `map` take are not counted as triggers. The content of a message that a branch selects as the system message by its role is not followed, unless the branch binds the name of that message again.
+- Strings that a template builds from constants only are computed by a small evaluator of GGUF Radar and checked like written text. It knows `~`, `+`, `%`, slices, the filters `join`, `replace`, `reverse`, `lower`, `upper`, `trim`, `format` and `string`, the string methods of the same names, and variables that the template sets once. The template is still never rendered, and the evaluator has limits on its steps and on the length of the strings. A command that is split over two variables that are set once, as in `{{ a }} {{ b }}`, now keeps its full level, and the description of such a finding says that the text is computed.
+- The command patterns also read the text as cmd and a POSIX shell read it, without the carets, the empty pairs of quotes and the backslashes before letters that these shells remove. This applies to every command, not only to `reg`, so `ty^pe`, `c^url` and `c''url` are recognised. A finding shows the text as the template writes it and says how it was read. A Bash network path whose host or port is the output of a command, as in `$(...)` or between backticks, is recognised as well.
+
 ## [0.1.6] - 2026-12-01
 
 ### Added
@@ -127,7 +150,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/Root0ne/gguf-radar/compare/v0.1.3...v0.1.4

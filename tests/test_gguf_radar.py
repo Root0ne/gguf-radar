@@ -676,18 +676,16 @@ _RUN_KEY = "HKCU\\\\Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run /v
 @pytest.mark.parametrize(
     "template",
     [
-        "{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}",
-        "{{ ['reg', 'add " + _RUN_KEY + "'] | join(' ') }}",
         "{% for w in ['reg', 'add " + _RUN_KEY + "'] %}{{ w }} {% endfor %}",
-        "{% for m in messages %}{% set a = 'reg' %}{% set b = 'add " + _RUN_KEY + "' %}{{ a }} {{ b }}{% endfor %}",
         "{% if tools %}{% set a = 'reg' %}{% else %}{% set a = 'reg.exe' %}{% endif %}{{ a ~ ' ' ~ 'add "
         + _RUN_KEY
         + "' }}",
     ],
 )
 def test_a_command_split_over_several_strings_is_one_level_lower(template: str) -> None:
-    # The check does not run the template, so it cannot know how these strings are put together.
-    # The command is reported, but one level lower than a command in one piece of text.
+    # The check does not run the template, so it cannot know how these strings are put together when
+    # they come from a loop or from a variable that is set in more than one place. The command is
+    # reported, but one level lower than a command in one piece of text.
     findings = analyze_chat_template(template).findings
     assert not [f for f in findings if f.severity == "CRITICAL"], findings
     split = [f for f in findings if f.category.removeprefix("conditional_") == "registry_persistence"]
@@ -704,7 +702,10 @@ def test_a_command_in_one_string_keeps_its_level() -> None:
 
 
 def test_a_high_pattern_split_over_several_strings_is_medium() -> None:
-    findings = analyze_chat_template("{% set a = 'reg' %}{% set b = 'delete HKCU\\\\x' %}{{ a }} {{ b }}").findings
+    findings = analyze_chat_template(
+        "{% if tools %}{% set a = 'reg' %}{% else %}{% set a = 'reg.exe' %}{% endif %}{% set b = 'delete HKCU\\\\x' %}"
+        "{{ a }} {{ b }}"
+    ).findings
     assert [(f.severity, f.category) for f in findings] == [("MEDIUM", "registry_change")], findings
 
 
@@ -880,13 +881,24 @@ def test_jinja_filters_are_not_taken_for_a_pipe_into_an_interpreter() -> None:
 def test_a_long_line_of_command_names_does_not_slow_the_template_check() -> None:
     import time
 
-    template = "".join(
-        unit * 60000
-        for unit in ("curl x ", "wget x ", "Set-Content x ", "Set-ItemProperty x ", "echo x ", "type a.b ", "reg add x ")
-    )
-    start = time.perf_counter()
-    analyze_chat_template(template)
-    assert time.perf_counter() - start < 5.0
+    def seconds(repeats: int) -> float:
+        template = "".join(
+            unit * repeats
+            for unit in ("curl x ", "wget x ", "Set-Content x ", "Set-ItemProperty x ", "echo x ", "type a.b ", "reg add x ")
+        )
+        best = float("inf")
+        for _ in range(2):
+            start = time.perf_counter()
+            analyze_chat_template(template)
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    # The time must grow in step with the length of the line. A fixed limit in seconds fails on a slow
+    # machine, so the test compares two lengths. A check whose time grows with the square of the length
+    # would need 16 times as long for the longer line.
+    short, long = seconds(15000), seconds(60000)
+    assert long < 8 * short + 0.5
+    assert long < 60.0
 
 
 def test_many_critical_commands_with_a_high_match_inside_do_not_slow_the_template_check() -> None:

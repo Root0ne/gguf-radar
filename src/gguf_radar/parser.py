@@ -14,6 +14,7 @@ import re
 import stat
 import struct
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -237,6 +238,9 @@ class DeadBlockStegoReport:
     # Zero-scale blocks that hold non-zero bytes. The quantizer leaves such bytes behind
     # when a small scale rounds to zero, so this count alone does not affect the verdict.
     zero_scale_data_blocks: int = 0
+    # Blocks whose d is not zero but that hold non-zero bits that no weight depends on: under a zero dmin or a
+    # zero sub-scale, or in a second code for zero. Like the count above, this does not affect the verdict.
+    partly_unused_data_blocks: int = 0
     # Of those, the blocks whose bytes do not look like quantizer output: Q8_0 blocks that break
     # the quantizer's rule, blocks in a stretch that is as flat as encrypted data and, in the IQ types,
     # blocks that sit among blocks of ordinary scales or that are flat and unlike their tensor's blocks.
@@ -558,6 +562,22 @@ def parse_gguf_stream(
         else:
             expected_eof = 0
 
+    # A tensor whose data does not lie inside the file, whatever its type. The size of a tensor of an unknown type
+    # is not known, so it is outside when it has elements and starts at or after the end of the file.
+    outside: list[TensorEntry] = []
+    if tensor_dir_complete and total_file_size is not None:
+        for te in tensors:
+            needed = te.byte_size if te.ggml_type in GGML_BLOCK_INFO else min(1, te.n_elements)
+            if te.abs_offset + needed > total_file_size:
+                outside.append(te)
+    if outside:
+        first = outside[0]
+        size = f" with {first.byte_size} bytes" if first.ggml_type in GGML_BLOCK_INFO else ""
+        anomalies.append(
+            f"Tensor data outside the file: {len(outside)} tensor(s), for example {first.name!r} of type "
+            f"{first.type_name} at offset {first.abs_offset}{size}, in a file of {total_file_size} bytes"
+        )
+
     slack_findings: list[SlackFinding] = []
     if inspect_slack and tensor_dir_complete:
         # 1. Header-to-data alignment slack
@@ -625,7 +645,9 @@ def parse_gguf_stream(
 
     dead_report: DeadBlockStegoReport | None = None
     if inspect_dead_blocks and not is_partial_buffer and tensor_dir_complete:
-        dead_report = scan_dead_blocks(reader, tensors, max_tensors=max_dead_block_tensors)
+        skipped = {id(te) for te in outside}
+        inside = [te for te in tensors if id(te) not in skipped]
+        dead_report = scan_dead_blocks(reader, inside, max_tensors=max_dead_block_tensors)
         if dead_report.content_evidence:
             anomalies.append(
                 "Zero-scale blocks hold recognisable content: " + ", ".join(dead_report.content_evidence)
@@ -674,8 +696,14 @@ ZERO_SCALE_FLAT_WINDOW_BYTES = 4096
 # a typical value of 0.19 and 0.10. The other types were measured in the bytes that are tested for
 # them, in files quantized with and without an importance matrix. The lowest windows were 0.055 for
 # Q2_K, 0.051 for Q3_K, 0.066 for Q6_K and 0.100 for Q4_0. For Q5_K and Q5_0 the lowest windows
-# were 0.0068 and 0.0035, so these types are not tested.
+# were 0.0068 and 0.0035, so these types are not tested on their 4-bit values.
 ZERO_SCALE_FLAT_MAX = 0.01
+# Non-uniformity of decoded values in a window, n * sum(p^2) - 1 over the n possible values. Q5_0, Q5_K, Q3_K and
+# Q6_K are tested this way, in the same windows as above. In 100000 windows of random bytes, the maximum was
+# 0.0132 for Q5_0, 0.0127 for Q5_K, 0.0011 for Q3_K and 0.0076 for Q6_K. In the ordinary blocks of the clean
+# files that were measured, between 33000 and 166000 windows per type, the lowest windows were 0.256 for Q5_0,
+# 0.078 for Q5_K, 0.148 for Q3_K and 0.124 for Q6_K.
+ZERO_SCALE_FLAT_VALUES_MAX = 0.04
 # A block is text-like when this share of its unused bytes is printable, and when no more than the
 # second share of them repeat the byte before them.
 ZERO_SCALE_TEXT_MIN_RATIO = 0.9
@@ -715,16 +743,35 @@ def _windows_are_flat(windows: np.ndarray) -> np.ndarray:
     return (16.0 * (prob * prob).sum(axis=1) - 1.0) < ZERO_SCALE_FLAT_MAX
 
 
+def _values_are_flat(values: np.ndarray, levels: int) -> np.ndarray:
+    """Says for each row of decoded values whether they are spread over the `levels` possible values as evenly
+    as random bits are. Values written by the quantizer follow the bell shape of the weights."""
+    flat = np.zeros(values.shape[0], dtype=bool)
+    # A few rows at a time, so that the counts do not need much memory.
+    for begin in range(0, values.shape[0], 64):
+        rows = values[begin : begin + 64]
+        offsets = (np.arange(rows.shape[0], dtype=np.int64) * levels)[:, None]
+        hist = np.bincount((rows + offsets).ravel(), minlength=rows.shape[0] * levels).reshape(-1, levels)
+        prob = hist / hist.sum(axis=1, keepdims=True)
+        flat[begin : begin + 64] = (levels * (prob * prob).sum(axis=1) - 1.0) < ZERO_SCALE_FLAT_VALUES_MAX
+    return flat
+
+
 class _FlatnessStream:
     """Tests the zero-scale blocks of all tensors of one type as one sequence of windows.
 
     Data split into small pieces across many tensors is still seen this way. Only the blocks of an
-    unfinished window are kept between tensors, so memory use does not grow with the file.
+    unfinished window are kept between tensors, so memory use does not grow with the file. A window is
+    flat when its 4-bit values in the bytes `flat` of the layout are flat, or when the values decoded
+    from the bytes `flat_values` are.
     """
 
-    def __init__(self, width: int) -> None:
-        self.window = max(1, ZERO_SCALE_FLAT_WINDOW_BYTES // width)
-        self.rows = np.zeros((0, width), dtype=np.uint8)
+    def __init__(self, layout: ZeroScaleLayout) -> None:
+        self.layout = layout
+        kept = layout.flat_rows
+        self.width = kept.stop - kept.start
+        self.window = layout.flat_window
+        self.rows = np.zeros((0, self.width), dtype=np.uint8)
         # The tensors that the kept blocks belong to: report entry and rule result per block.
         self.owners: list[tuple[dict[str, Any], np.ndarray]] = []
         self.last_window: np.ndarray | None = None
@@ -756,10 +803,21 @@ class _FlatnessStream:
         flat = np.zeros(n_full, dtype=bool)
         for begin in range(0, n_windows, 1024):
             end = min(begin + 1024, n_windows)
-            body = self.rows[begin * self.window : end * self.window].reshape(end - begin, -1)
-            flat[begin * self.window : end * self.window] = np.repeat(_windows_are_flat(body), self.window)
+            body = self.rows[begin * self.window : end * self.window]
+            flat[begin * self.window : end * self.window] = np.repeat(self._flat(body, end - begin), self.window)
         self.last_window = self.rows[n_full - self.window : n_full].copy()
         self._settle(flat, n_full)
+
+    def _flat(self, body: np.ndarray, n_windows: int) -> np.ndarray:
+        """Says for each of `n_windows` windows of kept blocks whether it is flat."""
+        layout, start = self.layout, self.layout.flat_rows.start
+        flat = np.zeros(n_windows, dtype=bool)
+        if layout.flat is not None:
+            flat |= _windows_are_flat(body[:, layout.flat.start - start : layout.flat.stop - start].reshape(n_windows, -1))
+        if layout.flat_values is not None and layout.decode_values is not None:
+            values = layout.decode_values(body[:, layout.flat_values.start - start : layout.flat_values.stop - start])
+            flat |= _values_are_flat(values.reshape(n_windows, -1), layout.value_levels)
+        return flat
 
     def finish(self) -> None:
         n_left = self.rows.shape[0]
@@ -768,21 +826,155 @@ class _FlatnessStream:
         flat = np.zeros(n_left, dtype=bool)
         if self.last_window is not None:
             # Test the last blocks together with the end of the window before them.
-            tail = np.concatenate([self.last_window[n_left:], self.rows]).reshape(1, -1)
-            flat[:] = bool(_windows_are_flat(tail)[0])
+            tail = np.concatenate([self.last_window[n_left:], self.rows])
+            flat[:] = bool(self._flat(tail, 1)[0])
         self._settle(flat, n_left)
+
+
+def _bit_mask(size: int, *parts: tuple[int, int, int]) -> bytes:
+    """Builds one mask byte for every byte of a block from parts given as (start, stop, bits)."""
+    mask = bytearray(size)
+    for start, stop, bits in parts:
+        for i in range(start, stop):
+            mask[i] |= bits
+    return bytes(mask)
+
+
+def _q2_k_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """Q2_K: the low 4 bits of each of the 16 bytes of scales multiply the values of one part of 16 weights."""
+    return (blocks[:, 0:16] & 0x0F) == 0
+
+
+def _q3_k_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """Q3_K: the 16 sub-scales are 6-bit values in 12 bytes, decoded as the value minus 32."""
+    packed = blocks[:, 96:108]
+    zero = np.empty((blocks.shape[0], 16), dtype=bool)
+    for j in range(16):
+        low = (packed[:, j] & 0xF) if j < 8 else (packed[:, j - 8] >> 4)
+        high = (packed[:, 8 + j % 4] >> (2 * (j // 4))) & 3
+        zero[:, j] = (low | (high << 4)) == 32
+    return zero
+
+
+def _q4_k_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """Q4_K and Q5_K: the 8 sub-scales are 6-bit values in the 12 bytes after d and dmin."""
+    q = blocks[:, 4:16]
+    zero = np.empty((blocks.shape[0], 8), dtype=bool)
+    for j in range(4):
+        zero[:, j] = (q[:, j] & 63) == 0
+        zero[:, j + 4] = ((q[:, j + 8] & 0xF) | ((q[:, j] >> 6) << 4)) == 0
+    return zero
+
+
+def _q6_k_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """Q6_K: the 16 sub-scales are signed bytes."""
+    return blocks[:, 192:208] == 0
+
+
+def _iq4_xs_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """IQ4_XS: the 8 sub-scales are 6-bit values decoded as the value minus 32."""
+    scales_h = blocks[:, 2].astype(np.uint16) | (blocks[:, 3].astype(np.uint16) << 8)
+    zero = np.empty((blocks.shape[0], 8), dtype=bool)
+    for ib in range(8):
+        ls = ((blocks[:, 4 + ib // 2] >> (4 * (ib % 2))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4)
+        zero[:, ib] = ls == 32
+    return zero
+
+
+def _nvfp4_zero_sub_scales(blocks: np.ndarray) -> np.ndarray:
+    """NVFP4: each of the 4 scale bytes is an unsigned E4M3 number. `ggml_ue4m3_to_fp32` decodes 0x00, 0x7F and,
+    because it does not look at the top bit when the other bits are zero, 0x80 as zero."""
+    scales = blocks[:, 0:4]
+    return ((scales & 0x7F) == 0) | (scales == 0x7F)
+
+
+def _fp4_zero_code_bits(qs: np.ndarray) -> np.ndarray:
+    """The top bit of every 4-bit code whose other three bits are zero. In the table kvalues_fp4, codes 0 and 8
+    both stand for zero, so this bit does not change the weight."""
+    return (((qs & 0x07) == 0).view(np.uint8) << 3) | (((qs & 0x70) == 0).view(np.uint8) << 7)
+
+
+def _mxfp4_value_bits(blocks: np.ndarray) -> np.ndarray:
+    bits = np.zeros_like(blocks)
+    bits[:, 1:17] = _fp4_zero_code_bits(blocks[:, 1:17])
+    return bits
+
+
+def _nvfp4_value_bits(blocks: np.ndarray) -> np.ndarray:
+    """The second code for zero in the values, and the top bit of every scale byte. `ggml_ue4m3_to_fp32` does not
+    read that bit, except that 0x7F decodes as zero and 0xFF does not."""
+    bits = np.zeros_like(blocks)
+    bits[:, 4:36] = _fp4_zero_code_bits(blocks[:, 4:36])
+    bits[:, 0:4] = ((blocks[:, 0:4] & 0x7F) != 0x7F).view(np.uint8) << 7
+    return bits
+
+
+def _q8_k_block_sums(blocks: np.ndarray) -> np.ndarray:
+    """Returns the blocks with their 16 sums in bsums, as the Q8_K quantizer writes them, and zeros elsewhere."""
+    sums = blocks[:, 4:260].view(np.int8).reshape(-1, 16, 16).astype(np.int16).sum(axis=2, dtype=np.int16)
+    out = np.zeros_like(blocks)
+    out[:, 260:292] = sums.astype("<i2").view(np.uint8).reshape(-1, 32)
+    return out
+
+
+def _q5_0_values(rows: np.ndarray) -> np.ndarray:
+    """The 5-bit values of Q5_0 from the bytes qh and qs."""
+    qh = np.ascontiguousarray(rows[:, 0:4]).view("<u4")
+    qs = rows[:, 4:20]
+    j = np.arange(16, dtype=np.uint32)[None, :]
+    high0 = (((qh >> j) & 1) << 4).astype(np.uint8)
+    high1 = (((qh >> (j + 16)) & 1) << 4).astype(np.uint8)
+    return np.concatenate([(qs & 0x0F) | high0, (qs >> 4) | high1], axis=1)
+
+
+def _q5_k_values(rows: np.ndarray) -> np.ndarray:
+    """The 5-bit values of Q5_K from the bytes qh and qs."""
+    qh, qs = rows[:, 0:32], rows[:, 32:160]
+    parts = []
+    for pair in range(4):
+        q = qs[:, 32 * pair : 32 * pair + 32]
+        parts.append((q & 0x0F) | (((qh >> (2 * pair)) & 1) << 4))
+        parts.append((q >> 4) | (((qh >> (2 * pair + 1)) & 1) << 4))
+    return np.concatenate(parts, axis=1)
+
+
+def _q3_k_values(rows: np.ndarray) -> np.ndarray:
+    """The 3-bit values of Q3_K from the bytes hmask and qs. A value is its 2 low bits plus 4 times its high bit."""
+    hmask, qs = rows[:, 0:32], rows[:, 32:96]
+    parts = []
+    for half in range(2):
+        q = qs[:, 32 * half : 32 * half + 32]
+        for step in range(4):
+            parts.append(((q >> (2 * step)) & 3) | (((hmask >> (4 * half + step)) & 1) << 2))
+    return np.concatenate(parts, axis=1)
+
+
+def _q6_k_values(rows: np.ndarray) -> np.ndarray:
+    """The 6-bit values of Q6_K from the bytes ql and qh."""
+    ql, qh = rows[:, 0:128], rows[:, 128:192]
+    parts = []
+    for half in range(2):
+        low, high = ql[:, 64 * half : 64 * half + 64], qh[:, 32 * half : 32 * half + 32]
+        for k in range(4):
+            nibble = (low[:, 32 * (k % 2) : 32 * (k % 2) + 32] >> (4 * (k // 2))) & 0x0F
+            parts.append(nibble | (((high >> (2 * k)) & 3) << 4))
+    return np.concatenate(parts, axis=1)
 
 
 @dataclass(frozen=True)
 class ZeroScaleLayout:
-    """Where a block type stores its scales and which of its bytes a zero scale leaves unused.
+    """Where a block type stores its scales and which of its bits no weight depends on.
 
-    The offsets follow the block structs in llama.cpp.
+    The offsets follow the block structs in ggml-common.h and the bits follow the dequantize_row_* functions in
+    ggml-quants.c of llama.cpp at commit 9c003a97. The table must follow llama.cpp, because the format is
+    defined there. `unused_all` and `unused_values` are the bytes that the content and flatness tests read.
+    The bit masks are what the scan counts and what `sanitize` clears.
     """
 
     block_bytes: int
-    # Offset of the 16-bit scale d, and of the second 16-bit scale dmin for types that have one.
-    d: int
+    # Offset of the scale d, and of the second 16-bit scale dmin for types that have one. None for a type whose
+    # block has no scale for all its weights.
+    d: int | None
     dmin: int | None
     # Bytes that no weight depends on when every stored scale is zero.
     unused_all: slice
@@ -815,67 +1007,273 @@ class ZeroScaleLayout:
     # windows stayed above 0.035 on the flatness scale. The indexes of the other IQ types fell to 0.0009,
     # below the limit of 0.01, so the test would flag clean models there.
     flat_without_reference: bool = False
+    # The size of d in bytes. Only Q8_K stores it as a 32-bit float.
+    d_bytes: int = 2
+    # The bits that no weight depends on when d is zero, one mask byte for every byte of the block. These are
+    # all the bits that every weight reads only multiplied by d, such as the 6-bit sub-scales of Q4_K.
+    bits_d: bytes = b""
+    # The same for dmin. In Q2_K, Q4_K and Q5_K these are the bits of the mins.
+    bits_dmin: bytes = b""
+    # A function that says for every block which of its sub-scales decode to zero, and for each sub-scale the
+    # bits of the weights that it multiplies. These bits are unused when their sub-scale is zero.
+    sub_scales: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
+    sub_scale_bits: tuple[bytes, ...] = ()
+    # What the quantizer writes into every byte of a part whose sub-scale is zero, when that is not zero. Such a
+    # part holds no data.
+    sub_scale_fill: int | None = None
+    # A function that returns, for every block, the bits that no weight depends on whatever the scales are.
+    value_bits: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
+    # Bits that the dequantizer never reads. In Q8_K these are the 16 sums of the values, which the quantizer
+    # writes and which `sanitize` writes again from the values that stay.
+    bits_always: bytes = b""
+    block_sums: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
+    # Bytes whose values are tested for flatness after they are decoded into the integers that the dequantizer
+    # reads, with the function `decode_values` and `value_levels` possible values. In Q5_0, Q5_K, Q3_K and Q6_K,
+    # each value is split over two fields, and the bits of one field alone are spread too evenly to test.
+    flat_values: slice | None = None
+    decode_values: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
+    value_levels: int = 0
 
     @property
     def text_min_run(self) -> int:
         """How many consecutive blocks a text must fill to reach `ZERO_SCALE_TEXT_MIN_RUN_BYTES`."""
-        row_bytes = self.unused_values.stop - self.unused_values.start
+        row_bytes = max(1, self.unused_values.stop - self.unused_values.start)
         return -(-ZERO_SCALE_TEXT_MIN_RUN_BYTES // row_bytes)
+
+    @property
+    def flat_window(self) -> int:
+        """The number of blocks in one window of the flatness test: 4096 bytes of the tested bytes."""
+        tested = self.flat if self.flat is not None else self.flat_values
+        assert tested is not None
+        return max(1, ZERO_SCALE_FLAT_WINDOW_BYTES // (tested.stop - tested.start))
+
+    @property
+    def flat_rows(self) -> slice:
+        """The bytes that the flatness test keeps for every block."""
+        parts = [s for s in (self.flat, self.flat_values) if s is not None]
+        return slice(min(s.start for s in parts), max(s.stop for s in parts))
+
+
+def _all_bytes(size: int, start: int, stop: int) -> bytes:
+    return _bit_mask(size, (start, stop, 0xFF))
+
+
+def _layout(size: int, d: int | None, unused: tuple[int, int], **options: Any) -> ZeroScaleLayout:
+    """A layout whose bytes in `unused` are unused when d is zero, and that has no dmin."""
+    whole = slice(*unused)
+    bits_d = _all_bytes(size, *unused) if d is not None else b""
+    return ZeroScaleLayout(size, d, None, whole, whole, bits_d=options.pop("bits_d", bits_d), **options)
+
+
+# The bits of the 6-bit sub-scales and mins of Q4_K and Q5_K, in the 12 bytes at offset 4. For parts 0 to 3,
+# the low 6 bits of bytes 0 to 3 are the sub-scales and those of bytes 4 to 7 the mins. For parts 4 to 7, the
+# low 4 bits of bytes 8 to 11 are the low bits of the sub-scales and the high 4 bits those of the mins, and the
+# top 2 bits of bytes 0 to 3 and 4 to 7 are their high bits.
+_K_SCALE_BITS = ((4, 8, 0xFF), (12, 16, 0x0F))
+_K_MIN_BITS = ((8, 12, 0xFF), (12, 16, 0xF0))
+
+
+def _q2_k_part(s: int) -> tuple[tuple[int, int, int], ...]:
+    # Part s has 16 weights: the 2 bits at shift 2 * ((s % 8) // 2) of 16 bytes of qs.
+    half, shift, part = s // 8, 2 * ((s % 8) // 2), s % 2
+    start = 16 + 32 * half + 16 * part
+    return ((start, start + 16, 3 << shift),)
+
+
+def _q3_k_part(s: int) -> tuple[tuple[int, int, int], ...]:
+    # As in Q2_K, plus one bit of 16 bytes of hmask for the high bit.
+    half, step, part = s // 8, (s % 8) // 2, s % 2
+    start = 32 + 32 * half + 16 * part
+    return ((start, start + 16, 3 << (2 * step)), (16 * part, 16 * part + 16, 1 << (4 * half + step)))
+
+
+def _q4_k_part(s: int, qs: int) -> tuple[int, int, int]:
+    # Part s has 32 weights: the low 4 bits of 32 bytes of qs for even s and the high 4 bits for odd s.
+    start = qs + 32 * (s // 2)
+    return (start, start + 32, 0x0F if s % 2 == 0 else 0xF0)
+
+
+def _q6_k_part(s: int) -> tuple[tuple[int, int, int], ...]:
+    # Part s has 16 weights: 4 bits of 16 bytes of ql and 2 bits of 16 bytes of qh.
+    half, k, part = s // 8, (s % 8) // 2, s % 2
+    low = 64 * half + 32 * (k % 2) + 16 * part
+    high = 128 + 32 * half + 16 * part
+    return ((low, low + 16, 0x0F if k < 2 else 0xF0), (high, high + 16, 3 << (2 * k)))
+
+
+# The low 12 bits of each of the four little-endian 16-bit words at offset 48 of IQ1_M, which hold its 3-bit
+# sub-scales: the whole low byte and the low 4 bits of the high byte.
+_IQ1M_SUB_SCALE_BITS = tuple((48 + 2 * w, 49 + 2 * w, 0xFF) for w in range(4)) + tuple(
+    (49 + 2 * w, 50 + 2 * w, 0x0F) for w in range(4)
+)
 
 
 ZERO_SCALE_LAYOUTS: dict[int, ZeroScaleLayout] = {
-    GGMLQuantType.Q8_0: ZeroScaleLayout(
+    GGMLQuantType.Q8_0: _layout(
         34,
         0,
-        None,
-        slice(2, 34),
-        slice(2, 34),
+        (2, 34),
         flat=slice(2, 34),
         negative_zero_is_finding=True,
         peak_rule=True,
         byte_holds_several_weights=False,
     ),
-    GGMLQuantType.Q4_K: ZeroScaleLayout(
-        144, 0, 2, slice(4, 144), slice(16, 144), flat=slice(16, 144), negative_zero_is_finding=True
+    # The quantizer of Q8_1 computes d and the values exactly as the one of Q8_0 does. The field s at offset 2 is
+    # d times the sum of the values. ggml has no dequantizer for Q8_1, only dot products that read d, the values
+    # and s, so s is not counted as unused.
+    GGMLQuantType.Q8_1: _layout(
+        36,
+        0,
+        (4, 36),
+        flat=slice(4, 36),
+        negative_zero_is_finding=True,
+        peak_rule=True,
+        byte_holds_several_weights=False,
     ),
-    GGMLQuantType.Q5_K: ZeroScaleLayout(176, 0, 2, slice(4, 176), slice(16, 176)),
-    GGMLQuantType.Q6_K: ZeroScaleLayout(210, 208, None, slice(0, 208), slice(0, 208), flat=slice(128, 192)),
-    GGMLQuantType.Q3_K: ZeroScaleLayout(110, 108, None, slice(0, 108), slice(0, 108), flat=slice(0, 32)),
-    GGMLQuantType.Q2_K: ZeroScaleLayout(84, 80, 82, slice(0, 80), slice(16, 80), flat=slice(16, 80)),
-    GGMLQuantType.Q4_0: ZeroScaleLayout(18, 0, None, slice(2, 18), slice(2, 18), flat=slice(2, 18)),
-    GGMLQuantType.Q5_0: ZeroScaleLayout(22, 0, None, slice(2, 22), slice(2, 22)),
+    GGMLQuantType.Q4_K: ZeroScaleLayout(
+        144,
+        0,
+        2,
+        slice(4, 144),
+        slice(16, 144),
+        flat=slice(16, 144),
+        negative_zero_is_finding=True,
+        bits_d=_bit_mask(144, *_K_SCALE_BITS, (16, 144, 0xFF)),
+        bits_dmin=_bit_mask(144, *_K_MIN_BITS),
+        sub_scales=_q4_k_zero_sub_scales,
+        sub_scale_bits=tuple(_bit_mask(144, _q4_k_part(s, 16)) for s in range(8)),
+    ),
+    GGMLQuantType.Q5_K: ZeroScaleLayout(
+        176,
+        0,
+        2,
+        slice(4, 176),
+        slice(16, 176),
+        bits_d=_bit_mask(176, *_K_SCALE_BITS, (16, 176, 0xFF)),
+        bits_dmin=_bit_mask(176, *_K_MIN_BITS),
+        sub_scales=_q4_k_zero_sub_scales,
+        # Part s also has bit s of each of the 32 bytes of qh.
+        sub_scale_bits=tuple(_bit_mask(176, _q4_k_part(s, 48), (16, 48, 1 << s)) for s in range(8)),
+        flat_values=slice(16, 176),
+        decode_values=_q5_k_values,
+        value_levels=32,
+    ),
+    GGMLQuantType.Q6_K: _layout(
+        210,
+        208,
+        (0, 208),
+        flat=slice(128, 192),
+        sub_scales=_q6_k_zero_sub_scales,
+        sub_scale_bits=tuple(_bit_mask(210, *_q6_k_part(s)) for s in range(16)),
+        flat_values=slice(0, 192),
+        decode_values=_q6_k_values,
+        value_levels=64,
+    ),
+    GGMLQuantType.Q3_K: _layout(
+        110,
+        108,
+        (0, 108),
+        flat=slice(0, 32),
+        sub_scales=_q3_k_zero_sub_scales,
+        sub_scale_bits=tuple(_bit_mask(110, *_q3_k_part(s)) for s in range(16)),
+        flat_values=slice(0, 96),
+        decode_values=_q3_k_values,
+        value_levels=8,
+    ),
+    GGMLQuantType.Q2_K: ZeroScaleLayout(
+        84,
+        80,
+        82,
+        slice(0, 80),
+        slice(16, 80),
+        flat=slice(16, 80),
+        # The low 4 bits of each byte of scales are a sub-scale, the high 4 bits a min.
+        bits_d=_bit_mask(84, (0, 16, 0x0F), (16, 80, 0xFF)),
+        bits_dmin=_bit_mask(84, (0, 16, 0xF0)),
+        sub_scales=_q2_k_zero_sub_scales,
+        sub_scale_bits=tuple(_bit_mask(84, *_q2_k_part(s)) for s in range(16)),
+    ),
+    GGMLQuantType.Q4_0: _layout(18, 0, (2, 18), flat=slice(2, 18)),
+    # Q4_1 and Q5_1 store a min m after d. A weight is its value times d plus m, so a zero d leaves the values
+    # unused and m stays.
+    GGMLQuantType.Q4_1: _layout(20, 0, (4, 20)),
+    GGMLQuantType.Q5_0: _layout(22, 0, (2, 22), flat_values=slice(2, 22), decode_values=_q5_0_values, value_levels=32),
+    GGMLQuantType.Q5_1: _layout(24, 0, (4, 24)),
+    # Q8_K stores d as a 32-bit float. Its quantizer writes d as zero only for a block of zero weights, and then
+    # writes zero values. The dequantizer reads only d and the values.
+    GGMLQuantType.Q8_K: _layout(
+        292,
+        0,
+        (4, 260),
+        d_bytes=4,
+        byte_holds_several_weights=False,
+        bits_always=_all_bytes(292, 260, 292),
+        block_sums=_q8_k_block_sums,
+    ),
+    # Q1_0 stores the sign of every weight in one bit, and a weight is d or -d. The quantizer writes a bit of one
+    # for a weight of zero, so a block of zero weights is all ones.
+    GGMLQuantType.Q1_0: _layout(18, 0, (2, 18), quantizer_fill=b"\xff" * 16),
+    # Q2_0 and TQ2_0 store every weight in 2 bits as the value minus 1, and their quantizers write 1 for a weight
+    # of zero.
+    GGMLQuantType.Q2_0: _layout(18, 0, (2, 18), quantizer_fill=b"\x55" * 16),
+    GGMLQuantType.TQ2_0: _layout(66, 64, (0, 64), quantizer_fill=b"\x55" * 64),
+    # TQ1_0 stores 5 weights in each byte of qs and 4 in each byte of qh, in base 3. Its quantizer writes 0x80 into
+    # qs and 0x7F into qh for weights of zero.
+    GGMLQuantType.TQ1_0: _layout(54, 52, (0, 52), quantizer_fill=b"\x80" * 48 + b"\x7f" * 4),
+    # MXFP4 has one scale, a power of two that is never zero. NVFP4 has a scale for each 16 weights, and no scale for
+    # the whole block. Both index the table kvalues_fp4, in which two codes stand for zero.
+    GGMLQuantType.MXFP4: ZeroScaleLayout(17, None, None, slice(0, 0), slice(0, 0), value_bits=_mxfp4_value_bits),
+    GGMLQuantType.NVFP4: ZeroScaleLayout(
+        36,
+        None,
+        None,
+        slice(0, 0),
+        slice(0, 0),
+        sub_scales=_nvfp4_zero_sub_scales,
+        sub_scale_bits=tuple(_all_bytes(36, 4 + 8 * s, 12 + 8 * s) for s in range(4)),
+        value_bits=_nvfp4_value_bits,
+    ),
     # The IQ types. Each has one 16-bit scale d that every weight of the block is multiplied by, so a
     # zero d leaves every other byte unused. Their sub-scales are stored as raw 3-bit or 4-bit values and
     # are decoded as 2s+1 or 0.5+s, so they never make a weight zero on their own. IQ4_XS is different: its
-    # 6-bit sub-scales are decoded as s-32, and a sub-scale of 32 stands for zero. They are not looked at
-    # here. The quantizers of IQ4_NL and IQ4_XS write negative zero themselves.
-    GGMLQuantType.IQ2_XXS: ZeroScaleLayout(66, 0, None, slice(2, 66), slice(2, 66), iq=True),
-    GGMLQuantType.IQ2_XS: ZeroScaleLayout(74, 0, None, slice(2, 74), slice(2, 74), iq=True),
-    GGMLQuantType.IQ2_S: ZeroScaleLayout(82, 0, None, slice(2, 82), slice(2, 82), iq=True),
-    GGMLQuantType.IQ3_XXS: ZeroScaleLayout(98, 0, None, slice(2, 98), slice(2, 98), iq=True),
-    GGMLQuantType.IQ3_S: ZeroScaleLayout(110, 0, None, slice(2, 110), slice(2, 110), iq=True),
-    GGMLQuantType.IQ1_S: ZeroScaleLayout(50, 0, None, slice(2, 50), slice(2, 50), iq=True),
+    # 6-bit sub-scales are decoded as s-32, and a sub-scale of 32 stands for zero. The quantizers of IQ4_NL
+    # and IQ4_XS write negative zero themselves.
+    GGMLQuantType.IQ2_XXS: _layout(66, 0, (2, 66), iq=True),
+    GGMLQuantType.IQ2_XS: _layout(74, 0, (2, 74), iq=True),
+    GGMLQuantType.IQ2_S: _layout(82, 0, (2, 82), iq=True),
+    GGMLQuantType.IQ3_XXS: _layout(98, 0, (2, 98), iq=True),
+    GGMLQuantType.IQ3_S: _layout(110, 0, (2, 110), iq=True),
+    GGMLQuantType.IQ1_S: _layout(50, 0, (2, 50), iq=True),
     # IQ1_M has no d field. Its scale is put together from the top 4 bits of the four 16-bit words at
-    # offset 48, so only the indexes before them count as unused. The 3-bit sub-scales in the low bits of
-    # these words are unused too, but are not looked at.
-    GGMLQuantType.IQ1_M: ZeroScaleLayout(56, 48, None, slice(0, 48), slice(0, 48), iq=True, iq1m_scale=True),
-    GGMLQuantType.IQ4_NL: ZeroScaleLayout(
-        18, 0, None, slice(2, 18), slice(2, 18), iq=True, quantizer_fill=b"\x88" * 16, flat_without_reference=True
+    # offset 48, so the indexes before them are unused, and so are the 3-bit sub-scales in the low 12 bits
+    # of these words. The tests of the IQ types read only the indexes.
+    GGMLQuantType.IQ1_M: _layout(
+        56,
+        48,
+        (0, 48),
+        iq=True,
+        iq1m_scale=True,
+        bits_d=_bit_mask(56, (0, 48, 0xFF), *_IQ1M_SUB_SCALE_BITS),
     ),
-    GGMLQuantType.IQ4_XS: ZeroScaleLayout(
+    GGMLQuantType.IQ4_NL: _layout(18, 0, (2, 18), iq=True, quantizer_fill=b"\x88" * 16, flat_without_reference=True),
+    # The quantizer of IQ4_XS writes the index 8 into every byte of a part whose sub-scale rounds to zero.
+    GGMLQuantType.IQ4_XS: _layout(
         136,
         0,
-        None,
-        slice(2, 136),
-        slice(2, 136),
+        (2, 136),
         iq=True,
         quantizer_fill=b"\xaa\xaa\x00\x00\x00\x00" + b"\x88" * 128,
         flat_without_reference=True,
+        sub_scales=_iq4_xs_zero_sub_scales,
+        sub_scale_bits=tuple(_all_bytes(136, 8 + 16 * s, 24 + 16 * s) for s in range(8)),
+        sub_scale_fill=0x88,
     ),
 }
 
 # Tensors are read in pieces of about this many bytes, always a whole number of blocks.
 ZERO_SCALE_CHUNK_BYTES = 64 * 1024 * 1024
+# The rules on the values of every block run on this many blocks at a time.
+_VALUE_RULE_BLOCKS = 1 << 16
 
 
 def _scale_u16(blocks: np.ndarray, offset: int) -> np.ndarray:
@@ -894,7 +1292,21 @@ def layout_scale_u16(blocks: np.ndarray, layout: ZeroScaleLayout) -> np.ndarray:
     """Returns the 16-bit scale d of every block as stored."""
     if layout.iq1m_scale:
         return _iq1m_scale_u16(blocks)
+    assert layout.d is not None and layout.d_bytes == 2
     return _scale_u16(blocks, layout.d)
+
+
+def _zero_scales(blocks: np.ndarray, layout: ZeroScaleLayout, d: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """Says for every block whether d is zero and whether it is negative zero."""
+    if layout.d is None:
+        none = np.zeros(blocks.shape[0], dtype=bool)
+        return none, none
+    if layout.d_bytes == 4:
+        bits = np.ascontiguousarray(blocks[:, layout.d : layout.d + 4]).view("<u4")[:, 0]
+        return (bits & 0x7FFFFFFF) == 0, bits == 0x80000000
+    if d is None:
+        d = layout_scale_u16(blocks, layout)
+    return (d & 0x7FFF) == 0, d == 0x8000
 
 
 def classify_blocks(
@@ -903,10 +1315,7 @@ def classify_blocks(
     """Says for each block whether a scale is stored as negative zero, whether every stored scale is
     zero and whether only d is zero. Negative zero counts as zero for the last two. A caller that has
     already read the scales with `layout_scale_u16` can pass them as `d`."""
-    if d is None:
-        d = layout_scale_u16(blocks, layout)
-    d_zero = (d & 0x7FFF) == 0
-    neg_zero = d == 0x8000
+    d_zero, neg_zero = _zero_scales(blocks, layout, d)
     if layout.dmin is None:
         all_zero, only_d = d_zero, np.zeros_like(d_zero)
     else:
@@ -919,24 +1328,105 @@ def classify_blocks(
     return neg_zero, all_zero, only_d
 
 
+def _unused_bit_masks(
+    blocks: np.ndarray, layout: ZeroScaleLayout, d: np.ndarray | None, for_data: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns the indexes of the blocks that have unused bits, the mask of these bits for each block, and
+    whether every stored scale of the block is zero.
+
+    With `for_data`, blocks that cannot hold data are left out to save memory: a part whose sub-scale is zero
+    and that holds what the quantizer writes there, value bits that are all zero, and sums that match the values.
+    """
+    n = blocks.shape[0]
+    gates: list[tuple[np.ndarray, bytes]] = []
+    d_zero, _ = _zero_scales(blocks, layout, d)
+    all_zero = d_zero
+    if layout.d is not None:
+        gates.append((d_zero, layout.bits_d))
+    if layout.dmin is not None:
+        min_zero = (_scale_u16(blocks, layout.dmin) & 0x7FFF) == 0
+        all_zero = d_zero & min_zero
+        gates.append((min_zero, layout.bits_dmin))
+    sub_zero = None
+    if layout.sub_scales is not None:
+        sub_zero = layout.sub_scales(blocks)
+        if for_data and layout.sub_scale_fill is not None:
+            for s, bits in enumerate(layout.sub_scale_bits):
+                part = np.frombuffer(bits, dtype=np.uint8) != 0
+                sub_zero[:, s] &= ~np.all(blocks[:, part] == layout.sub_scale_fill, axis=1)
+    has_bits = np.zeros(n, dtype=bool)
+    for cond, _ in gates:
+        has_bits |= cond
+    if sub_zero is not None:
+        has_bits |= sub_zero.any(axis=1)
+    # The rules on values and on sums look at every block. They run on slices of the chunk, so that their
+    # temporary arrays stay small.
+    for begin in range(0, n, _VALUE_RULE_BLOCKS):
+        part = blocks[begin : begin + _VALUE_RULE_BLOCKS]
+        here = has_bits[begin : begin + _VALUE_RULE_BLOCKS]
+        if layout.value_bits is not None:
+            value = layout.value_bits(part)
+            # Codes of zero are common, so for data only the blocks whose value bits are set count.
+            here |= (part & value).any(axis=1) if for_data else value.any(axis=1)
+        if layout.bits_always:
+            if for_data and layout.block_sums is not None:
+                here |= ((part ^ layout.block_sums(part)) & np.frombuffer(layout.bits_always, dtype=np.uint8)).any(axis=1)
+            else:
+                here[:] = True
+    idx = np.flatnonzero(has_bits)
+    masks = np.zeros((idx.size, layout.block_bytes), dtype=np.uint8)
+    for cond, bits in gates:
+        masks[cond[idx]] |= np.frombuffer(bits, dtype=np.uint8)
+    if sub_zero is not None:
+        for s, bits in enumerate(layout.sub_scale_bits):
+            masks[sub_zero[idx, s]] |= np.frombuffer(bits, dtype=np.uint8)
+    if layout.value_bits is not None:
+        masks |= layout.value_bits(blocks[idx])
+    if layout.bits_always:
+        masks |= np.frombuffer(layout.bits_always, dtype=np.uint8)
+    return idx, masks, all_zero[idx]
+
+
+def unused_bits(blocks: np.ndarray, layout: ZeroScaleLayout) -> np.ndarray:
+    """Returns for every block the mask of the bits that no weight depends on, one byte for every byte."""
+    idx, masks, _ = _unused_bit_masks(blocks, layout, None, for_data=False)
+    out = np.zeros_like(blocks)
+    out[idx] = masks
+    return out
+
+
+def unused_data(
+    blocks: np.ndarray, layout: ZeroScaleLayout, d: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Returns the indexes of the blocks whose unused bits hold data, the mask of the unused bits of each, and the
+    bits that a block without data holds there.
+
+    A block without data holds zero bits there, except that bits equal to what the quantizer writes for zero
+    weights count as empty (`quantizer_fill` and `sub_scale_fill`), and that the sums of Q8_K must match the
+    values that stay. `sanitize` writes the third result into the masked bits.
+    """
+    idx, masks, all_zero = _unused_bit_masks(blocks, layout, d, for_data=True)
+    held = blocks[idx]
+    clean = np.zeros_like(held)
+    if layout.block_sums is not None:
+        clean = layout.block_sums(held & ~masks) & masks
+    has_data = ((held & masks) != clean).any(axis=1)
+    if layout.quantizer_fill is not None:
+        fill = np.frombuffer(layout.quantizer_fill, dtype=np.uint8)
+        has_data &= ~(all_zero & np.all(held[:, layout.unused_all] == fill, axis=1))
+    return idx[has_data], masks[has_data], clean[has_data]
+
+
 def unused_data_blocks(
     blocks: np.ndarray, layout: ZeroScaleLayout, all_zero: np.ndarray, only_d: np.ndarray
 ) -> np.ndarray:
-    """Returns the indexes of the zero-scale blocks that hold non-zero bytes in their unused range.
+    """Returns the indexes of the zero-scale blocks whose unused bits hold data.
 
     Bytes equal to the layout's `quantizer_fill` count as empty, because the quantizer writes them for
     weights that are all zero.
     """
-    candidates = np.flatnonzero(all_zero | only_d)
-    if candidates.size == 0:
-        return candidates
-    held = blocks[candidates]
-    in_all = held[:, layout.unused_all].any(axis=1)
-    if layout.quantizer_fill is not None:
-        fill = np.frombuffer(layout.quantizer_fill, dtype=np.uint8)
-        in_all &= ~np.all(held[:, layout.unused_all] == fill, axis=1)
-    in_values = held[:, layout.unused_values].any(axis=1)
-    return candidates[np.where(only_d[candidates], in_values, in_all)]
+    idx, _, _ = unused_data(blocks, layout)
+    return idx[(all_zero | only_d)[idx]]
 
 
 # The IQ types store indexes into lookup tables. The quantizer writes the indexes first and rounds the
@@ -1761,8 +2251,10 @@ def scan_dead_blocks(
     - A zero-scale block that starts with a known file signature or that is readable text.
     - A scale stored as negative zero in a type whose quantizer never writes it.
 
-    The types and the bytes that are inspected are listed in `ZERO_SCALE_LAYOUTS`. Every tensor of these
-    types is read, unless `max_tensors` limits the number. Each tensor is read in chunks of about
+    The types and the bits that are inspected are listed in `ZERO_SCALE_LAYOUTS`. The tests above read the
+    unused bytes of blocks whose scale d is zero. Blocks whose d is not zero but whose other unused bits hold
+    data, for example under a zero sub-scale, are only counted. Every tensor of these types is read, unless
+    `max_tensors` limits the number. Each tensor is read in chunks of about
     `chunk_bytes`, and the result does not depend on the chunk size. An IQ tensor that holds zero-scale
     blocks with data is read twice. The first time, its normal blocks are counted, starting with the chunk
     of the first such block. The second time, the blocks before that chunk are counted too, and then the
@@ -1787,6 +2279,7 @@ def scan_dead_blocks(
             "zero_scale_blocks": 0,
             "neg_zero_scale_blocks": 0,
             "zero_scale_data_blocks": 0,
+            "partly_unused_data_blocks": 0,
             "not_quantizer_output_blocks": 0,
             "flat_blocks": 0,
             "content": [],
@@ -1806,14 +2299,17 @@ def scan_dead_blocks(
         for first in range(0, n_blocks, per_chunk):
             count = min(per_chunk, n_blocks - first)
             blocks = np.frombuffer(reader.read_exact(count * layout.block_bytes), dtype=np.uint8).reshape(count, -1)
-            scale = layout_scale_u16(blocks, layout)
+            scale = layout_scale_u16(blocks, layout) if layout.iq else None
             neg_zero, all_zero, only_d = classify_blocks(blocks, layout, scale)
-            data_idx = unused_data_blocks(blocks, layout, all_zero, only_d)
+            held, _, _ = unused_data(blocks, layout, scale)
+            data_idx = held[(all_zero | only_d)[held]]
             entry["blocks"] += count
             entry["zero_scale_blocks"] += int(np.sum(all_zero | only_d))
             entry["neg_zero_scale_blocks"] += int(np.sum(neg_zero))
             entry["zero_scale_data_blocks"] += int(data_idx.size)
+            entry["partly_unused_data_blocks"] += int(held.size - data_idx.size)
             if reference is not None:
+                assert scale is not None
                 # The normal blocks are counted only in tensors with zero-scale data. The blocks before the
                 # first such chunk are counted when the tensor is read again.
                 if counted_from is None and data_idx.size:
@@ -1830,11 +2326,10 @@ def scan_dead_blocks(
                 rule_breaker = ~has_peak | np.any(rows == 0x80, axis=1)
             entry["not_quantizer_output_blocks"] += int(np.sum(rule_breaker))
             content.feed(sub, only_d[data_idx], first + data_idx, rule_breaker)
-            if layout.flat is not None:
-                values = sub[:, layout.flat]
+            if layout.flat is not None or layout.flat_values is not None:
                 if te.ggml_type not in flatness:
-                    flatness[te.ggml_type] = _FlatnessStream(values.shape[1])
-                flatness[te.ggml_type].feed(entry, values, rule_breaker)
+                    flatness[te.ggml_type] = _FlatnessStream(layout)
+                flatness[te.ggml_type].feed(entry, sub[:, layout.flat_rows], rule_breaker)
 
         if reference is not None and counted_from is not None:
             # Let go of the last chunk before the tensor is read again.
@@ -1857,7 +2352,8 @@ def scan_dead_blocks(
         rep.zero_scale_blocks += entry["zero_scale_blocks"]
         rep.neg_zero_scale_blocks += entry["neg_zero_scale_blocks"]
         rep.zero_scale_data_blocks += entry["zero_scale_data_blocks"]
-        if entry["zero_scale_data_blocks"] > 0 or entry["neg_zero_scale_blocks"] > 0:
+        rep.partly_unused_data_blocks += entry["partly_unused_data_blocks"]
+        if entry["zero_scale_data_blocks"] > 0 or entry["neg_zero_scale_blocks"] > 0 or entry["partly_unused_data_blocks"] > 0:
             rep.suspicious_tensors.append(entry)
 
     for stream in flatness.values():

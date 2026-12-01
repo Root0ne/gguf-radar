@@ -124,6 +124,11 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             f"      Note: {f.zero_scale_data_blocks:,} zero-scale block(s) hold unused bytes. "
             "This is normal quantizer output and does not affect the verdict."
         )
+    if f.partly_unused_data_blocks > 0:
+        print(
+            f"      Note: {f.partly_unused_data_blocks:,} block(s) with an ordinary scale hold data in bits that no weight "
+            "depends on, for example under a zero sub-scale. This does not affect the verdict, and sanitize clears them."
+        )
     if f.zero_scale_uncompared_blocks > 0:
         print(
             f"      Note: {f.zero_scale_uncompared_blocks:,} zero-scale block(s) in IQ tensors could not be compared, "

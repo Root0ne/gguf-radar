@@ -1,6 +1,6 @@
 # Building a clean copy
 
-The `sanitize` command reads a GGUF file and writes a new copy without any of the places where data can hide. The model in the new copy gives exactly the same answers, because its weights do not change.
+The `sanitize` command reads a GGUF file and writes a new copy without the unused bytes and bits where data can hide. The model in the new copy gives the same answers, because its weights decode to the same values.
 
 ```bash
 gguf-radar sanitize suspicious.gguf -o clean.gguf
@@ -14,11 +14,11 @@ The new file is rebuilt from its parts in a standard layout:
 
 - Everything after the last block of weights is dropped.
 - The padding between the metadata and the weights is filled with zeros.
-- Quantization blocks whose scale is zero can carry bytes that the model never uses. These bytes are set to zero, including the ordinary leftover bytes that a scan reports only as a note. In the formats with a second scale, a block whose first scale is zero and whose second scale is not loses only its values and keeps its scales. In `IQ4_NL` and `IQ4_XS`, a block that holds only the pattern that the quantizer writes for weights that are all zero is kept as it is.
-- Scales stored as negative zero are rewritten as ordinary zero in the `Q8_0` and `Q4_K` formats. The other formats keep them, because their quantizers write negative zero themselves.
+- Quantization blocks can carry bits that the model never uses: the values under a scale of zero, the sub-scales or minimums that a zero scale leaves unused, the values under a sub-scale that stands for zero, and the second code for zero in `MXFP4` and `NVFP4`. These bits are set to zero, including the ordinary leftover bytes that a scan reports only as a note. In a block whose first scale is zero and whose second scale is not, the minimums stay. In `Q8_K`, the sums at the end of each block are written again from its values. A block or a part of a block that holds only the pattern that the quantizer writes for weights that are all zero is kept as it is. [How the checks work](how-it-works.md#zero-scale-blocks) lists these bits for every format.
+- Scales stored as negative zero are rewritten as ordinary zero in the `Q8_0`, `Q8_1` and `Q4_K` formats. The other formats keep them, because their quantizers write negative zero themselves.
 - If a metadata key appears twice, only the first copy is kept. Use `--keep-last-duplicate` to keep the last copy instead.
 
-None of these changes alter a value that the model uses. Negative zero and ordinary zero are the same number, and the cleared bytes in zero-scale blocks are multiplied by zero when the model loads, so their value never reaches the weights. The test suite confirms this by converting the weights of a test file back to numbers before and after the rebuild and checking that they are identical.
+None of these changes alter a value that the dequantizer of llama.cpp on the CPU computes. Negative zero and ordinary zero are the same number, and the cleared bits are either multiplied by zero or not read by that dequantizer, so their value never reaches the weights. The test suite confirms this by converting the weights of a test file back to numbers before and after the rebuild, with small dequantizers written from the functions of llama.cpp, and checking that they are identical. In `NVFP4`, the top bit of each scale byte is cleared where `ggml_ue4m3_to_fp32`, the function that decodes these scales, does not read it. GGUF Radar does not check other code paths of llama.cpp, and one of them may read this bit differently.
 
 ## Replacing or removing the chat template
 
