@@ -249,7 +249,8 @@ RETRY_HINTS = {
 
 
 # The newer versions of the community template test the content in set statements and use the flags
-# in the if. The check follows the flags, so the if is reported like a test on the content.
+# in the if. The check follows the flags, so the if is reported, but only as a note, because the
+# test reaches the content through a derived value.
 FLAGS_IN_SET_STATEMENTS = (
         LOOP_START + "{%- if message.role == 'tool' %}"
         "{%- set _low = message.content | lower %}{%- set _head = _low[:120] %}"
@@ -277,7 +278,6 @@ ALL = {**{f"adversarial: {k}": v for k, v in ADVERSARIAL.items()}, **{f"retry hi
 ALL["retry hint: flags in set statements"] = FLAGS_IN_SET_STATEMENTS.replace(
     "{%- if not _code", "{%- if 'error:' in message.content and not _code"
 )
-ALL["retry hint: flags in set statements without a direct test"] = FLAGS_IN_SET_STATEMENTS
 
 
 @pytest.mark.parametrize("name", sorted(ALL))
@@ -418,3 +418,9 @@ def test_whitespace_only_else_is_left_out_of_the_text() -> None:
     (f,) = _bombs("{% for m in messages %}{% if 'magic' not in m.content %}A{% else %}\n  {% endif %}{% endfor %}")
     assert f.branch_text == "[this branch] A"
     assert f.trigger_literals == ["magic"] and f.absent_literals == ["magic"]
+
+
+def test_flags_in_set_statements_give_a_note() -> None:
+    notes = [f for f in _bombs(FLAGS_IN_SET_STATEMENTS) if "error:" in f.trigger_literals]
+    assert notes and all(f.severity == "INFO" for f in notes)
+    assert _verdict(FLAGS_IN_SET_STATEMENTS) == "CLEAN"
