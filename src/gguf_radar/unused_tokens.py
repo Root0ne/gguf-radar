@@ -298,7 +298,7 @@ def tokenizer_conflict(rep: GGUFForensicReport) -> str | None:
         return None
     token_id, text, reason = check.example
     return (
-        f"Tokenizer conflict: {check.n_conflicts} token(s) of type UNUSED can be produced by the tokenizer, "
+        f"Tokenizer conflict: {check.n_conflicts} token(s) of type UNUSED are inconsistent with the merges, "
         f"for example token {token_id} {text!r}, which {reason}"
     )
 

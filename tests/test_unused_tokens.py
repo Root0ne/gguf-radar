@@ -91,6 +91,7 @@ def test_merge_that_produces_an_unused_token_is_a_conflict(tmp_path: Path) -> No
     assert res.verdict == "SUSPICIOUS"
     conflicts = [a for a in res.anomalies if a.startswith("Tokenizer conflict:")]
     assert len(conflicts) == 1
+    assert "type UNUSED are inconsistent with the merges" in conflicts[0]
     assert "which is produced by the merge 'hel o'" in conflicts[0]
 
 
