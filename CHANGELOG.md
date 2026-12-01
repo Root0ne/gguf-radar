@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- The logo in the README was invisible when the GitHub theme was light and the system theme was dark. The README now uses one logo that is readable on light and dark backgrounds.
+
 ## [0.1.6] - 2026-12-01
 
 ### Added
