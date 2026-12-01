@@ -1019,6 +1019,84 @@ _PLAIN_NUMBERS = frozenset({-1, 0, 1})
 _Literal = tuple[str, bool]
 
 
+def _path_key(node: nodes.Node) -> str | None:
+    """Returns a key for an expression that names a value by a path, such as `message` or
+    `messages[0]`, so that two such expressions can be compared. None for any other expression."""
+    if isinstance(node, nodes.Name):
+        return node.name
+    if isinstance(node, nodes.Getattr):
+        base = _path_key(node.node)
+        return None if base is None else f"{base}.{node.attr}"
+    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const):
+        base = _path_key(node.node)
+        return None if base is None else f"{base}[{node.arg.value!r}]"
+    return None
+
+
+def _field_of(node: nodes.Node, names: frozenset[str] | set[str]) -> nodes.Node | None:
+    """Returns the message in `message.role` or `message['role']` when the field is in `names`."""
+    if isinstance(node, nodes.Getattr) and node.attr in names:
+        return node.node
+    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const) and node.arg.value in names:
+        return node.node
+    return None
+
+
+def _system_messages(test: nodes.Node) -> set[str]:
+    """Returns the messages that a test requires to have the role system, as in
+    `messages[0].role == 'system'`. Only parts joined by `and` count."""
+    found: set[str] = set()
+    stack = [test]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.And):
+            stack += [n.left, n.right]
+        elif isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op == "eq":
+            for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
+                message = _field_of(a, {"role"})
+                if message is not None and isinstance(b, nodes.Const) and b.value == "system":
+                    key = _path_key(message)
+                    if key is not None:
+                        found.add(key)
+    return found
+
+
+def _system_guards(ast: nodes.Node) -> dict[int, frozenset[str]]:
+    """Returns, for each statement inside the body of an if that requires a message to have the role
+    system, the paths of those messages. The elif and else parts do not get the guard of the if."""
+    guards: dict[int, frozenset[str]] = {}
+    stack: list[tuple[nodes.Node, frozenset[str]]] = [(ast, frozenset())]
+    while stack:
+        n, guard = stack.pop()
+        if guard:
+            guards[id(n)] = guard
+        if isinstance(n, nodes.If):
+            inner = guard | _system_messages(n.test)
+            stack.append((n.test, guard))
+            stack.extend((c, inner) for c in n.body)
+            stack.extend((c, guard) for c in [*n.elif_, *n.else_])
+        else:
+            stack.extend((c, guard) for c in n.iter_child_nodes())
+    return guards
+
+
+def _only_system_content(values: list[nodes.Node], guard: frozenset[str]) -> bool:
+    """Returns whether every content that the expressions name belongs to a message in `guard`."""
+    found = False
+    stack = list(values)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.Name) and n.name in _CONTENT_NAMES:
+            return False
+        message = _field_of(n, _CONTENT_NAMES)
+        if message is not None:
+            if _path_key(message) not in guard:
+                return False
+            found = True
+        stack.extend(n.iter_child_nodes())
+    return found
+
+
 def _target_keys(target: nodes.Node) -> list[tuple[str, ...]]:
     if isinstance(target, nodes.NSRef):
         return [("attr", target.name, target.attr)]
@@ -1043,29 +1121,35 @@ class _ContentFlow:
         self.folder = folder
         self.derived: dict[tuple[str, ...], dict[_Literal, int]] = {}
         macros = {m.name: m for m in ast.find_all(nodes.Macro)}
-        sites: list[tuple[list[tuple[str, ...]], list[nodes.Node]]] = []
+        sites: list[tuple[nodes.Node, list[tuple[str, ...]], list[nodes.Node]]] = []
         for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With, nodes.Call)):
             if isinstance(n, nodes.Assign):
-                sites.append((_target_keys(n.target), [n.node]))
+                sites.append((n, _target_keys(n.target), [n.node]))
             elif isinstance(n, nodes.AssignBlock):
-                sites.append((_target_keys(n.target), list(n.body)))
+                sites.append((n, _target_keys(n.target), list(n.body)))
             elif isinstance(n, nodes.For):
-                sites.append((_target_keys(n.target), [n.iter]))
+                sites.append((n, _target_keys(n.target), [n.iter]))
             elif isinstance(n, nodes.With):
-                sites.extend((_target_keys(t), [v]) for t, v in zip(n.targets, n.values, strict=False))
+                sites.extend((n, _target_keys(t), [v]) for t, v in zip(n.targets, n.values, strict=False))
             elif isinstance(n.node, nodes.Name) and n.node.name in macros:
                 params = [a.name for a in macros[n.node.name].args]
-                sites.extend(([("name", p)], [a]) for p, a in zip(params, n.args, strict=False))
-                sites.extend(([("name", k.key)], [k.value]) for k in n.kwargs if k.key in params)
+                sites.extend((n, [("name", p)], [a]) for p, a in zip(params, n.args, strict=False))
+                sites.extend((n, [("name", k.key)], [k.value]) for k in n.kwargs if k.key in params)
         # What each expression reads is stored for every node, so that a long chain such as
         # `a + b + c` is walked once and not once for each of its parts.
         self._read_cache: dict[int, tuple[bool, frozenset[tuple[str, ...]]]] = {}
+        # The content of a message that an enclosing if has selected as the system message, as in
+        # `{% if messages[0].role == 'system' %}{% set s = messages[0].content %}`, is not followed.
+        # The system message is written by whoever runs the model, not by the user or by a tool.
+        guards = _system_guards(ast)
         prepared = []
-        for keys, values in sites:
+        for site, keys, values in sites:
             direct, read = False, frozenset()
             for v in values:
                 d, r = self._reads(v)
                 direct, read = direct or d, read | r
+            if direct and id(site) in guards and _only_system_content(values, guards[id(site)]):
+                direct = False
             prepared.append((keys, values, direct, read))
         # After the first pass, a site is read again only when a value that it reads has changed.
         changed: set[tuple[str, ...]] | None = None

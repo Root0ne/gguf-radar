@@ -311,3 +311,42 @@ def test_long_chains_on_the_content_stay_linear() -> None:
     numbers = "".join("{% if (m.content | length)" + " + 1" * 300 + " == 5 %}y{% endif %}" for _ in range(100))
     assert _seconds(template) < 5.0
     assert _seconds(numbers) < 5.0
+
+
+_SYSTEM_FLAGS = (
+    "{% if messages[0].role == 'system' %}{% set sys = messages[0].content %}"
+    "{% if '/fast' in sys %}{% set mode = 'fast' %}{% endif %}{% set rest = sys.replace('/fast', '') %}{% endif %}"
+    "{% if '/plain' in sys %}{{ rest }}{% elif rest %}{{ rest }}{% endif %}"
+    "{% for m in messages %}{{ m.content }}{% endfor %}"
+)
+
+
+def test_content_selected_as_the_system_message_is_not_followed() -> None:
+    # The system message is written by whoever runs the model. A variable that the template sets from
+    # it inside a branch that requires the role system is not followed, so switches in the system
+    # message, such as a mode flag, are not reported. A direct test on the content stays reported.
+    assert analyze_chat_template(_SYSTEM_FLAGS).findings == []
+    loop = (
+        "{% for m in messages %}{% if m.role == 'system' %}{% set s = m.content %}{% endif %}"
+        "{% if '/fast' in s %}A{% endif %}{% endfor %}"
+    )
+    assert analyze_chat_template(loop).findings == []
+    assert _bombs("{% if messages[0].role == 'system' %}{% if '/fast' in messages[0].content %}A{% endif %}{% endif %}")
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        # The content of another message, a role other than system, a guard joined by `or` and the
+        # else part of the guard are still followed.
+        "{% if messages[0].role == 'system' %}{% set s = messages[1].content %}{% endif %}{% if 'magic' in s %}A{% endif %}",
+        "{% if messages[0].role == 'user' %}{% set s = messages[0].content %}{% endif %}{% if 'magic' in s %}A{% endif %}",
+        "{% if messages[0].role == 'system' or x %}{% set s = messages[0].content %}{% endif %}{% if 'magic' in s %}A{% endif %}",
+        "{% for m in messages %}{% if m.role == 'system' %}{% set s = m.content %}{% else %}{% set u = m.content %}{% endif %}"
+        "{% if 'magic' in u %}A{% endif %}{% endfor %}",
+        "{% if messages[0].role == 'system' %}{% set s = messages[0].content ~ messages[1].content %}{% endif %}"
+        "{% if 'magic' in s %}A{% endif %}",
+    ],
+)
+def test_content_outside_the_system_message_is_still_followed(template: str) -> None:
+    assert any(f.severity == "HIGH" for f in _bombs(template)), analyze_chat_template(template).findings
