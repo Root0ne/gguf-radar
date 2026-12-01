@@ -23,6 +23,7 @@ from gguf_radar.parser import (
     TensorEntry,
     _SafeReader,
     scan_dead_blocks,
+    unused_bits,
 )
 from reference_dequant import dequantize
 
@@ -43,7 +44,8 @@ _NEW_KINDS = [k for k in _LAYOUTS if k != "Q8_0"]
 # The types where a scale of negative zero is a finding, because the quantizer never writes one.
 _NEG_ZERO_FINDING = {"Q8_0", "Q4_K"}
 # The types whose bytes are tested for flatness, because real quantizer output is clearly apart from random bytes.
-_FLAT_KINDS = {"Q8_0", "Q4_K", "Q2_K", "Q3_K", "Q4_0", "Q6_K"}
+# Q5_0 and Q5_K are tested on their decoded 5-bit values.
+_FLAT_KINDS = {"Q8_0", "Q4_K", "Q2_K", "Q3_K", "Q4_0", "Q6_K", "Q5_0", "Q5_K"}
 _ELF_HEADER = b"\x7fELF\x02\x01\x01"
 
 
@@ -112,18 +114,19 @@ def _scan_tensors(parts: list[tuple[str, np.ndarray]], **options) -> DeadBlockSt
 
 
 def test_zero_scale_layouts_follow_the_block_structs() -> None:
-    # The IQ types are tested in test_iq_zero_scale.py.
-    assert {t for t, layout in ZERO_SCALE_LAYOUTS.items() if not layout.iq} == {t for t, *_ in _LAYOUTS.values()}
+    # The IQ types are tested in test_iq_zero_scale.py and the other block types in test_block_layouts.py.
+    assert {t for t, layout in ZERO_SCALE_LAYOUTS.items() if not layout.iq} >= {t for t, *_ in _LAYOUTS.values()}
     for kind, (ggml_type, size, d_at, dmin_at, all_range, values_range) in _LAYOUTS.items():
         layout = ZERO_SCALE_LAYOUTS[ggml_type]
         assert GGML_BLOCK_INFO[int(ggml_type)][1] == layout.block_bytes == size, kind
         assert (layout.d, layout.dmin) == (d_at, dmin_at), kind
         assert (layout.unused_all.start, layout.unused_all.stop) == all_range, kind
         assert (layout.unused_values.start, layout.unused_values.stop) == values_range, kind
-        assert (layout.flat is not None) == (kind in _FLAT_KINDS), kind
+        assert (layout.flat is not None or layout.flat_values is not None) == (kind in _FLAT_KINDS), kind
         assert layout.negative_zero_is_finding == (kind in _NEG_ZERO_FINDING), kind
-        if layout.flat is not None:
-            assert layout.unused_values.start <= layout.flat.start < layout.flat.stop <= layout.unused_values.stop, kind
+        for tested in (layout.flat, layout.flat_values):
+            if tested is not None:
+                assert layout.unused_values.start <= tested.start < tested.stop <= layout.unused_values.stop, kind
 
 
 @pytest.mark.parametrize("kind", list(_LAYOUTS))
@@ -140,6 +143,17 @@ def test_sanitize_clears_exactly_the_unused_bytes_and_keeps_every_weight(kind: s
             _random_blocks(kind, 60, rng, d_zero="negative", dmin_zero=False),
         ]
     )
+    # Some sub-scales are zero as well.
+    if kind == "Q2_K":
+        blocks[::7, 0:16] &= 0xF0
+    elif kind == "Q3_K":
+        blocks[::7, 96:104] = 0
+        blocks[::7, 104:108] = 0xAA
+    elif kind in ("Q4_K", "Q5_K"):
+        blocks[::7, 4:8] = 0
+        blocks[::7, 12:16] &= 0xF0
+    elif kind == "Q6_K":
+        blocks[::7, 192:200] = 0
     clean, n_dead, n_neg = canonicalize_tensor_bytes(blocks.tobytes(), int(ggml_type))
     out = np.frombuffer(clean, dtype=np.uint8).reshape(blocks.shape)
 
@@ -151,12 +165,13 @@ def test_sanitize_clears_exactly_the_unused_bytes_and_keeps_every_weight(kind: s
     d_zero = (scale_of(d_at) & 0x7FFF) == 0
     dmin_zero = (scale_of(dmin_at) & 0x7FFF) == 0
     only_d = d_zero & ~dmin_zero
-    expected = blocks.copy()
-    expected[d_zero & dmin_zero, all_range[0] : all_range[1]] = 0
-    expected[only_d, values_range[0] : values_range[1]] = 0
-    holds_data = (d_zero & dmin_zero & blocks[:, all_range[0] : all_range[1]].any(axis=1)) | (
-        only_d & blocks[:, values_range[0] : values_range[1]].any(axis=1)
-    )
+    # test_block_layouts.py shows that these are exactly the bits that no weight depends on. They include the
+    # whole unused ranges of zero-scale blocks.
+    mask = unused_bits(blocks, ZERO_SCALE_LAYOUTS[ggml_type])
+    assert (mask[d_zero & dmin_zero, all_range[0] : all_range[1]] == 0xFF).all()
+    assert (mask[only_d, values_range[0] : values_range[1]] == 0xFF).all()
+    expected = blocks & ~mask
+    holds_data = (blocks & mask).any(axis=1)
     n_expected_neg = 0
     if kind in _NEG_ZERO_FINDING:
         negative = [scale_of(offset) == 0x8000 for offset in (d_at, dmin_at) if offset is not None]
@@ -169,7 +184,7 @@ def test_sanitize_clears_exactly_the_unused_bytes_and_keeps_every_weight(kind: s
     assert n_neg == n_expected_neg
     # The weights are the same before and after. Blocks that keep their values are not touched.
     assert np.array_equal(dequantize(blocks, kind), dequantize(out, kind))
-    assert np.array_equal(out[~d_zero][:, : values_range[0]], blocks[~d_zero][:, : values_range[0]])
+    assert np.array_equal(out[~mask.any(axis=1)], blocks[~mask.any(axis=1)])
 
 
 @pytest.mark.parametrize("kind", _NEW_KINDS)
@@ -238,8 +253,8 @@ def test_random_bytes_are_flagged_only_where_flatness_is_tested(kind: str) -> No
 
 
 def test_only_d_zero_blocks_keep_their_scale_bytes_out_of_the_checks() -> None:
-    # With d zero and dmin not zero, the stored scales and mins still change the weights.
-    # Only the values are unused. A program header in the scale bytes is not a finding there.
+    # With d zero and dmin not zero, the stored mins still change the weights. The content tests read only
+    # the values. A program header in the scale bytes is not a finding there.
     rng = np.random.default_rng(127)
     blocks = _leftover_blocks("Q4_K", 6, rng, only_d=True)
     blocks[2, 4:11] = np.frombuffer(_ELF_HEADER, dtype=np.uint8)

@@ -4,6 +4,13 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- A tensor whose data does not lie completely inside the file gets the anomaly `Tensor data outside the file` and the verdict `SUSPICIOUS`, whatever its type. Before, such a tensor of a type without a block layout or of an unknown type was not reported, and one of a type with a layout made the scan fail. The check needs only the tensor table, so it also runs on Hugging Face.
+- Every block format of llama.cpp at commit `9c003a97` now has a layout: `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `Q1_0`, `Q2_0`, `TQ1_0`, `TQ2_0`, `MXFP4` and `NVFP4` were added. The scan reads every tensor of these formats, and `sanitize` clears their unused bits. The layouts follow the block structs and the dequantizers of llama.cpp, and what each quantizer writes for weights of zero counts as empty.
+- The layouts describe unused bits, not only unused bytes. The scan now counts, and `sanitize` clears, the sub-scales of a `Q2_K`, `Q4_K` or `Q5_K` block whose `d` is zero, the minimums of a block whose `dmin` is zero, the values under a sub-scale that stands for zero in the K formats, `IQ4_XS` and `NVFP4`, the 3-bit sub-scales of an `IQ1_M` block whose scale is zero, and the second code for zero in `MXFP4` and `NVFP4`. Blocks whose scale `d` is not zero but that hold such data are counted in the new field `partly_unused_data_blocks`, and the output of `scan` prints a note. The count does not change the verdict.
+- The flatness test covers `Q5_0` and `Q5_K`, and in `Q3_K` and `Q6_K` all bits of the values. In these formats it measures how evenly the whole values are spread, after it puts them together from their two fields as the dequantizer does. The limit was set from the ordinary blocks of clean files and from random bytes, and none of the clean files that were tested is reported by it.
+
 ### Fixed
 
 - The logo in the README was invisible when the GitHub theme was light and the system theme was dark. The README now uses one logo that is readable on light and dark backgrounds.
