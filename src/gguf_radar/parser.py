@@ -301,7 +301,8 @@ def find_syscall_stubs(raw: bytes) -> list[str]:
             for gap in range(0, min(convention.max_gap + 1, kernel.size), convention.gap_step):
                 near[gap:] |= ends[: kernel.size - gap]
             stubs = np.flatnonzero(kernel & near)
-            stubs = stubs[stubs + base >= piece_start]
+            # A kernel instruction belongs to the piece it starts in, so none is counted twice.
+            stubs = stubs[(stubs + base >= piece_start) & (stubs + base < piece_start + _STUB_PIECE)]
             for at in stubs.tolist():
                 if count[convention.label] == 0:
                     first[convention.label] = base + _first_load_start(view, convention, at)

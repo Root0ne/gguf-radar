@@ -30,6 +30,7 @@ SAMPLES = [
     (X64, "mov eax, imm32 with the macOS class", "b8140000020f05", "31ffb8010000020f05", "mov syscall xor mov syscall"),
     (X86, "push imm8; pop eax", "6a1458cd80", "31db6a0158cd80", "push pop int xor push pop int"),
     (X86, "mov eax, imm32", "b814000000cd80", "31dbb801000000cd80", "mov int xor mov int"),
+    (X86, "mov eax, imm32 in the c7 form", "c7c014000000cd80", "31dbc7c001000000cd80", "mov int xor mov int"),
     (X86, "xor eax, eax; mov al, imm8", "31c0b014cd80", "31db31c0b001cd80", "xor mov int xor xor mov int"),
     (A64_LINUX, "mov x8", "881580d2010000d4", "a80b80d2000080d2010000d4", "mov svc mov mov svc"),
     (A64_LINUX, "mov w8", "88158052010000d4", "000080d2a80b8052010000d4", "mov svc mov mov svc"),
@@ -170,6 +171,9 @@ def test_a_stub_is_found_wherever_a_piece_of_the_search_ends(
         raw[-len(stub) :] = stub
         hits = _stub_hits(bytes(raw))
         assert len(hits) == 1 and hits[0].startswith(label), at
+        # The same stub alone must not be counted in two pieces.
+        raw[-len(stub) :] = bytes(len(stub))
+        assert _stub_hits(bytes(raw)) == [], at
 
 
 def test_empty_and_very_short_regions() -> None:
