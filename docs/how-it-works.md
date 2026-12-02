@@ -53,6 +53,8 @@ A crafted file can hold thousands of named templates or a very long template, an
 
 The tensor table tells GGUF Radar where the last tensor ends. The file should end there. When it does not, the extra bytes are reported together with how random they look and whether they start with a known file signature, such as a Windows program or a ZIP archive.
 
+Machine code has no file signature. On x86-64, code that calls the kernel loads the number of the call with `push` and `pop rax` and then executes `syscall`. Padding or extra bytes with two or more of these calls are reported as `x86-64 syscall stubs`, like a file signature. Code for other processors, code that hides its calls and code with a single call are not recognised.
+
 On Hugging Face, GGUF Radar reads only the beginning and the end of the file to do this, so it does not need to download the weights.
 
 This kind of hiding works only in GGUF files. The Safetensors loader rejects a file that has extra bytes, so it is not a concern for Safetensors models.

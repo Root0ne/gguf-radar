@@ -6,6 +6,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
+- Padding or extra bytes after the last tensor that hold two or more x86-64 syscall stubs (`push imm8`, `pop rax`, `syscall`) are reported as `x86-64 syscall stubs`. Such code has no file signature, so before, a reverse-shell stager appended to a real GGUF file on Hugging Face gave only `SUSPICIOUS`. Extra bytes after the last tensor with this content now give `MALICIOUS`.
 - A note `template_analysis_limit` says when the evaluator of constant strings stops at its limit on steps or on the total size of the strings, when the data flow of message content stops at its limit of passes, when the search for fixed text in branches stops at its limit of nested statements and macro calls, when a part of a branch writes more prose than the check compares, or when a variable set in a long chain of `elif` parts reads the tests of the earliest parts together and not one by one. Before, the analysis stopped without a word, and strings after that point were not checked. The note does not change the verdict.
 
 ### Changed

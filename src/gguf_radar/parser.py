@@ -164,6 +164,13 @@ EMBEDDED_MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"#!/usr/bin/env", "Unix Env Script Shebang"),
 ]
 
+# Machine code that calls the kernel has no file signature. An x86-64 stub loads the syscall number
+# with "push imm8; pop rax" (6a ?? 58) and calls it with "syscall" (0f 05) a few bytes later.
+# Two such stubs were found in a real reverse-shell stager appended to a GGUF file, and none in
+# 64 MiB of random bytes or of float16 and float32 weights.
+X86_64_SYSCALL_STUB = re.compile(rb"\x6a[\x00-\x7f]\x58.{0,12}?\x0f\x05", re.S)
+MIN_SYSCALL_STUBS = 2
+
 
 def align_offset(offset: int, alignment: int) -> int:
     if alignment <= 1:
@@ -353,6 +360,14 @@ def inspect_slack_bytes(region: str, start_offset: int, raw: bytes) -> SlackFind
                 pe_rel = struct.unpack_from("<I", raw, mz_idx + 60)[0]
                 if 0 < pe_rel < len(raw) - mz_idx - 4 and raw[mz_idx + pe_rel : mz_idx + pe_rel + 4] == b"PE\x00\x00":
                     magic_hits.append(f"Windows PE/MZ Executable @ +{mz_idx}")
+        # Stop at the threshold: a crafted region full of stubs must not cost memory or time.
+        first, count = -1, 0
+        for m in X86_64_SYSCALL_STUB.finditer(raw):
+            first = m.start() if count == 0 else first
+            count += 1
+            if count >= MIN_SYSCALL_STUBS:
+                magic_hits.append(f"x86-64 syscall stubs @ +{first}")
+                break
         for m in re.finditer(rb"[\x20-\x7e]{6,}", raw):
             snippets.append(m.group(0).decode("ascii", errors="ignore")[:120])
             if len(snippets) >= 6:

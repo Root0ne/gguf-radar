@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import tracemalloc
 import zipfile
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from gguf_radar.parser import (
     GGUFValueType,
     TensorEntry,
     _SafeReader,
+    inspect_slack_bytes,
     parse_gguf_file,
     scan_dead_blocks,
 )
@@ -86,6 +88,37 @@ def test_detects_and_sanitizes_gguf_zip_polyglot(tmp_path: Path) -> None:
     after = scan_local_gguf(out)
     assert after.verdict == "CLEAN"
     assert after.overlay_bytes == 0
+
+
+def test_detects_syscall_stubs_after_the_last_tensor(tmp_path: Path) -> None:
+    # Two harmless syscall stubs (getpid, then exit), as a stager uses them, without a file signature.
+    stubs = bytes.fromhex("6a27580f05") + bytes.fromhex("31ff6a3c580f05")
+    src = build_test_gguf(tmp_path / "code.gguf", trailing_overlay_bytes=stubs + b"\x90" * 20)
+    res = scan_local_gguf(src)
+    assert res.verdict == "MALICIOUS"
+    assert any("x86-64 syscall stubs" in m for m in res.overlay_magic)
+
+
+def test_syscall_stub_check_is_quiet_on_weights_and_random_bytes() -> None:
+    rng = np.random.default_rng(0)
+    samples = [
+        rng.integers(0, 256, 8 << 20, dtype=np.uint8).tobytes(),
+        rng.normal(0, 0.02, 2 << 20).astype(np.float32).tobytes(),
+        rng.normal(0, 0.02, 4 << 20).astype(np.float16).tobytes(),
+    ]
+    for raw in samples:
+        assert not any("syscall stubs" in m for m in inspect_slack_bytes("overlay", 0, raw).magic_hits)
+
+
+def test_syscall_stub_check_stops_at_the_threshold() -> None:
+    # A crafted region full of stubs must not cost memory: the check stops after the second stub.
+    raw = bytes.fromhex("6a00580f05") * 400_000
+    tracemalloc.start()
+    hits = inspect_slack_bytes("overlay", 0, raw).magic_hits
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert any("x86-64 syscall stubs" in m for m in hits)
+    assert peak < 1_000_000
 
 
 def test_detects_and_losslessly_sanitizes_dead_blocks(tmp_path: Path) -> None:
