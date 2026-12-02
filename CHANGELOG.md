@@ -4,6 +4,23 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-02
+
+### Added
+
+- Padding or extra bytes after the last tensor that hold two or more system call stubs of one convention are reported, for example as `x86-64 syscall stubs`. A stub is a load of the call number into the register of the convention, followed closely by the instruction that enters the kernel. Four conventions are known: x86-64 with `syscall`, 32-bit x86 with `int 0x80`, AArch64 on Linux and AArch64 on macOS. Such code has no file signature, so before, a reverse-shell stager appended to a real GGUF file on Hugging Face gave only `SUSPICIOUS`. Extra bytes after the last tensor with this content now give `MALICIOUS`. Thanks to @rujui7142 for the report in #45 and for the first version of the check in #46.
+- A note `template_analysis_limit` says when the evaluator of constant strings stops at its limit on steps or on the total size of the strings, when the data flow of message content stops at its limit of passes, when the search for fixed text in branches stops at its limit of nested statements and macro calls, when a part of a branch writes more prose than the check compares, or when a variable set in a long chain of `elif` parts reads the tests of the earliest parts together and not one by one. Before, the analysis stopped without a word, and strings after that point were not checked. The note does not change the verdict.
+
+### Changed
+
+- Identical notes of one template are merged into one note. The new field `count` of a template finding says how many notes it stands for, and the output of `scan` prints the number. Findings of other levels are not merged.
+
+### Security
+
+- A branch on the content of a message is graded by what its parts write. When one part writes prose that does not come from the messages and that the other parts do not write, as an injected instruction does, the `conditional_logic_bomb` finding has the level HIGH and gives `SUSPICIOUS`, also when the test reaches the content through a derived value, through a conditional expression or through a comparison with a number. When the parts differ only in markup, such as the tokens of a role or an empty thinking block, or in which message text they write, the finding stays a note and does not change the verdict. The fixed text of a part includes strings computed from constants, the text of a macro that the part calls, the text that `join`, `replace`, `default` and `format` add, and text that the part stores in a variable that the template prints. Fixed text with three or more words counts as prose, and shorter text, such as a role, a heading or a label, counts as markup. A markup token with a letter directly on both sides does not split the text, and words joined by hyphens count as separate words. A part that writes more prose than the check compares is graded as writing prose that the other parts do not write. All 83 chat templates of llama.cpp and the chat templates of the models in the `Clean models` workflow keep their verdicts.
+- A variable that the template sets inside a part of a branch whose test looks for a string in the content, such as a flag or a counter, is followed as derived from the content. A later branch that reads it is graded in the same way.
+- The guard for the system message ends when the guarded branch sets the namespace attribute that holds the message again, or calls a method on the message or on the list that holds it, as `messages.pop(0)` does. Before, such a branch hid a test on another message completely.
+
 ## [0.1.7] - 2026-12-02
 
 ### Added
@@ -150,7 +167,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
