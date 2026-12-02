@@ -143,6 +143,8 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
         for tf in f.template_findings:
             where = f" (in {_short_key(tf.template_key)})" if tf.template_key else ""
             print(f"        - [{_esc(tf.severity)}] {_esc(tf.category)}: {_esc(tf.description)}{where}")
+            if tf.count > 1:
+                print(f"            this note occurs {tf.count} times in the template")
             _print_branch_details(tf)
     for anom in f.anomalies:
         if "Trailing EOF overlay" not in anom and "Zero-scale blocks" not in anom and "Non-zero hidden bytes" not in anom:

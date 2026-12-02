@@ -4,6 +4,20 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- A note `template_analysis_limit` says when the evaluator of constant strings stops at its limit on steps or on the total size of the strings, when the data flow of message content stops at its limit of passes, or when the search for fixed text in branches stops at its limit of nested statements and macro calls. Before, the analysis stopped without a word, and strings after that point were not checked. The note does not change the verdict.
+
+### Changed
+
+- Identical notes of one template are merged into one note. The new field `count` of a template finding says how many notes it stands for, and the output of `scan` prints the number. Findings of other levels are not merged.
+
+### Security
+
+- A branch on the content of a message is graded by what its parts write. When one part writes prose that does not come from the messages and that the other parts do not write, as an injected instruction does, the `conditional_logic_bomb` finding has the level HIGH and gives `SUSPICIOUS`, also when the test reaches the content through a derived value, through a conditional expression or through a comparison with a number. When the parts differ only in markup, such as the tokens of a role or an empty thinking block, or in which message text they write, the finding stays a note and does not change the verdict. The fixed text of a part includes strings computed from constants, the text of a macro that the part calls, the text that `join`, `replace`, `default` and `format` add, and text that the part stores in a variable that the template prints. Fixed text with three or more words counts as prose, and shorter text, such as a role, a heading or a label, counts as markup. All 83 chat templates of llama.cpp and the chat templates of the models in the `Clean models` workflow keep their verdicts.
+- A variable that the template sets inside a part of a branch whose test looks for a string in the content, such as a flag or a counter, is followed as derived from the content. A later branch that reads it is graded in the same way.
+- The guard for the system message ends when the guarded branch sets the namespace attribute that holds the message again, or calls a method on the message or on the list that holds it, as `messages.pop(0)` does. Before, such a branch hid a test on another message completely.
+
 ## [0.1.7] - 2026-12-02
 
 ### Added

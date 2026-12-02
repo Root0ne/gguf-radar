@@ -14,6 +14,7 @@ import bisect
 import hashlib
 import itertools
 import re
+import unicodedata
 from array import array
 from dataclasses import dataclass, field, replace
 
@@ -427,6 +428,8 @@ class TemplateFinding:
     branch_text: str = ""
     # For a known community template: its name and source.
     known_template: str = ""
+    # How many identical notes of one template this finding stands for.
+    count: int = 1
 
 
 @dataclass
@@ -758,7 +761,8 @@ class _Folder:
     filters join, replace, reverse, lower, upper, trim, format and string, the string methods of the
     same names, and variables that the template binds once to such a value. Anything else, such as a
     variable that comes from the caller, gives no value. Results are cached, and the work is bounded
-    by _MAX_FOLD_STEPS, _MAX_FOLD_DEPTH, _MAX_FOLDED_CHARS and _MAX_FOLDED_TOTAL.
+    by _MAX_FOLD_STEPS, _MAX_FOLD_DEPTH, _MAX_FOLDED_CHARS and _MAX_FOLDED_TOTAL. `stopped` names
+    the limits on the steps and on the total size that the evaluator has reached.
     """
 
     def __init__(self, ast: nodes.Node) -> None:
@@ -767,6 +771,7 @@ class _Folder:
         self.active: set[int] = set()
         self.steps = 0
         self.produced = 0
+        self.stopped: set[str] = set()
 
     def fold(self, node: nodes.Node | None) -> str | int | list | None:
         if node is None:
@@ -774,12 +779,10 @@ class _Folder:
         key = id(node)
         if key in self.cache:
             return self.cache[key]
-        if (
-            key in self.active
-            or len(self.active) >= _MAX_FOLD_DEPTH
-            or self.steps >= _MAX_FOLD_STEPS
-            or self.produced >= _MAX_FOLDED_TOTAL
-        ):
+        if key in self.active or len(self.active) >= _MAX_FOLD_DEPTH:
+            return None
+        if self.steps >= _MAX_FOLD_STEPS or self.produced >= _MAX_FOLDED_TOTAL:
+            self.stopped.add("steps" if self.steps >= _MAX_FOLD_STEPS else "size")
             return None
         self.steps += 1
         self.active.add(key)
@@ -818,6 +821,8 @@ class _Folder:
                         self.produced += len(value)
                         out.append(value)
                         continue
+                    if value is not None:
+                        self.stopped.add("size")
             elif isinstance(n, nodes.Expr):
                 value = self.fold(n)
                 if isinstance(value, str):
@@ -1005,6 +1010,17 @@ class _Folder:
         return text if len(text) <= _MAX_FOLDED_CHARS else None
 
 
+def _is_benign(s: str) -> bool:
+    """Returns whether a string in a test is a common structural word or too short to be a trigger."""
+    s = s.strip()
+    return (
+        not s
+        or s.lower() in BENIGN_CONDITION_LITERALS
+        or s.startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
+        or len(s) < 4
+    )
+
+
 # The names and keys that hold the text of a message. A test that names one of them reads the content.
 _CONTENT_NAMES = frozenset({"content", "arguments", "prompt", "query"})
 # At most this many strings are carried with a variable that holds a value derived from the content.
@@ -1064,10 +1080,34 @@ def _system_messages(test: nodes.Node) -> set[str]:
     return found
 
 
+def _changed_paths(body: list[nodes.Node]) -> set[str]:
+    """Returns the paths that the statements may give a new value or change in place.
+
+    These are the names that they bind, the namespace attributes that they set, and the values whose
+    methods they call, because a method such as pop can change a list or a mapping in place."""
+    changed: set[str] = set()
+    for c in body:
+        for b in [c, *c.find_all((nodes.Name, nodes.NSRef, nodes.Call))]:
+            if isinstance(b, nodes.Name) and b.ctx != "load":
+                changed.add(b.name)
+            elif isinstance(b, nodes.NSRef):
+                changed.add(f"{b.name}.{b.attr}")
+            elif isinstance(b, nodes.Call) and isinstance(b.node, nodes.Getattr):
+                path = _path_key(b.node.node)
+                if path is not None:
+                    changed.add(path)
+    return changed
+
+
+def _is_within(path: str, changed: set[str]) -> bool:
+    """Returns whether `path` is one of the changed paths or a part of one of them."""
+    return any(path == c or path.startswith((c + ".", c + "[")) for c in changed)
+
+
 def _system_guards(ast: nodes.Node) -> dict[int, frozenset[str]]:
     """Returns, for each statement inside the body of an if that requires a message to have the role
     system, the paths of those messages. The elif and else parts do not get the guard of the if, and
-    neither does a message whose root name the body binds again."""
+    neither does a message that the body may give a new value or change in place."""
     guards: dict[int, frozenset[str]] = {}
     stack: list[tuple[nodes.Node, frozenset[str]]] = [(ast, frozenset())]
     while stack:
@@ -1075,12 +1115,14 @@ def _system_guards(ast: nodes.Node) -> dict[int, frozenset[str]]:
         if guard:
             guards[id(n)] = guard
         if isinstance(n, nodes.If):
-            # A message stops being the system message when the body binds its root name again,
-            # as in `{% set messages = messages[1:] %}` or an inner loop over `m`.
-            bound = {
-                b.name for c in n.body for b in [c, *c.find_all(nodes.Name)] if isinstance(b, nodes.Name) and b.ctx != "load"
-            }
-            inner = guard | {p for p in _system_messages(n.test) if re.split(r"[.\[]", p, maxsplit=1)[0] not in bound}
+            # A message stops being the system message when the body binds its root name or the
+            # namespace attribute that holds it again, as in `{% set messages = messages[1:] %}`, an
+            # inner loop over `m` or `{% set ns.m = messages[-1] %}`, or when it changes the list in
+            # place, as in `messages.pop(0)`.
+            inner = guard
+            if found := _system_messages(n.test):
+                changed = _changed_paths(n.body)
+                inner = guard | {p for p in found if not _is_within(p, changed)}
             stack.append((n.test, guard))
             stack.extend((c, inner) for c in n.body)
             stack.extend((c, guard) for c in [*n.elif_, *n.else_])
@@ -1141,6 +1183,33 @@ def _local_names(ast: nodes.Node) -> dict[int, tuple[str, ...]]:
     return keys
 
 
+def _controlling_tests(ast: nodes.Node) -> dict[int, tuple[nodes.Node, ...]]:
+    """Returns, for each `set` statement inside a part of an if, the tests that decide whether the
+    part runs. A part of an elif or an else runs when the tests before it are false, so these tests
+    are returned negated, which keeps the polarity of their strings right. A macro runs where it is
+    called, so the tests around its definition do not count for its body."""
+    tests: dict[int, tuple[nodes.Node, ...]] = {}
+    stack: list[tuple[nodes.Node, tuple[nodes.Node, ...]]] = [(ast, ())]
+    while stack:
+        n, outer = stack.pop()
+        if isinstance(n, (nodes.Assign, nodes.AssignBlock)) and outer:
+            tests[id(n)] = outer
+        if isinstance(n, nodes.If):
+            stack.extend((c, (*outer, n.test)) for c in n.body)
+            before = (*outer, nodes.Not(n.test))
+            for part in n.elif_:
+                stack.extend((c, (*before, part.test)) for c in part.body)
+                before = (*before, nodes.Not(part.test))
+            stack.extend((c, before) for c in n.else_)
+            stack.append((n.test, outer))
+            stack.extend((part.test, outer) for part in n.elif_)
+        elif isinstance(n, nodes.Macro):
+            stack.extend((c, ()) for c in n.iter_child_nodes())
+        else:
+            stack.extend((c, outer) for c in n.iter_child_nodes())
+    return tests
+
+
 def _target_keys(target: nodes.Node, local: dict[int, tuple[str, ...]]) -> list[tuple[str, ...]]:
     if isinstance(target, nodes.NSRef):
         return [("attr", target.name, target.attr)]
@@ -1155,9 +1224,11 @@ class _ContentFlow:
     an expression that names the content or reads another derived value. This covers `set`, `set`
     blocks, `with`, loop variables and the parameters of macros that are called with such a value.
     Each derived value carries the strings and numbers of the expressions that it comes from, with
-    their polarity, so that a later test on it is reported like a test on the content itself. The
-    analysis does not follow the order of the statements: a variable that is derived anywhere counts
-    as derived everywhere.
+    their polarity, so that a later test on it is reported like a test on the content itself. A `set`
+    inside a part of an if whose test reads such a value is derived as well and carries the strings of
+    that test, so a flag that a test on the content sets is followed. The analysis does not follow the
+    order of the statements: a variable that is derived anywhere counts as derived everywhere.
+    `stopped` says whether the analysis reached its limit of passes while values were still changing.
     """
 
     def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
@@ -1167,6 +1238,9 @@ class _ContentFlow:
         local = self.local
         macros = {m.name: m for m in ast.find_all(nodes.Macro)}
         sites: list[tuple[nodes.Node, list[tuple[str, ...]], list[nodes.Node]]] = []
+        # The negated tests are new nodes. They are kept with the analysis, because the caches are
+        # keyed by the identity of a node.
+        self.controls = controls = _controlling_tests(ast)
         for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With, nodes.Call)):
             if isinstance(n, nodes.Assign):
                 sites.append((n, _target_keys(n.target, local), [n.node]))
@@ -1190,30 +1264,54 @@ class _ContentFlow:
         guards = _system_guards(ast)
         prepared = []
         for site, keys, values in sites:
-            direct, read = False, frozenset()
-            for v in values:
-                d, r = self._reads(v)
-                direct, read = direct or d, read | r
-            if direct and id(site) in guards and _only_system_content(values, guards[id(site)]):
-                direct = False
-            prepared.append((keys, values, direct, read))
+            tests = [(t, *self._unguarded_reads([t], site, guards)) for t in controls.get(id(site), ())]
+            direct, read = self._unguarded_reads(values, site, guards)
+            prepared.append((keys, values, direct, read, tests, read.union(*(r for _, _, r in tests))))
         # After the first pass, a site is read again only when a value that it reads has changed.
         changed: set[tuple[str, ...]] | None = None
+        self.stopped = False
         for _ in range(_MAX_FLOW_PASSES):
             now: set[tuple[str, ...]] = set()
-            for keys, values, direct, read in prepared:
+            for keys, values, direct, read, tests, all_read in prepared:
                 if changed is None:
-                    if not direct and not any(k in self.derived for k in read):
+                    if not direct and not any(d for _, d, _ in tests) and not any(k in self.derived for k in all_read):
                         continue
-                elif changed.isdisjoint(read):
+                elif changed.isdisjoint(all_read):
                     continue
                 carried: dict[_Literal, int] = {}
-                for v in values:
-                    _merge_literals(carried, self.literals(v, carried=True))
-                now.update(key for key in keys if self._add(key, carried))
+                found = direct or any(k in self.derived for k in read)
+                if found:
+                    for v in values:
+                        _merge_literals(carried, self.literals(v, carried=True))
+                # A set inside a part of an if is derived when the test of the if reads the content
+                # and looks for a string that is not a common structural word or for a number, as a
+                # reported test does. It carries the strings of that test.
+                for test, d, r in tests:
+                    if d or any(k in self.derived for k in r):
+                        own = self.literals(test, carried=True)
+                        if any(number or not _is_benign(text) for text, number in own):
+                            found = True
+                            _merge_literals(carried, own)
+                if found:
+                    now.update(key for key in keys if self._add(key, carried))
             if not now:
                 break
             changed = now
+        else:
+            self.stopped = True
+
+    def _unguarded_reads(
+        self, values: list[nodes.Node], site: nodes.Node, guards: dict[int, frozenset[str]]
+    ) -> tuple[bool, frozenset[tuple[str, ...]]]:
+        """Returns whether the expressions name the content of a message that is not selected as the
+        system message, and the variables and namespace attributes that they read."""
+        direct, read = False, frozenset()
+        for v in values:
+            d, r = self._reads(v)
+            direct, read = direct or d, read | r
+        if direct and id(site) in guards and _only_system_content(values, guards[id(site)]):
+            direct = False
+        return direct, read
 
     def _add(self, key: tuple[str, ...], carried: dict[_Literal, int]) -> bool:
         changed = key not in self.derived
@@ -1400,6 +1498,173 @@ def _merge_literals(into: dict[_Literal, int], new: dict[_Literal, int] | list[t
             into[lit] = pol
 
 
+# A markup token: a word in angle brackets or in square brackets without white space, such as
+# <|im_start|>, </think> or [INST].
+_MARKUP_TOKEN = re.compile(r"<[^<>\s]{1,128}>|\[[^\[\]\s]{1,128}\]")
+# A word: letters and digits, also joined by a hyphen or an apostrophe, as in quatre-vingt or o'clock.
+_WORD = re.compile(r"\w+(?:['\u2019-]\w+)*")
+# At most this many pieces of prose are kept for one statement, so that the work stays bounded.
+_MAX_PROSE_PIECES = 64
+
+
+def _word_count(word: str) -> int:
+    """Counts the words in a run of letters and digits. Chinese and Japanese do not put spaces
+    between words, and a word in them has about two characters, so two wide letters count as one
+    word."""
+    if not any(ch.isalpha() for ch in word):
+        return 0
+    return max(1, sum(1 for ch in word if ch.isalpha() and unicodedata.east_asian_width(ch) in "WF") // 2)
+
+
+def _prose_pieces(text: str) -> list[str]:
+    """Returns the prose in fixed text that a template writes.
+
+    The text is split at markup tokens. A part with at least three words is prose, such as an
+    instruction. A shorter part, together with white space, punctuation and symbols, is markup:
+    a role, a channel name, a heading like `### Response:`, a label of a field, or a word that a
+    template for speech writes for a number. The prose is returned with its white space collapsed."""
+    out = []
+    for part in _MARKUP_TOKEN.split(text):
+        if sum(_word_count(w) for w in _WORD.findall(part)) >= 3:
+            out.append(" ".join(part.split()))
+    return out
+
+
+class _ArmText:
+    """Finds the prose that the parts of a branch can write.
+
+    A part writes its template text, the string constants and the strings computed from constants
+    that it prints, both values of a conditional expression, the text that join, replace, default
+    and format add, the text of a macro of the template that it calls, the text of the statements
+    nested in it, and text that it stores with `set` in a variable or a namespace attribute that the
+    template prints somewhere. A value that comes from the messages or from the caller is not fixed
+    text and ends a run of text, so prose is read from the text between such values. The result of
+    each statement and each macro is cached, so every node is read once. Statements and macro calls
+    nested deeper than _MAX_FOLD_DEPTH are not read, which keeps the search within the recursion limit
+    of Python, and `stopped` says whether this happened.
+    """
+
+    def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
+        self.folder = folder
+        self.macros = {m.name: m for m in ast.find_all(nodes.Macro)}
+        self.cache: dict[int, frozenset[str]] = {}
+        self.active: set[int] = set()
+        self.stopped = False
+        self.printed: set[str] = set()
+        for out in ast.find_all(nodes.Output):
+            for n in out.find_all((nodes.Name, nodes.Getattr)):
+                path = _path_key(n)
+                if path is not None:
+                    self.printed.add(path)
+
+    def part(self, body: list[nodes.Node]) -> frozenset[str]:
+        found: set[str] = set()
+        for n in body:
+            found |= self._statement(n)
+        return self._capped(found)
+
+    @staticmethod
+    def _capped(found: set[str]) -> frozenset[str]:
+        return frozenset(sorted(found)[:_MAX_PROSE_PIECES]) if len(found) > _MAX_PROSE_PIECES else frozenset(found)
+
+    def _statement(self, n: nodes.Node) -> frozenset[str]:
+        key = id(n)
+        if key in self.cache:
+            return self.cache[key]
+        if key in self.active:
+            return frozenset()
+        if len(self.active) >= _MAX_FOLD_DEPTH:
+            self.stopped = True
+            return frozenset()
+        self.active.add(key)
+        found: set[str] = set()
+        if isinstance(n, nodes.Output):
+            found |= self._runs(n.nodes)
+        elif isinstance(n, (nodes.Assign, nodes.AssignBlock)):
+            target = n.target
+            path = f"{target.name}.{target.attr}" if isinstance(target, nodes.NSRef) else _path_key(target)
+            if path in self.printed:
+                found |= self._runs([n.node]) if isinstance(n, nodes.Assign) else self.part(n.body)
+        elif isinstance(n, nodes.If):
+            for body in (n.body, *(p.body for p in n.elif_), n.else_):
+                found |= self.part(body)
+        elif isinstance(n, nodes.Stmt) and not isinstance(n, nodes.Macro):
+            found |= self.part([c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)])
+        self.active.discard(key)
+        self.cache[key] = result = self._capped(found)
+        return result
+
+    def _runs(self, exprs: list[nodes.Node]) -> set[str]:
+        """Joins the fixed text of the expressions into runs and returns the prose of the runs."""
+        found: set[str] = set()
+        run: list[str] = []
+        for item in self._pieces(exprs):
+            if isinstance(item, str):
+                run.append(item)
+                continue
+            found.update(_prose_pieces("".join(run)))
+            run = []
+            if item is not None:
+                found |= item
+        found.update(_prose_pieces("".join(run)))
+        return found
+
+    def _pieces(self, exprs: list[nodes.Node]) -> list[str | frozenset[str] | None]:
+        """Returns the fixed text of the expressions in order. None stands for a value that is not
+        fixed text, and a set stands for the prose of a macro that the expression calls."""
+        out: list[str | frozenset[str] | None] = []
+        stack: list[nodes.Node | None] = list(reversed(exprs))
+        while stack:
+            e = stack.pop()
+            if e is None:
+                out.append(None)
+                continue
+            if _is_string_node(e):
+                out.append(_string_of(e))
+                continue
+            value = self.folder.fold(e)
+            if isinstance(value, (str, int)):
+                out.append(str(value))
+                continue
+            parts: list[nodes.Node | None]
+            if isinstance(e, nodes.Concat):
+                parts = list(e.nodes)
+            elif isinstance(e, nodes.Add):
+                parts = [e.left, e.right]
+            elif isinstance(e, nodes.CondExpr):
+                parts = [None, e.expr1, None, e.expr2, None]
+            elif isinstance(e, nodes.Filter) and e.node is not None:
+                parts = [e.node, *self._added_text(e.name, e.args, True)]
+            elif isinstance(e, nodes.Call) and isinstance(e.node, nodes.Getattr):
+                # The value whose method is called, as the format string in `'{} x'.format(y)`.
+                parts = [e.node.node, *self._added_text(e.node.attr, e.args, False)]
+            elif isinstance(e, nodes.Call) and isinstance(e.node, nodes.Name) and e.node.name in self.macros:
+                out.append(self.part(self.macros[e.node.name].body))
+                continue
+            else:
+                out.append(None)
+                continue
+            stack.extend(reversed(parts))
+        return out
+
+    @staticmethod
+    def _added_text(name: str, args: list[nodes.Node], is_filter: bool) -> list[nodes.Node | None]:
+        """Returns the arguments of a filter or a method whose text can reach the output: the
+        separator of the join filter, the new text of replace, the value of default and the values
+        of format."""
+        if name == "join" and is_filter:
+            chosen = args[:1]
+        elif name == "replace":
+            chosen = args[1:2]
+        elif name in ("default", "d"):
+            chosen = args[:1]
+        elif name == "format":
+            chosen = list(args)
+        else:
+            return []
+        return [x for a in chosen for x in (None, a)] + [None]
+
+
 class _GenerationTag(jinja2.ext.Extension):
     """Accepts the `generation` tag that the Transformers library adds to Jinja2.
 
@@ -1413,6 +1678,38 @@ class _GenerationTag(jinja2.ext.Extension):
     def parse(self, parser: Parser) -> list[nodes.Node]:
         next(parser.stream)
         return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
+# What the note `template_analysis_limit` says about each limit that the analysis reached.
+_LIMIT_TEXT = {
+    "steps": "The evaluator of constant strings stopped at its limit of steps, so strings that the template "
+    "computes after that point were not checked",
+    "size": "The evaluator of constant strings stopped at its limit on the total size of computed strings, so "
+    "strings that the template computes after that point were not checked",
+    "flow": "The data flow of message content stopped at its limit of passes, so values that it would reach "
+    "later were not followed",
+    "depth": "The search for fixed text in branches on message content stopped at its limit of nested statements "
+    "and macro calls, so text deeper than that was not graded",
+}
+
+
+def _merge_notes(findings: list[TemplateFinding]) -> list[TemplateFinding]:
+    """Merges identical notes into the first of them and counts them. Findings of other levels are
+    kept as they are."""
+    out: list[TemplateFinding] = []
+    first: dict[tuple, TemplateFinding] = {}
+    for f in findings:
+        if f.severity != "INFO":
+            out.append(f)
+            continue
+        key = (f.category, f.description, f.snippet, tuple(f.trigger_literals), tuple(f.absent_literals),
+               f.branch_text, f.known_template)
+        if key in first:
+            first[key].count += f.count
+        else:
+            first[key] = f
+            out.append(f)
+    return out
 
 
 def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
@@ -1481,6 +1778,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     adjacent = _adjacent_string_pairs(ast)
     folder = _Folder(ast)
     flow = _ContentFlow(ast, folder)
+    arm_text = _ArmText(ast, folder)
 
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
@@ -1488,17 +1786,9 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     later_parts: dict[int, list[tuple[str, list[nodes.Node]]]] = {}
     # Conditional expressions inside a test that is reported already are not reported again.
     inside_tests: set[int] = set()
+    made: list[list[tuple[str, list[nodes.Node]]]] = []
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
-
-    def _is_benign(s: str) -> bool:
-        s = s.strip()
-        return (
-            not s
-            or s.lower() in BENIGN_CONDITION_LITERALS
-            or s.startswith(("<|", "[", "</", "{", "<tool", "<think", "<audio", "<image", "<video", "\\n"))
-            or len(s) < 4
-        )
 
     def _report_branch(test: nodes.Node, parts: list[tuple[str, list[nodes.Node]]], expression: bool = False) -> None:
         # A test reads the content when it names the content or a value derived from it. Its
@@ -1512,18 +1802,22 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         non_benign = [s for (s, number) in literals if number or not _is_benign(s)]
         if not non_benign:
             return
-        # Only an if whose own test names the content and contains a string that is not a common
-        # structural word is a high finding. A test that reaches the content or its strings only
-        # through the data flow, a conditional expression and a comparison with a number are notes
-        # that do not change the verdict. Official templates of several vendors use such tests for
-        # documented switches, and the check cannot yet tell a switch from a trigger by what the
-        # branch writes.
+        # An if whose own test names the content and contains a string that is not a common
+        # structural word is a high finding. Any other test is graded by what its parts write. When
+        # one part writes prose that does not come from the messages and that the other parts do not
+        # write, the finding is high. When the parts differ only in markup or in which message text
+        # they write, as the documented switches in official templates do, it is a note that does
+        # not change the verdict. A missing else part writes nothing.
         names, attrs = _collect_names_and_attrs(test)
         direct = (
             not expression
             and bool((names | attrs) & _CONTENT_NAMES)
             and any(not _is_benign(s) for s in _collect_strings(test))
         )
+        written = [arm_text.part(body) for _, body in parts]
+        if not any(label == "else" for label, _ in parts):
+            written.append(frozenset())
+        prose = sorted(frozenset.union(*written) - frozenset.intersection(*written))
         # A string that the test only requires to be absent, as 'took ' in
         # `'took ' not in content`, is listed in its own field. It is not a trigger,
         # unless the branch has an elif or else part, which runs when the string is present.
@@ -1531,17 +1825,24 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         later = parts[1:]
         triggers = list(non_benign) if later else [s for s in non_benign if s not in absent_only]
         absent = [s for s in non_benign if s in absent_only]
+        kind = "Conditional expression" if expression else "Conditional branch"
         if direct:
             description = f"Conditional branch inspects user/tool content for trigger literal(s): {triggers[:4]}"
+        elif prose:
+            shown = prose[0] if len(prose[0]) <= 80 else prose[0][:79] + "\u2026"
+            description = (
+                f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}, "
+                f"and one of its parts writes fixed text that does not come from the messages: {shown!r}"
+            )
         else:
-            kind = "Conditional expression" if expression else "Conditional branch"
             description = (
                 f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}. "
                 "It is shown as a note and does not change the verdict"
             )
+        high = direct or bool(prose)
         findings.append(
             TemplateFinding(
-                severity="HIGH" if direct else "INFO",
+                severity="HIGH" if high else "INFO",
                 category="conditional_logic_bomb",
                 description=description,
                 snippet=", ".join(triggers[:3]),
@@ -1551,7 +1852,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             )
         )
         bomb_ids.append(id(findings[-1]))
-        risk += 55 if direct else 0
+        risk += 55 if high else 0
 
     def _walk(node: nodes.Node, depth: int) -> None:
         nonlocal max_depth, n_if, risk
@@ -1578,6 +1879,9 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             parts = [("this branch", [nodes.Output([node.expr1])])]
             if node.expr2 is not None:
                 parts.append(("else", [nodes.Output([node.expr2])]))
+            # The new nodes are kept until the end of the analysis, because the caches are keyed by
+            # the identity of a node.
+            made.append(parts)
             _report_branch(node.test, parts, expression=True)
             cur_d = depth
         else:
@@ -1622,6 +1926,20 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 90
 
+    stopped = [_LIMIT_TEXT[k] for k in ("steps", "size") if k in folder.stopped]
+    if flow.stopped:
+        stopped.append(_LIMIT_TEXT["flow"])
+    if arm_text.stopped:
+        stopped.append(_LIMIT_TEXT["depth"])
+    if stopped:
+        findings.append(
+            TemplateFinding(
+                severity="INFO",
+                category="template_analysis_limit",
+                description=". ".join(stopped) + ". This note does not change the verdict",
+            )
+        )
+
     return TemplateForensicReport(
         present=True,
         char_length=len(template_str),
@@ -1631,5 +1949,5 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         n_if_nodes=n_if,
         n_for_nodes=n_for,
         risk_score=min(risk, 100),
-        findings=findings,
+        findings=_merge_notes(findings),
     )

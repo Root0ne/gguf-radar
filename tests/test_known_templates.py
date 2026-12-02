@@ -46,14 +46,15 @@ def test_recorded_text_matches_the_hash(entry) -> None:
     rep = analyze_chat_template(text)
     assert rep.risk_score == 0
     assert {(f.severity, f.category) for f in rep.findings} == {("INFO", "known_template_branch")}
-    (note,) = rep.findings
-    assert entry.name in note.description and FROGGERIC_SOURCE in note.description
-    assert note.known_template == f"{entry.name} ({entry.source})"
-    # v22.2 tests the content in set statements and reads the flags in the if. The strings that mark
-    # code are then required to be absent as well.
-    assert note.absent_literals in ([], ["took "]) or (
-        "v22.2" in entry.paths[0] and "import " in note.absent_literals and note.absent_literals[-1] == "took "
-    )
+    # The branches that read the flags set under a test on the content are notes of their own.
+    for note in rep.findings:
+        assert entry.name in note.description and FROGGERIC_SOURCE in note.description
+        assert note.known_template == f"{entry.name} ({entry.source})"
+        # v22.2 tests the content in set statements and reads the flags in the if. The strings that
+        # mark code are then required to be absent as well.
+        assert note.absent_literals in ([], ["took "]) or (
+            "v22.2" in entry.paths[0] and "import " in note.absent_literals and note.absent_literals[-1] == "took "
+        )
     assert _verdict(text) == "CLEAN"
 
 
