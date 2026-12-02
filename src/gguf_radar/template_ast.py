@@ -1027,8 +1027,8 @@ _CONTENT_NAMES = frozenset({"content", "arguments", "prompt", "query"})
 _MAX_CARRIED_LITERALS = 32
 # The values of variables are followed through at most this many passes over the template.
 _MAX_FLOW_PASSES = 8
-# A set inside a part of a chain of elif parts carries the negated tests of at most this many
-# parts before it.
+# A set inside a part of a chain of elif parts reads the negated tests of at most this many parts
+# before it one by one. The tests of the parts before those are read together.
 _MAX_CHAIN_TESTS = 32
 # Numbers that a test of a length or a position commonly uses for an empty or a single value. A
 # comparison of a value derived from the content with any other number is reported like a string.
@@ -1186,37 +1186,50 @@ def _local_names(ast: nodes.Node) -> dict[int, tuple[str, ...]]:
     return keys
 
 
-def _controlling_tests(ast: nodes.Node) -> tuple[dict[int, tuple[nodes.Node, ...]], bool]:
+# A chain of elif parts whose tests were cut for a set: the negated tests of the chain, the index of
+# the last test that was cut, and the place in the tests of the set where the cut tests belong.
+_ChainCut = tuple[list[nodes.Node], int, int]
+
+
+def _controlling_tests(
+    ast: nodes.Node,
+) -> tuple[dict[int, tuple[nodes.Node, ...]], dict[int, tuple[_ChainCut, ...]]]:
     """Returns, for each `set` statement inside a part of an if, the tests that decide whether the
     part runs. A part of an elif or an else runs when the tests before it are false, so these tests
     are returned negated, which keeps the polarity of their strings right. Only the last
-    _MAX_CHAIN_TESTS of them are returned, so that the work stays linear in the length of a chain
-    of elif parts, and the second value says whether a set lost tests in this way. A macro runs
-    where it is called, so the tests around its definition do not count for its body."""
+    _MAX_CHAIN_TESTS of them are returned one by one, so that the work stays linear in the length of
+    a chain of elif parts. The second value gives, for each set that lost tests in this way, the
+    chain and the tests that were cut, which the data flow reads together. A macro runs where it is
+    called, so the tests around its definition do not count for its body."""
     tests: dict[int, tuple[nodes.Node, ...]] = {}
-    capped = False
-    stack: list[tuple[nodes.Node, tuple[nodes.Node, ...], bool]] = [(ast, (), False)]
+    cuts: dict[int, tuple[_ChainCut, ...]] = {}
+    stack: list[tuple[nodes.Node, tuple[nodes.Node, ...], tuple[_ChainCut, ...]]] = [(ast, (), ())]
     while stack:
         n, outer, cut = stack.pop()
         if isinstance(n, (nodes.Assign, nodes.AssignBlock)) and outer:
             tests[id(n)] = outer
-            capped = capped or cut
+            if cut:
+                cuts[id(n)] = cut
         if isinstance(n, nodes.If):
             stack.extend((c, (*outer, n.test), cut) for c in n.body)
             negated = [nodes.Not(n.test)]
-            for part in n.elif_:
-                kept = (*outer, *negated[-_MAX_CHAIN_TESTS:], part.test)
-                stack.extend((c, kept, cut or len(negated) > _MAX_CHAIN_TESTS) for c in part.body)
-                negated.append(nodes.Not(part.test))
-            kept = (*outer, *negated[-_MAX_CHAIN_TESTS:])
-            stack.extend((c, kept, cut or len(negated) > _MAX_CHAIN_TESTS) for c in n.else_)
+            for part in [*n.elif_, None]:
+                kept = (*outer, *negated[-_MAX_CHAIN_TESTS:])
+                inner = cut
+                if len(negated) > _MAX_CHAIN_TESTS:
+                    inner = (*cut, (negated, len(negated) - _MAX_CHAIN_TESTS - 1, len(outer)))
+                if part is None:
+                    stack.extend((c, kept, inner) for c in n.else_)
+                else:
+                    stack.extend((c, (*kept, part.test), inner) for c in part.body)
+                    negated.append(nodes.Not(part.test))
             stack.append((n.test, outer, cut))
             stack.extend((part.test, outer, cut) for part in n.elif_)
         elif isinstance(n, nodes.Macro):
-            stack.extend((c, (), False) for c in n.iter_child_nodes())
+            stack.extend((c, (), ()) for c in n.iter_child_nodes())
         else:
             stack.extend((c, outer, cut) for c in n.iter_child_nodes())
-    return tests, capped
+    return tests, cuts
 
 
 def _target_keys(target: nodes.Node, local: dict[int, tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -1238,7 +1251,8 @@ class _ContentFlow:
     that test, so a flag that a test on the content sets is followed. The analysis does not follow the
     order of the statements: a variable that is derived anywhere counts as derived everywhere.
     `stopped` says whether the analysis reached its limit of passes while values were still changing,
-    and `chain_capped` whether a set in a long chain of elif parts lost the tests of its earliest parts.
+    and `chain_capped` whether a set in a long chain of elif parts read the tests of its earliest parts
+    together and not one by one.
     """
 
     def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
@@ -1250,8 +1264,9 @@ class _ContentFlow:
         sites: list[tuple[nodes.Node, list[tuple[str, ...]], list[nodes.Node]]] = []
         # The negated tests are new nodes. They are kept with the analysis, because the caches are
         # keyed by the identity of a node.
-        controls, self.chain_capped = _controlling_tests(ast)
+        controls, cuts = _controlling_tests(ast)
         self.controls = controls
+        self.chain_capped = bool(cuts)
         for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With, nodes.Call)):
             if isinstance(n, nodes.Assign):
                 sites.append((n, _target_keys(n.target, local), [n.node]))
@@ -1273,21 +1288,40 @@ class _ContentFlow:
         # `{% if messages[0].role == 'system' %}{% set s = messages[0].content %}`, is not followed.
         # The system message is written by whoever runs the model, not by the user or by a tool.
         guards = _system_guards(ast)
+        # The tests that a long chain of elif parts cut for a set are read once for each chain and
+        # each guard, and not once for each set, so that the work stays linear in the length of the
+        # chain. A set whose tests were cut is read again whenever a value that the chain reads changes.
+        self._chains: dict[tuple[int, frozenset[str]], list[tuple[nodes.Node, bool, frozenset]]] = {}
+        chain_reads: dict[int, frozenset[tuple[str, ...]]] = {}
         prepared = []
         for site, keys, values in sites:
             tests = [(t, *self._unguarded_reads([t], site, guards)) for t in controls.get(id(site), ())]
             direct, read = self._unguarded_reads(values, site, guards)
-            prepared.append((keys, values, direct, read, tests, read.union(*(r for _, _, r in tests))))
+            site_cuts = []
+            for chain, end, at in cuts.get(id(site), ()):
+                guard = guards.get(id(site), frozenset())
+                if (id(chain), guard) not in self._chains:
+                    self._chains[(id(chain), guard)] = [(t, *self._unguarded_reads([t], site, guards)) for t in chain]
+                if id(chain) not in chain_reads:
+                    chain_reads[id(chain)] = frozenset().union(*(r for _, _, r in self._chains[(id(chain), guard)]))
+                site_cuts.append(((id(chain), guard), end, at, chain_reads[id(chain)]))
+            prepared.append((keys, values, direct, read, tests, read.union(*(r for _, _, r in tests)), site_cuts))
         # After the first pass, a site is read again only when a value that it reads has changed.
         changed: set[tuple[str, ...]] | None = None
         self.stopped = False
         for _ in range(_MAX_FLOW_PASSES):
             now: set[tuple[str, ...]] = set()
-            for keys, values, direct, read, tests, all_read in prepared:
+            self._prefixes: dict[tuple[int, frozenset[str]], list[tuple[bool, dict[_Literal, int]]]] = {}
+            for keys, values, direct, read, tests, all_read, site_cuts in prepared:
                 if changed is None:
-                    if not direct and not any(d for _, d, _ in tests) and not any(k in self.derived for k in all_read):
+                    if (
+                        not site_cuts
+                        and not direct
+                        and not any(d for _, d, _ in tests)
+                        and not any(k in self.derived for k in all_read)
+                    ):
                         continue
-                elif changed.isdisjoint(all_read):
+                elif changed.isdisjoint(all_read) and all(changed.isdisjoint(r) for _, _, _, r in site_cuts):
                     continue
                 carried: dict[_Literal, int] = {}
                 found = direct or any(k in self.derived for k in read)
@@ -1297,8 +1331,14 @@ class _ContentFlow:
                 # A set inside a part of an if is derived when the test of the if reads the content
                 # and looks for a string that is not a common structural word or for a number, as a
                 # reported test does. It carries the strings of that test.
-                for test, d, r in tests:
-                    if d or any(k in self.derived for k in r):
+                # The tests that a long chain cut are read together, in their place among the tests.
+                for i, (test, d, r) in enumerate([*tests, (None, False, frozenset())]):
+                    for chain, end, at, _ in site_cuts:
+                        if at == i:
+                            hit, own = self._prefix(chain)[end]
+                            found = found or hit
+                            _merge_literals(carried, own)
+                    if test is not None and (d or any(k in self.derived for k in r)):
                         own = self.literals(test, carried=True)
                         if any(number or not _is_benign(text) for text, number in own):
                             found = True
@@ -1310,6 +1350,27 @@ class _ContentFlow:
             changed = now
         else:
             self.stopped = True
+
+    def _prefix(self, chain: tuple[int, frozenset[str]]) -> list[tuple[bool, dict[_Literal, int]]]:
+        """Returns, for each test of a chain of elif parts, whether this test or one before it is a
+        trigger, that is, reads the content and looks for a string that is not a common structural
+        word or for a number, and the strings of those tests, at most _MAX_CARRIED_LITERALS of them.
+        It is computed once in each pass."""
+        if chain not in self._prefixes:
+            out: list[tuple[bool, dict[_Literal, int]]] = []
+            hit, carried = False, {}
+            for test, d, r in self._chains[chain]:
+                if d or any(k in self.derived for k in r):
+                    own = self.literals(test, carried=True)
+                    if any(number or not _is_benign(text) for text, number in own):
+                        # The strings of an earlier test keep their own dict, which the later tests
+                        # do not change.
+                        merged = dict(carried)
+                        _merge_literals(merged, own)
+                        hit, carried = True, merged
+                out.append((hit, carried))
+            self._prefixes[chain] = out
+        return self._prefixes[chain]
 
     def _unguarded_reads(
         self, values: list[nodes.Node], site: nodes.Node, guards: dict[int, frozenset[str]]
@@ -1718,8 +1779,8 @@ _LIMIT_TEXT = {
     "strings that the template computes after that point were not checked",
     "flow": "The data flow of message content stopped at its limit of passes, so values that it would reach "
     "later were not followed",
-    "chain": "A chain of elif parts was longer than the data flow of message content follows, so a set in a late "
-    "part does not carry the tests of the earliest parts",
+    "chain": "A chain of elif parts was longer than the data flow of message content follows test by test, so a "
+    "set in a late part reads the tests of the earliest parts together and carries only some of their strings",
     "prose": "A part of a branch on message content writes more pieces of prose than the check compares, so the "
     "branch was graded as writing different text",
     "depth": "The search for fixed text in branches on message content stopped at its limit of nested statements "
