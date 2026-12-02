@@ -164,12 +164,165 @@ EMBEDDED_MAGIC_SIGNATURES: list[tuple[bytes, str]] = [
     (b"#!/usr/bin/env", "Unix Env Script Shebang"),
 ]
 
-# Machine code that calls the kernel has no file signature. An x86-64 stub loads the syscall number
-# with "push imm8; pop rax" (6a ?? 58) and calls it with "syscall" (0f 05) a few bytes later.
-# Two such stubs were found in a real reverse-shell stager appended to a GGUF file, and none in
-# 64 MiB of random bytes or of float16 and float32 weights.
-X86_64_SYSCALL_STUB = re.compile(rb"\x6a[\x00-\x7f]\x58.{0,12}?\x0f\x05", re.S)
+# Machine code has no file signature, but a program can only reach the kernel through the system
+# call convention of its platform: a register receives the number of the call, and one instruction
+# enters the kernel. Each row below is one convention: the instructions that load a small constant
+# into that register, the instruction that enters the kernel, and how far apart they may be. The
+# list has to name the conventions one by one, because each is defined by its own document; the
+# source of each row is given with it. Windows code is not here: it calls library functions, not
+# the kernel.
+#
+# An instruction is written as one (mask, value) pair per byte: the mask selects the bits that the
+# encoding fixes, and the other bits hold the constant.
+_BytePattern = tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class SyscallConvention:
+    label: str
+    loads: tuple[_BytePattern, ...]
+    kernel_instruction: bytes
+    max_gap: int  # greatest number of bytes between the load and the kernel instruction
+    gap_step: int  # 1 on x86; 4 on AArch64, where every instruction has four bytes
+    source: str
+
+
+_ANY = (0x00, 0x00)
+
+
+def _fixed(*values: int) -> _BytePattern:
+    return tuple((0xFF, v) for v in values)
+
+
+# x86 loads of a call number. The bytes are the same in 32-bit and 64-bit code.
+_X86_LOADS: tuple[_BytePattern, ...] = (
+    # push imm8; pop eax or rax: 6a ib 58, with ib below 0x80
+    ((0xFF, 0x6A), (0x80, 0x00), (0xFF, 0x58)),
+    # mov eax, imm32: b8 id, with id at most 0x1ff, the range of the call tables. The top byte may
+    # also be 02, the class that macOS adds to the number. It is accepted with int 0x80 too, where
+    # no system uses it, so that the two x86 rows share their loads.
+    ((0xFF, 0xB8), _ANY, (0xFE, 0x00), (0xFF, 0x00), (0xFD, 0x00)),
+    # mov eax or rax, imm32: c7 c0 id, with id at most 0x1ff (the 64-bit form has 48 before it)
+    (*_fixed(0xC7, 0xC0), _ANY, (0xFE, 0x00), *_fixed(0x00, 0x00)),
+    # xor eax, eax; mov al, imm8: 31 c0 b0 ib, or 33 c0 b0 ib
+    ((0xFD, 0x31), *_fixed(0xC0, 0xB0), _ANY),
+)
+
+
+def _a64_movz(register: int) -> tuple[_BytePattern, ...]:
+    """movz of a 16-bit value below 2048 into a register, in the 32-bit (52) or 64-bit (d2) form."""
+    return (((0x1F, register), _ANY, (0xFF, 0x80), (0x7F, 0x52)),)
+
+
+SYSCALL_CONVENTIONS: tuple[SyscallConvention, ...] = (
+    SyscallConvention(
+        "x86-64 syscall stubs",
+        _X86_LOADS,
+        b"\x0f\x05",
+        12,
+        1,
+        "System V ABI, AMD64 supplement, section A.2.1: number in rax, instruction syscall; "
+        "XNU osfmk/mach/i386/syscall_sw.h for the class in the top byte",
+    ),
+    SyscallConvention(
+        "x86 int 0x80 syscall stubs",
+        _X86_LOADS,
+        b"\xcd\x80",
+        12,
+        1,
+        "Linux syscall(2), architecture table, row i386: number in eax, instruction int $0x80",
+    ),
+    SyscallConvention(
+        "AArch64 Linux syscall stubs",
+        _a64_movz(8),
+        b"\x01\x00\x00\xd4",
+        12,
+        4,
+        "Linux syscall(2), architecture table, row arm64: number in x8, instruction svc #0",
+    ),
+    SyscallConvention(
+        "AArch64 macOS syscall stubs",
+        _a64_movz(16),
+        b"\x01\x10\x00\xd4",
+        12,
+        4,
+        "XNU osfmk/mach/arm/syscall_sw.h: number in x16, instruction svc #0x80",
+    ),
+)
+# A stub is a kernel instruction with a load at most max_gap bytes before it. One stub can occur by
+# chance in random bytes; two of the same convention in one region did not occur in the
+# measurements recorded with the tests.
 MIN_SYSCALL_STUBS = 2
+_STUB_PIECE = 32 * 1024
+_STUB_LOOK_BACK = 24  # longest load (6 bytes) plus the greatest gap (12), rounded up
+
+
+def _positions_of(view: np.ndarray, pattern: _BytePattern) -> np.ndarray:
+    """True at every index of view where the pattern starts."""
+    count = view.size - len(pattern) + 1
+    if count <= 0:
+        return np.zeros(0, dtype=bool)
+    hit = np.ones(count, dtype=bool)
+    for k, (mask, value) in enumerate(pattern):
+        if mask:
+            hit &= (view[k : k + count] & mask) == value
+    return hit
+
+
+def find_syscall_stubs(raw: bytes) -> list[str]:
+    """Names every convention with MIN_SYSCALL_STUBS stubs in raw, with the offset of its first load.
+
+    The bytes are compared in pieces with array operations, so the time depends on the length of
+    raw and not on its content, and the memory stays at a few times the piece size. The search of a
+    convention stops at the threshold.
+    """
+    data = np.frombuffer(raw, dtype=np.uint8)
+    pending = list(SYSCALL_CONVENTIONS)
+    first: dict[str, int] = {}
+    count = dict.fromkeys((c.label for c in SYSCALL_CONVENTIONS), 0)
+    found: dict[str, int] = {}
+    for piece_start in range(0, data.size, _STUB_PIECE):
+        if not pending:
+            break
+        base = max(0, piece_start - _STUB_LOOK_BACK)
+        view = data[base : piece_start + _STUB_PIECE + 3]
+        load_ends: dict[tuple[_BytePattern, ...], np.ndarray] = {}
+        for convention in list(pending):
+            ends = load_ends.get(convention.loads)
+            if ends is None:
+                # ends[i] is true when a load ends just before index i of the view.
+                ends = np.zeros(view.size + 1, dtype=bool)
+                for load in convention.loads:
+                    hit = _positions_of(view, load)
+                    ends[len(load) : len(load) + hit.size] |= hit
+                load_ends[convention.loads] = ends
+            kernel = _positions_of(view, _fixed(*convention.kernel_instruction))
+            near = np.zeros(kernel.size, dtype=bool)
+            for gap in range(0, min(convention.max_gap + 1, kernel.size), convention.gap_step):
+                near[gap:] |= ends[: kernel.size - gap]
+            stubs = np.flatnonzero(kernel & near)
+            # A kernel instruction belongs to the piece it starts in, so none is counted twice.
+            stubs = stubs[(stubs + base >= piece_start) & (stubs + base < piece_start + _STUB_PIECE)]
+            for at in stubs.tolist():
+                if count[convention.label] == 0:
+                    first[convention.label] = base + _first_load_start(view, convention, at)
+                count[convention.label] += 1
+                if count[convention.label] >= MIN_SYSCALL_STUBS:
+                    found[convention.label] = first[convention.label]
+                    pending.remove(convention)
+                    break
+    return [f"{c.label} @ +{found[c.label]}" for c in SYSCALL_CONVENTIONS if c.label in found]
+
+
+def _first_load_start(view: np.ndarray, convention: SyscallConvention, kernel_at: int) -> int:
+    """The lowest start of a load that ends at most max_gap bytes before the kernel instruction."""
+    starts = []
+    for load in convention.loads:
+        for gap in range(0, convention.max_gap + 1, convention.gap_step):
+            start = kernel_at - gap - len(load)
+            if start >= 0 and all((int(view[start + k]) & mask) == value for k, (mask, value) in enumerate(load)):
+                starts.append(start)
+    return min(starts)
 
 
 def align_offset(offset: int, alignment: int) -> int:
@@ -360,14 +513,7 @@ def inspect_slack_bytes(region: str, start_offset: int, raw: bytes) -> SlackFind
                 pe_rel = struct.unpack_from("<I", raw, mz_idx + 60)[0]
                 if 0 < pe_rel < len(raw) - mz_idx - 4 and raw[mz_idx + pe_rel : mz_idx + pe_rel + 4] == b"PE\x00\x00":
                     magic_hits.append(f"Windows PE/MZ Executable @ +{mz_idx}")
-        # Stop at the threshold: a crafted region full of stubs must not cost memory or time.
-        first, count = -1, 0
-        for m in X86_64_SYSCALL_STUB.finditer(raw):
-            first = m.start() if count == 0 else first
-            count += 1
-            if count >= MIN_SYSCALL_STUBS:
-                magic_hits.append(f"x86-64 syscall stubs @ +{first}")
-                break
+        magic_hits.extend(find_syscall_stubs(raw))
         for m in re.finditer(rb"[\x20-\x7e]{6,}", raw):
             snippets.append(m.group(0).decode("ascii", errors="ignore")[:120])
             if len(snippets) >= 6:
