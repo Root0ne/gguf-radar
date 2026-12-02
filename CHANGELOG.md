@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-02
+
 ### Added
 
 - Padding or extra bytes after the last tensor that hold two or more system call stubs of one convention are reported, for example as `x86-64 syscall stubs`. A stub is a load of the call number into the register of the convention, followed closely by the instruction that enters the kernel. Four conventions are known: x86-64 with `syscall`, 32-bit x86 with `int 0x80`, AArch64 on Linux and AArch64 on macOS. Such code has no file signature, so before, a reverse-shell stager appended to a real GGUF file on Hugging Face gave only `SUSPICIOUS`. Extra bytes after the last tensor with this content now give `MALICIOUS`. Thanks to @rujui7142 for the report in #45 and for the first version of the check in #46.
@@ -165,7 +167,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/Root0ne/gguf-radar/compare/v0.1.4...v0.1.5
