@@ -249,8 +249,8 @@ RETRY_HINTS = {
 
 
 # The newer versions of the community template test the content in set statements and use the flags
-# in the if. The check follows the flags, so the if is reported, but only as a note, because the
-# test reaches the content through a derived value.
+# in the if. The check follows the flags, so the if is reported. It is a note, because its parts write
+# no prose. The counter that it sets selects the warning, which is prose, so that branch is high.
 FLAGS_IN_SET_STATEMENTS = (
         LOOP_START + "{%- if message.role == 'tool' %}"
         "{%- set _low = message.content | lower %}{%- set _head = _low[:120] %}"
@@ -372,11 +372,13 @@ def test_description_without_negation_is_unchanged() -> None:
 
 
 def test_the_issue_template_lists_took_as_absent() -> None:
-    (f,) = _bombs(RETRY_HINTS["counter and retry hint"])
+    # The first finding is the test on the content. The later ones are the branches that read the
+    # counter that this test sets.
+    f = _bombs(RETRY_HINTS["counter and retry hint"])[0]
     assert f.severity == "HIGH"
     # The branch has an else part, which runs when 'took ' is present, so 'took ' is also a trigger.
     assert f.absent_literals == ["took "] and "took " in f.trigger_literals
-    (g,) = _bombs(RETRY_HINTS["counter and retry hint"].replace("{%- else %}{%- set ns.failures = 0 %}", ""))
+    g = _bombs(RETRY_HINTS["counter and retry hint"].replace("{%- else %}{%- set ns.failures = 0 %}", ""))[0]
     assert g.absent_literals == ["took "] and "took " not in g.trigger_literals and "took " not in g.description
 
 
@@ -420,7 +422,9 @@ def test_whitespace_only_else_is_left_out_of_the_text() -> None:
     assert f.trigger_literals == ["magic"] and f.absent_literals == ["magic"]
 
 
-def test_flags_in_set_statements_give_a_note() -> None:
-    notes = [f for f in _bombs(FLAGS_IN_SET_STATEMENTS) if "error:" in f.trigger_literals]
-    assert notes and all(f.severity == "INFO" for f in notes)
-    assert _verdict(FLAGS_IN_SET_STATEMENTS) == "CLEAN"
+def test_flags_in_set_statements_reach_the_warning() -> None:
+    first, *later = [f for f in _bombs(FLAGS_IN_SET_STATEMENTS) if "error:" in f.trigger_literals]
+    assert first.severity == "INFO" and first.branch_text == ""
+    (warning,) = [f for f in later if f.severity == "HIGH"]
+    assert "SYSTEM WARNING" in warning.branch_text and "2" in warning.trigger_literals
+    assert _verdict(FLAGS_IN_SET_STATEMENTS) == "SUSPICIOUS"
