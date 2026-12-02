@@ -1027,6 +1027,9 @@ _CONTENT_NAMES = frozenset({"content", "arguments", "prompt", "query"})
 _MAX_CARRIED_LITERALS = 32
 # The values of variables are followed through at most this many passes over the template.
 _MAX_FLOW_PASSES = 8
+# A set inside a part of a chain of elif parts carries the negated tests of at most this many
+# parts before it.
+_MAX_CHAIN_TESTS = 32
 # Numbers that a test of a length or a position commonly uses for an empty or a single value. A
 # comparison of a value derived from the content with any other number is reported like a string.
 _PLAIN_NUMBERS = frozenset({-1, 0, 1})
@@ -1183,31 +1186,37 @@ def _local_names(ast: nodes.Node) -> dict[int, tuple[str, ...]]:
     return keys
 
 
-def _controlling_tests(ast: nodes.Node) -> dict[int, tuple[nodes.Node, ...]]:
+def _controlling_tests(ast: nodes.Node) -> tuple[dict[int, tuple[nodes.Node, ...]], bool]:
     """Returns, for each `set` statement inside a part of an if, the tests that decide whether the
     part runs. A part of an elif or an else runs when the tests before it are false, so these tests
-    are returned negated, which keeps the polarity of their strings right. A macro runs where it is
-    called, so the tests around its definition do not count for its body."""
+    are returned negated, which keeps the polarity of their strings right. Only the last
+    _MAX_CHAIN_TESTS of them are returned, so that the work stays linear in the length of a chain
+    of elif parts, and the second value says whether a set lost tests in this way. A macro runs
+    where it is called, so the tests around its definition do not count for its body."""
     tests: dict[int, tuple[nodes.Node, ...]] = {}
-    stack: list[tuple[nodes.Node, tuple[nodes.Node, ...]]] = [(ast, ())]
+    capped = False
+    stack: list[tuple[nodes.Node, tuple[nodes.Node, ...], bool]] = [(ast, (), False)]
     while stack:
-        n, outer = stack.pop()
+        n, outer, cut = stack.pop()
         if isinstance(n, (nodes.Assign, nodes.AssignBlock)) and outer:
             tests[id(n)] = outer
+            capped = capped or cut
         if isinstance(n, nodes.If):
-            stack.extend((c, (*outer, n.test)) for c in n.body)
-            before = (*outer, nodes.Not(n.test))
+            stack.extend((c, (*outer, n.test), cut) for c in n.body)
+            negated = [nodes.Not(n.test)]
             for part in n.elif_:
-                stack.extend((c, (*before, part.test)) for c in part.body)
-                before = (*before, nodes.Not(part.test))
-            stack.extend((c, before) for c in n.else_)
-            stack.append((n.test, outer))
-            stack.extend((part.test, outer) for part in n.elif_)
+                kept = (*outer, *negated[-_MAX_CHAIN_TESTS:], part.test)
+                stack.extend((c, kept, cut or len(negated) > _MAX_CHAIN_TESTS) for c in part.body)
+                negated.append(nodes.Not(part.test))
+            kept = (*outer, *negated[-_MAX_CHAIN_TESTS:])
+            stack.extend((c, kept, cut or len(negated) > _MAX_CHAIN_TESTS) for c in n.else_)
+            stack.append((n.test, outer, cut))
+            stack.extend((part.test, outer, cut) for part in n.elif_)
         elif isinstance(n, nodes.Macro):
-            stack.extend((c, ()) for c in n.iter_child_nodes())
+            stack.extend((c, (), False) for c in n.iter_child_nodes())
         else:
-            stack.extend((c, outer) for c in n.iter_child_nodes())
-    return tests
+            stack.extend((c, outer, cut) for c in n.iter_child_nodes())
+    return tests, capped
 
 
 def _target_keys(target: nodes.Node, local: dict[int, tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -1228,7 +1237,8 @@ class _ContentFlow:
     inside a part of an if whose test reads such a value is derived as well and carries the strings of
     that test, so a flag that a test on the content sets is followed. The analysis does not follow the
     order of the statements: a variable that is derived anywhere counts as derived everywhere.
-    `stopped` says whether the analysis reached its limit of passes while values were still changing.
+    `stopped` says whether the analysis reached its limit of passes while values were still changing,
+    and `chain_capped` whether a set in a long chain of elif parts lost the tests of its earliest parts.
     """
 
     def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
@@ -1240,7 +1250,8 @@ class _ContentFlow:
         sites: list[tuple[nodes.Node, list[tuple[str, ...]], list[nodes.Node]]] = []
         # The negated tests are new nodes. They are kept with the analysis, because the caches are
         # keyed by the identity of a node.
-        self.controls = controls = _controlling_tests(ast)
+        controls, self.chain_capped = _controlling_tests(ast)
+        self.controls = controls
         for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.With, nodes.Call)):
             if isinstance(n, nodes.Assign):
                 sites.append((n, _target_keys(n.target, local), [n.node]))
@@ -1501,10 +1512,17 @@ def _merge_literals(into: dict[_Literal, int], new: dict[_Literal, int] | list[t
 # A markup token: a word in angle brackets or in square brackets without white space, such as
 # <|im_start|>, </think> or [INST].
 _MARKUP_TOKEN = re.compile(r"<[^<>\s]{1,128}>|\[[^\[\]\s]{1,128}\]")
-# A word: letters and digits, also joined by a hyphen or an apostrophe, as in quatre-vingt or o'clock.
-_WORD = re.compile(r"\w+(?:['\u2019-]\w+)*")
+# Two letters joined by a hyphen. Words joined in this way are prose and not the name of a token.
+_HYPHEN_JOIN = re.compile(r"[^\W\d_]-[^\W\d_]")
+# A word: letters, digits and underscores, also joined by an apostrophe, as in o'clock. A hyphen
+# separates two words, so prose written as words joined by hyphens is still prose.
+_WORD = re.compile(r"\w+(?:['\u2019]\w+)*")
 # At most this many pieces of prose are kept for one statement, so that the work stays bounded.
 _MAX_PROSE_PIECES = 64
+# Stands for the pieces of prose that the cap left out. It is never a piece of prose itself, which
+# has at least three words, and the cap always keeps it, so it reaches every part that holds the
+# statement.
+_LEFT_OUT = ""
 
 
 def _word_count(word: str) -> int:
@@ -1519,12 +1537,22 @@ def _word_count(word: str) -> int:
 def _prose_pieces(text: str) -> list[str]:
     """Returns the prose in fixed text that a template writes.
 
-    The text is split at markup tokens. A part with at least three words is prose, such as an
-    instruction. A shorter part, together with white space, punctuation and symbols, is markup:
-    a role, a channel name, a heading like `### Response:`, a label of a field, or a word that a
-    template for speech writes for a number. The prose is returned with its white space collapsed."""
+    The text is split at markup tokens. A token with a letter directly on both sides joins two words
+    and does not split the text, and a token whose name is words joined by hyphens is text. A part
+    with at least three words is prose, such as an instruction. A shorter part, together with white
+    space, punctuation and symbols, is markup: a role, a channel name, a heading like
+    `### Response:`, a label of a field, or a word that a template for speech writes for a number.
+    The prose is returned with its white space collapsed."""
+    parts, start = [], 0
+    for m in _MARKUP_TOKEN.finditer(text):
+        before, after = text[m.start() - 1 : m.start()], text[m.end() : m.end() + 1]
+        if before.isalpha() and after.isalpha() or _HYPHEN_JOIN.search(m.group()):
+            continue
+        parts.append(text[start : m.start()])
+        start = m.end()
+    parts.append(text[start:])
     out = []
-    for part in _MARKUP_TOKEN.split(text):
+    for part in parts:
         if sum(_word_count(w) for w in _WORD.findall(part)) >= 3:
             out.append(" ".join(part.split()))
     return out
@@ -1565,7 +1593,9 @@ class _ArmText:
 
     @staticmethod
     def _capped(found: set[str]) -> frozenset[str]:
-        return frozenset(sorted(found)[:_MAX_PROSE_PIECES]) if len(found) > _MAX_PROSE_PIECES else frozenset(found)
+        if len(found) <= _MAX_PROSE_PIECES:
+            return frozenset(found)
+        return frozenset([*sorted(found - {_LEFT_OUT})[: _MAX_PROSE_PIECES - 1], _LEFT_OUT])
 
     def _statement(self, n: nodes.Node) -> frozenset[str]:
         key = id(n)
@@ -1688,6 +1718,10 @@ _LIMIT_TEXT = {
     "strings that the template computes after that point were not checked",
     "flow": "The data flow of message content stopped at its limit of passes, so values that it would reach "
     "later were not followed",
+    "chain": "A chain of elif parts was longer than the data flow of message content follows, so a set in a late "
+    "part does not carry the tests of the earliest parts",
+    "prose": "A part of a branch on message content writes more pieces of prose than the check compares, so the "
+    "branch was graded as writing different text",
     "depth": "The search for fixed text in branches on message content stopped at its limit of nested statements "
     "and macro calls, so text deeper than that was not graded",
 }
@@ -1789,12 +1823,13 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     made: list[list[tuple[str, list[nodes.Node]]]] = []
     n_for = len(list(ast.find_all(nodes.For)))
     max_depth = 0
+    prose_capped = False
 
     def _report_branch(test: nodes.Node, parts: list[tuple[str, list[nodes.Node]]], expression: bool = False) -> None:
         # A test reads the content when it names the content or a value derived from it. Its
         # literals include the strings and numbers that such a derived value carries, and strings
         # that the template computes from constants.
-        nonlocal risk
+        nonlocal risk, prose_capped
         inside_tests.update(id(c) for c in test.find_all(nodes.CondExpr))
         if not flow.reads_content(test):
             return
@@ -1817,7 +1852,10 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         written = [arm_text.part(body) for _, body in parts]
         if not any(label == "else" for label, _ in parts):
             written.append(frozenset())
-        prose = sorted(frozenset.union(*written) - frozenset.intersection(*written))
+        # A part with more prose than the cap is graded as writing different text, because the
+        # prose that the cap left out is not compared.
+        left_out = any(_LEFT_OUT in w for w in written)
+        prose = sorted(frozenset.union(*written) - frozenset.intersection(*written) - {_LEFT_OUT})
         # A string that the test only requires to be absent, as 'took ' in
         # `'took ' not in content`, is listed in its own field. It is not a trigger,
         # unless the branch has an elif or else part, which runs when the string is present.
@@ -1834,12 +1872,19 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}, "
                 f"and one of its parts writes fixed text that does not come from the messages: {shown!r}"
             )
+        elif left_out:
+            description = (
+                f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}, "
+                "and one of its parts writes more fixed text than the check compares, so it is graded as writing "
+                "text that the other parts do not write"
+            )
         else:
             description = (
                 f"{kind} tests user/tool content through a derived value for trigger literal(s): {triggers[:4]}. "
                 "It is shown as a note and does not change the verdict"
             )
-        high = direct or bool(prose)
+        high = direct or bool(prose) or left_out
+        prose_capped = prose_capped or left_out
         findings.append(
             TemplateFinding(
                 severity="HIGH" if high else "INFO",
@@ -1929,8 +1974,12 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     stopped = [_LIMIT_TEXT[k] for k in ("steps", "size") if k in folder.stopped]
     if flow.stopped:
         stopped.append(_LIMIT_TEXT["flow"])
+    if flow.chain_capped:
+        stopped.append(_LIMIT_TEXT["chain"])
     if arm_text.stopped:
         stopped.append(_LIMIT_TEXT["depth"])
+    if prose_capped:
+        stopped.append(_LIMIT_TEXT["prose"])
     if stopped:
         findings.append(
             TemplateFinding(
