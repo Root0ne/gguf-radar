@@ -7,7 +7,7 @@
 ```yaml
 - name: Scan models with GGUF Radar
   run: |
-    pip install gguf-radar==0.1.7
+    pip install gguf-radar==0.1.8
     gguf-radar scan ./models/ --json gguf-radar-report.json
 
 - name: Keep the report
