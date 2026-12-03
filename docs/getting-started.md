@@ -11,7 +11,7 @@ pip install gguf-radar
 To install a specific release, add its version:
 
 ```bash
-pip install gguf-radar==0.1.8
+pip install gguf-radar==0.1.9
 ```
 
 To install from the repository instead, run `pip install git+https://github.com/Root0ne/gguf-radar`.
