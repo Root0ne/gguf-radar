@@ -6,7 +6,7 @@ type: software
 authors:
   - alias: Root0ne
 version: 0.1.9
-date-released: 2026-12-03
+date-released: 2026-12-04
 license: MIT
 repository-code: "https://github.com/Root0ne/gguf-radar"
 url: "https://malspark.com/blog/malicious-gguf-models-hugging-face/"
