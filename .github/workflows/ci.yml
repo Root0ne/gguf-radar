@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -43,6 +45,22 @@ jobs:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
       - run: pytest -q
+
+  minimum-versions:
+    # Installs the lowest version that pyproject.toml allows for each dependency, runs the tests on them, and
+    # checks them against the advisory databases. A new advisory for a minimum version fails the weekly run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.10"
+      - run: pip install uv
+      - run: uv venv lowest
+      - run: uv pip install --python lowest/bin/python --resolution lowest-direct -e ".[dev]"
+      - run: uv pip freeze --python lowest/bin/python --exclude-editable > lowest.txt && cat lowest.txt
+      - run: lowest/bin/python -m pytest -q
+      - run: uvx pip-audit -r lowest.txt --no-deps --disable-pip
 
   rules:
     runs-on: ubuntu-latest
