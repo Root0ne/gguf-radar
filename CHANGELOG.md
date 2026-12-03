@@ -4,6 +4,16 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-04
+
+### Security
+
+- The minimum version of `jinja2` is now 3.1.6, and the minimum version of the development dependency `pytest` is 9.0.3. Older versions that the package allowed before have published advisories. gguf-radar parses chat templates and never renders them, so the Jinja advisories were not reachable through the tool, but an installation could resolve to an affected version. Thanks to @ujjwalD16 for the report in #50.
+
+### Changed
+
+- A CI job installs the lowest version that the package allows for each dependency, runs the tests on them and checks them against the advisory databases. The workflow also runs once a week.
+
 ## [0.1.8] - 2026-12-02
 
 ### Added
@@ -167,7 +177,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/Root0ne/gguf-radar/compare/v0.1.5...v0.1.6

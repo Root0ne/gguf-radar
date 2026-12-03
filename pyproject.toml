@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gguf-radar"
-version = "0.1.8"
+version = "0.1.9"
 description = "Checks LLM model files for hidden malware and poisoned chat templates without running them, and builds clean copies of GGUF files."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -30,11 +30,11 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24",
-    "jinja2>=3.1",
+    "jinja2>=3.1.6",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4", "ruff>=0.6"]
+dev = ["pytest>=9.0.3", "ruff>=0.6"]
 
 [project.scripts]
 gguf-radar = "gguf_radar.cli:main"
