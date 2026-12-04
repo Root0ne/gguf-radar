@@ -4,6 +4,16 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- New command `gguf-radar extract-template <model.gguf> [output.txt]` to save the chat template of a model as a text file, so you can read it or compare it with another one.
+  - If you don't give an output file, the template is saved in the current folder as `<model>.chat_template.txt`. For example, `Model-Q4_K_M-00001-of-00003.gguf` gives `Model-Q4_K_M.chat_template.txt`.
+  - Some models have extra templates, for example one for tool calling. Each one is saved in its own file next to the main one, such as `Model-Q4_K_M.chat_template.tool_use.txt`.
+  - Use `--print` to show the template on screen instead of saving it. Hidden control characters are shown in a readable form.
+  - Works with local files and with models on Hugging Face. Only the beginning of the file is downloaded, so it is fast even for very large models. If a repository has several GGUF files, the first one is used; pass the link to a specific file to choose another.
+  - The text is saved exactly as it is in the model and is never run. The command does not check the template for threats: use `gguf-radar scan` for that.
+  - From Python: `gguf_radar.extract_template.extract()`.
+
 ## [0.1.9] - 2026-12-04
 
 ### Security
