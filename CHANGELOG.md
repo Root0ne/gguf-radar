@@ -11,8 +11,11 @@ All notable changes to this project are listed here. The format follows [Keep a 
   - Some models have extra templates, for example one for tool calling. Each one is saved in its own file next to the main one, such as `Model-Q4_K_M.chat_template.tool_use.txt`.
   - Use `--print` to show the template on screen instead of saving it. Hidden control characters are shown in a readable form.
   - Works with local files and with models on Hugging Face. Only the beginning of the file is downloaded, so it is fast even for very large models. If a repository has several GGUF files, the first one is used; pass the link to a specific file to choose another.
-  - The text is saved exactly as it is in the model and is never run. The command does not check the template for threats: use `gguf-radar scan` for that.
+  - The template is saved with the same bytes that the model file stores, also when they are not valid UTF-8, and it is never run. The command does not check the template for threats: use `gguf-radar scan` for that.
+  - A file that exists is not replaced. If one of the output files exists, nothing is written. Use `--force` to replace files.
+  - Besides the main template and `tool_use`, at most 16 extra templates are saved, because a crafted file can hold thousands. Use `--all` to save every template.
   - From Python: `gguf_radar.extract_template.extract()`.
+  - Thanks to @vegax87 for the command (#55).
 
 ## [0.1.9] - 2026-12-04
 

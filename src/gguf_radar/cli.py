@@ -24,6 +24,7 @@ from .cdr import sanitize_gguf_file
 from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
 from .extract_template import default_output_path, extract, write_templates
 from .hf_scanner import (
+    MAX_NAMED_TEMPLATES,
     FileScanResult,
     RemoteTargetResult,
     load_target_list,
@@ -338,7 +339,12 @@ def _cmd_extract_template(args: argparse.Namespace) -> int:
 
     token = None if args.no_token else resolve_hf_token(args.token)
     try:
-        extracted = extract(args.target, token=token, timeout=args.timeout)
+        extracted = extract(
+            args.target,
+            token=token,
+            timeout=args.timeout,
+            max_named=None if args.all else MAX_NAMED_TEMPLATES,
+        )
     except Exception as exc:
         print(f"Error reading {_esc(args.target)}: {_esc(exc)}", file=sys.stderr)
         return 1
@@ -356,13 +362,27 @@ def _cmd_extract_template(args: argparse.Namespace) -> int:
     else:
         out = Path(args.output) if args.output else default_output_path(extracted)
         try:
-            written = write_templates(extracted, out)
+            written = write_templates(extracted, out, overwrite=args.force)
+        except FileExistsError as exc:
+            print(
+                f"Error: {_esc(exc)} exists, and nothing was written. Use --force to replace existing files.",
+                file=sys.stderr,
+            )
+            return 1
         except OSError as exc:
             print(f"Error writing {_esc(out)}: {_esc(exc)}", file=sys.stderr)
             return 1
         print(f"Chat templates of {_esc(extracted.source)}:")
         for key, path, digest in written:
-            print(f"  {_short_key(key)} -> {_esc(path)}  (sha256 {digest[:16]})")
+            note = "" if extracted.is_valid_utf8(key) else "  (not valid UTF-8, written byte for byte)"
+            print(f"  {_short_key(key)} -> {_esc(path)}  (sha256 {digest[:16]}){note}")
+
+    if extracted.skipped:
+        print(
+            f"Note: the file holds {len(extracted.skipped)} more named template(s), and they were left out. "
+            "Use --all to get every template.",
+            file=sys.stderr,
+        )
 
     if extracted.other_files:
         print(
@@ -543,7 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
         "output",
         nargs="?",
         help=(
-            "The text file to write. The default is <model>.chat_template.txt in the current folder. "
+            "The text file to write, right after the target. The default is <model>.chat_template.txt in the "
+            "current folder. "
             "Named templates go next to it, as <output>.tool_use.txt."
         ),
     )
@@ -551,6 +572,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--print",
         action="store_true",
         help="Print the templates instead of writing a file. Control characters are shown in a visible form.",
+    )
+    p_ext.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace output files that exist. Without it, nothing is written when one of them exists.",
+    )
+    p_ext.add_argument(
+        "--all",
+        action="store_true",
+        help=(
+            f"Take every named template. Without it, at most {MAX_NAMED_TEMPLATES} named templates are taken "
+            "besides the default template and tool_use, because a crafted file can hold thousands."
+        ),
     )
     p_ext.add_argument(
         "-t",

@@ -436,8 +436,19 @@ def _fetch_gguf_header(
     timeout: int = 30,
 ) -> tuple[Any, int, int | None]:
     """Reads the start of a remote GGUF file with Range requests until the tensor
-    table is complete. Returns the parsed header, the bytes fetched and the file size.
+    table is complete. Returns the parsed header, the number of bytes fetched and the file size.
     The header is None when it does not fit into the Range budget."""
+    rep, buf, total_sz = _fetch_gguf_header_bytes(url, name, token=token, timeout=timeout)
+    return rep, len(buf), total_sz
+
+
+def _fetch_gguf_header_bytes(
+    url: str,
+    name: str,
+    token: str | None = None,
+    timeout: int = 30,
+) -> tuple[Any, bytes, int | None]:
+    """As `_fetch_gguf_header`, but returns the fetched bytes and not only their number."""
     # Adaptive header Range budget up to 32 MB for very large vocabularies
     chunk_targets = [512 * 1024, 2 * 1024 * 1024, 6 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024]
     buf = b""
@@ -462,7 +473,7 @@ def _fetch_gguf_header(
             if total_sz is not None and len(buf) >= total_sz:
                 break
             continue
-    return rep, len(buf), total_sz
+    return rep, buf, total_sz
 
 
 def read_remote_gguf_metadata(
@@ -478,6 +489,22 @@ def read_remote_gguf_metadata(
     if rep is None:
         raise ValueError("GGUF header exceeded 32 MB adaptive Range budget")
     return rep.get_kv_dict_last_wins()
+
+
+def read_remote_gguf_header(
+    repo_id: str,
+    filename: str,
+    revision: str = "main",
+    token: str | None = None,
+    timeout: int = 30,
+) -> tuple[Any, bytes]:
+    """Returns the parsed header of a remote `.gguf` file and the bytes it was parsed from, read with
+    Range requests."""
+    url = _remote_gguf_url(repo_id, filename, revision)
+    rep, buf, _ = _fetch_gguf_header_bytes(url, f"{repo_id}/{filename}", token=token, timeout=timeout)
+    if rep is None:
+        raise ValueError("GGUF header exceeded 32 MB adaptive Range budget")
+    return rep, buf
 
 
 def scan_remote_gguf_file(
