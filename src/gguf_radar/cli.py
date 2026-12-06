@@ -563,7 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
         "output",
         nargs="?",
         help=(
-            "The text file to write. The default is <model>.chat_template.txt in the current folder. "
+            "The text file to write, right after the target. The default is <model>.chat_template.txt in the "
+            "current folder. "
             "Named templates go next to it, as <output>.tool_use.txt."
         ),
     )

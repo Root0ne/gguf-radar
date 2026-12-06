@@ -150,7 +150,9 @@ def test_print_shows_control_characters_and_writes_no_file(tmp_path: Path, monke
     assert "\x1b" not in shown
     assert "a\\x1b[31mb\nc" in shown
     assert list(out.iterdir()) == []
-    assert _run(["extract-template", str(model), "--print", "x.txt"]) == 1
+    # The output name comes right after the target: before Python 3.12, argparse does not accept it
+    # after an option.
+    assert _run(["extract-template", str(model), "x.txt", "--print"]) == 1
     assert _run(["extract-template", str(model), "-"]) == 1
 
 
