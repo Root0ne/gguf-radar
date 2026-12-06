@@ -7,6 +7,8 @@ Supports:
 - `gguf-radar sanitize <input.gguf> -o <clean.gguf>` for lossless CDR canonicalization.
 - `gguf-radar compare-template <target>` to compare the chat template of a GGUF file with the
   template of the original model.
+- `gguf-radar extract-template <target> [output]` to write the chat templates of a GGUF file as
+  plain text.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from pathlib import Path
 from . import __version__
 from .cdr import sanitize_gguf_file
 from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
+from .extract_template import default_output_path, extract, write_templates
 from .hf_scanner import (
     FileScanResult,
     RemoteTargetResult,
@@ -323,6 +326,54 @@ def _cmd_compare_template(args: argparse.Namespace) -> int:
     return {"IDENTICAL": 0, "OLDER": 0, "DIFFERENT": 2}.get(res.result, 1)
 
 
+def _cmd_extract_template(args: argparse.Namespace) -> int:
+    """Writes the chat templates of one GGUF file as text. The file is not scanned, and the templates
+    are never rendered."""
+    if args.print and args.output:
+        print("Error: --print prints the templates, so it cannot be used with an output file.", file=sys.stderr)
+        return 1
+    if args.output == "-":
+        print("Error: to print the templates, use --print instead of -.", file=sys.stderr)
+        return 1
+
+    token = None if args.no_token else resolve_hf_token(args.token)
+    try:
+        extracted = extract(args.target, token=token, timeout=args.timeout)
+    except Exception as exc:
+        print(f"Error reading {_esc(args.target)}: {_esc(exc)}", file=sys.stderr)
+        return 1
+
+    if not extracted.templates:
+        print(f"No chat template in {_esc(extracted.source)}.", file=sys.stderr)
+        return 1
+
+    if args.print:
+        # Printed text goes to a terminal, so control characters are written in a visible form.
+        for key, text in extracted.templates.items():
+            if len(extracted.templates) > 1:
+                print(f"===== {_short_key(key)} =====")
+            print(_esc(text, keep_newline=True))
+    else:
+        out = Path(args.output) if args.output else default_output_path(extracted)
+        try:
+            written = write_templates(extracted, out)
+        except OSError as exc:
+            print(f"Error writing {_esc(out)}: {_esc(exc)}", file=sys.stderr)
+            return 1
+        print(f"Chat templates of {_esc(extracted.source)}:")
+        for key, path, digest in written:
+            print(f"  {_short_key(key)} -> {_esc(path)}  (sha256 {digest[:16]})")
+
+    if extracted.other_files:
+        print(
+            f"Note: {len(extracted.other_files)} other GGUF file(s) in the repository were not read, and their "
+            "templates can differ. Pass the URL of a file to read that file.",
+            file=sys.stderr,
+        )
+    print("Note: the template was extracted, not checked. Run `gguf-radar scan` to check the file.", file=sys.stderr)
+    return 0
+
+
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     replace_tmpl: str | None = None
     if args.replace_template:
@@ -478,6 +529,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save the full report as JSON to this file. Use - to print only the JSON.",
     )
     p_cmp.set_defaults(func=_cmd_compare_template)
+
+    # `extract-template` subcommand
+    p_ext = sub.add_parser(
+        "extract-template",
+        help="Write the chat template of a GGUF file to a text file, without running it.",
+    )
+    p_ext.add_argument(
+        "target",
+        help="A .gguf file, or a GGUF file or repository on Hugging Face.",
+    )
+    p_ext.add_argument(
+        "output",
+        nargs="?",
+        help=(
+            "The text file to write. The default is <model>.chat_template.txt in the current folder. "
+            "Named templates go next to it, as <output>.tool_use.txt."
+        ),
+    )
+    p_ext.add_argument(
+        "--print",
+        action="store_true",
+        help="Print the templates instead of writing a file. Control characters are shown in a visible form.",
+    )
+    p_ext.add_argument(
+        "-t",
+        "--token",
+        help="Hugging Face token for private or gated models. You can also set HF_TOKEN.",
+    )
+    p_ext.add_argument(
+        "--no-token",
+        action="store_true",
+        help="Run without a token even if HF_TOKEN is set.",
+    )
+    p_ext.add_argument(
+        "--timeout",
+        type=int,
+        default=30,
+        help="Seconds to wait for each request to Hugging Face. The default is 30.",
+    )
+    p_ext.set_defaults(func=_cmd_extract_template)
 
     # `sanitize` subcommand
     p_san = sub.add_parser(
