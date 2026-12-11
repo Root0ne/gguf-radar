@@ -93,6 +93,7 @@ Use `--json -` to print only the JSON to the terminal. [Understanding the result
 
 | Option | What it does |
 | --- | --- |
+| `--skip-zero-scale` | Skips the zero-scale block check on local GGUF files, so multi-gigabyte weights are not read. The header, chat templates, padding, tokenizer consistency and bytes after the last tensor are still checked, and the output notes that zero-scale blocks were not checked (`zero_scale_checked: false` in JSON). |
 | `--timeout` | Sets how many seconds to wait for each request to Hugging Face. The default is 30. |
 | `--no-color` | Turns off colored output. |
 

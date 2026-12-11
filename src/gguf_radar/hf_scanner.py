@@ -85,6 +85,7 @@ class FileScanResult:
     overlay_magic: list[str] = field(default_factory=list)
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
+    zero_scale_checked: bool = False
     zero_scale_data_blocks: int = 0
     # Zero-scale blocks with data in IQ tensors that have too few ordinary blocks to compare them with.
     zero_scale_uncompared_blocks: int = 0
@@ -377,7 +378,12 @@ def _combine_verdicts(verdicts: list[str]) -> str:
     return max(verdicts, key=lambda v: order.get(v, 0))
 
 
-def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None) -> FileScanResult:
+def scan_local_gguf(
+    path: str | Path,
+    max_dead_block_tensors: int | None = None,
+    *,
+    inspect_dead_blocks: bool = True,
+) -> FileScanResult:
     """Scans a single local `.gguf` file without executing any template or payload."""
     p = Path(path)
     res = FileScanResult(target=str(p), source_type="local")
@@ -385,11 +391,11 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
         rep = parse_gguf_file(
             p,
             inspect_slack=True,
-            inspect_dead_blocks=True,
+            inspect_dead_blocks=inspect_dead_blocks,
             max_dead_block_tensors=max_dead_block_tensors,
         )
         res.file_size = rep.file_size
-        res.bytes_inspected = rep.file_size or 0
+        res.zero_scale_checked = bool(inspect_dead_blocks and rep.dead_block_report is not None)
         res.gguf_version = rep.version
         res.alignment = rep.alignment
         res.expected_eof = rep.expected_eof_offset
@@ -407,6 +413,14 @@ def scan_local_gguf(path: str | Path, max_dead_block_tensors: int | None = None)
                 res.overlay_entropy = sf.entropy
             else:
                 res.slack_nonzero_bytes += sf.nonzero_bytes
+
+        if inspect_dead_blocks or rep.data_section_offset is None:
+            res.bytes_inspected = rep.file_size or 0
+        else:
+            res.bytes_inspected = min(
+                rep.file_size or 0,
+                rep.data_section_offset + res.overlay_bytes,
+            )
 
         if rep.dead_block_report is not None:
             res.zero_scale_data_blocks = rep.dead_block_report.zero_scale_data_blocks
@@ -1012,6 +1026,8 @@ def scan_targets(
     workers: int = 4,
     max_files_per_repo: int | None = None,
     timeout: int = 30,
+    *,
+    inspect_dead_blocks: bool = True,
 ) -> list[RemoteTargetResult]:
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
@@ -1053,7 +1069,11 @@ def scan_targets(
             is_template = Path(val).name in TEMPLATE_FILES or (
                 Path(val).parent.name == ADDITIONAL_TEMPLATES_DIR and val.endswith(".jinja")
             )
-            f_res = scan_local_template_file(val) if is_template else scan_local_gguf(val)
+            f_res = (
+                scan_local_template_file(val)
+                if is_template
+                else scan_local_gguf(val, inspect_dead_blocks=inspect_dead_blocks)
+            )
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
         if kind == "local_cut":
             names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in Path(val).glob("*.jinja") if f.is_file()]
