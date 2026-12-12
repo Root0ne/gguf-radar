@@ -4,6 +4,44 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Changed
+
+This release changes verdicts and exit codes. Read this part before you update a script or a CI job.
+
+- `CLEAN` now has one meaning: every check ran on the whole file and found nothing. Before, a scan that had not read the weights could also say `CLEAN`.
+- New verdict `INCOMPLETE`: nothing was found, but a part of the file or of the target was not checked. The output names the part and the reason. The verdict follows from what the scan read, not from the option that was used.
+- A scan of a GGUF file on Hugging Face does not download the weights. When nothing is found, its verdict is now `INCOMPLETE` and no longer `CLEAN`. To check a model completely, download the file and scan it on your disk.
+- New exit code `3`: no target was flagged and every target could be read, but at least one target is `INCOMPLETE`. A CI job that scans Hugging Face models and expects exit code `0` must add `--accept-incomplete`, or scan the downloaded files.
+- A repository in which `--max-files` left GGUF files out is now `INCOMPLETE` with exit code `3`. Before, it was `ERROR` with exit code `1`. `ERROR` now means only that a target could not be read.
+- A local file is also `INCOMPLETE` when a part of its padding or of the bytes after the last tensor is longer than the check reads. It is also `INCOMPLETE` when it has a tensor of an unknown type, because the size of such a tensor is not known. Before, such a file could be `CLEAN`.
+- [When a scan is incomplete](docs/results.md#when-a-scan-is-incomplete) lists all cases.
+
+### Fixed
+
+- Bytes between the start of the tensor data and the first tensor were not read. They are now checked like the padding between two tensors, and bytes that are not zero there are reported as hidden data.
+
+### Added
+
+- New command `gguf-radar extract-template <model.gguf> [output.txt]` to save the chat template of a model as a text file, so you can read it or compare it with another one.
+  - If you don't give an output file, the template is saved in the current folder as `<model>.chat_template.txt`. For example, `Model-Q4_K_M-00001-of-00003.gguf` gives `Model-Q4_K_M.chat_template.txt`.
+  - Some models have extra templates, for example one for tool calling. Each one is saved in its own file next to the main one, such as `Model-Q4_K_M.chat_template.tool_use.txt`.
+  - Use `--print` to show the template on screen instead of saving it. Hidden control characters are shown in a readable form.
+  - Works with local files and with models on Hugging Face. Only the beginning of the file is downloaded, so it is fast even for very large models. If a repository has several GGUF files, the first one is used; pass the link to a specific file to choose another.
+  - The template is saved with the same bytes that the model file stores, also when they are not valid UTF-8, and it is never run. The command does not check the template for threats: use `gguf-radar scan` for that.
+  - A file that exists is not replaced. If one of the output files exists, nothing is written. Use `--force` to replace files.
+  - Besides the main template and `tool_use`, at most 16 extra templates are saved, because a crafted file can hold thousands. Use `--all` to save every template.
+  - From Python: `gguf_radar.extract_template.extract()`.
+  - Thanks to @vegax87 for the command (#55).
+- Option `--skip-weights` for `gguf-radar scan`: a fast check of large local GGUF files that does not read the weights.
+  - The header, the chat templates, the tokenizer metadata, the padding and the bytes after the last tensor are still checked.
+  - A file in which nothing is found is then `INCOMPLETE`, never `CLEAN`.
+  - From Python: `scan_local_gguf(path, inspect_dead_blocks=False)` and `scan_targets(targets, inspect_dead_blocks=False)`.
+  - Thanks to @JoshZad for the option (#57).
+- Option `--accept-incomplete` for `gguf-radar scan`: the exit code is `0`, not `3`, when the worst verdict is `INCOMPLETE`.
+- The JSON report has the new field `not_checked` for every file. It lists the parts that the scan did not check completely, each with a `part`, a `status` and a `reason`. A target has the new field `note`.
+
 ## [0.1.9] - 2026-12-04
 
 ### Security
@@ -177,7 +215,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/Root0ne/gguf-radar/compare/v0.1.6...v0.1.7

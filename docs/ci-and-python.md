@@ -2,12 +2,12 @@
 
 ## Blocking a model in CI
 
-`gguf-radar scan` exits with code `2` when it flags a target, so a CI job fails as soon as a suspicious or malicious model appears. This GitHub Actions step scans a folder of models and keeps the report:
+`gguf-radar scan` exits with code `2` when it flags a target, so a CI job fails as soon as a suspicious or malicious model appears. It exits with code `3` when nothing was found but a part was not checked, and with code `0` only when every target is `CLEAN`. This GitHub Actions step scans a folder of models and keeps the report:
 
 ```yaml
 - name: Scan models with GGUF Radar
   run: |
-    pip install gguf-radar==0.1.9
+    pip install gguf-radar==0.2.0
     gguf-radar scan ./models/ --json gguf-radar-report.json
 
 - name: Keep the report
@@ -20,7 +20,7 @@
 
 Pin a version, as in the example, so that a new version cannot change your results without notice.
 
-To check models that you download from Hugging Face, list them in a text file and pass it with `--list`. Store your Hugging Face token as a secret and expose it as `HF_TOKEN` if any of the models are private or gated.
+To check models that you download from Hugging Face, list them in a text file and pass it with `--list`. A scan of a Hugging Face model does not download the weights, so its best result is `INCOMPLETE` with exit code `3`. Add `--accept-incomplete` to let the job pass with such results. Store your Hugging Face token as a secret and expose it as `HF_TOKEN` if any of the models are private or gated.
 
 ## Using GGUF Radar from Python
 
@@ -32,6 +32,8 @@ from gguf_radar.hf_scanner import scan_local_gguf
 
 result = scan_local_gguf("model.gguf")
 print(result.verdict)
+for entry in result.not_checked:
+    print(entry["part"], entry["status"], entry["reason"])
 
 for finding in result.template_findings:
     print(finding.severity, finding.category, finding.description)

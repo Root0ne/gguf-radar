@@ -56,18 +56,29 @@ Compare the chat template of a GGUF file with the template of the original model
 gguf-radar compare-template ./model.gguf --base Qwen/Qwen2.5-0.5B-Instruct
 ```
 
+Save the chat template of a GGUF file as text, to read it or to compare it with another one:
+
+```bash
+gguf-radar extract-template ./model.gguf template.txt
+```
+
+The template is saved with the same bytes that the file stores, and it is never run. Without an output name, it goes to `<model>.chat_template.txt` in the current folder. Extra templates, such as the one for tool calling, go to their own files next to it. A file that exists is not replaced unless you pass `--force`. Use `--print` to show the template on screen. This command does not check the template: use `scan` for that.
+
 ## Results
 
-Every scan ends with one of four verdicts.
+Every scan ends with one of these verdicts.
 
 | Verdict | What it means |
 | --- | --- |
-| `CLEAN` | Nothing suspicious was found. |
+| `CLEAN` | Every check ran on the whole file and found nothing. |
+| `INCOMPLETE` | Nothing was found, but a part was not checked. The output says which part. |
 | `SUSPICIOUS` | Something unusual was found. A person should look at it. |
 | `MALICIOUS` | The file shows a pattern used in real attacks. Do not use it. |
 | `ERROR` | The file or the repository could not be read. |
 
-The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`, and `1` for `ERROR`, so it can stop a CI pipeline.
+`CLEAN` means that every check ran on the whole file. A scan of a Hugging Face model does not download the weights, so it ends with `INCOMPLETE` when nothing is found. Download the file and scan it on your disk to check it completely.
+
+The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`, `1` for `ERROR` and `3` for `INCOMPLETE`, so it can stop a CI pipeline. With `--accept-incomplete`, `INCOMPLETE` gives code `0`.
 
 ## Documentation
 

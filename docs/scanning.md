@@ -41,9 +41,11 @@ gguf-radar scan https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/tree/9217
 
 GGUF Radar does not download the whole model. It reads only the beginning of each GGUF file, where the metadata and the chat template are stored, and the end of the file, where hidden data is usually appended. A scan of a model that is many gigabytes in size downloads only a few megabytes.
 
+The weights are not downloaded, so they are not checked. For this reason a GGUF file on Hugging Face in which nothing is found gets the verdict `INCOMPLETE` and not `CLEAN`, and the command exits with code `3`. Add `--accept-incomplete` to get exit code `0` for such results. To check a model completely, download the file and scan it on your disk. [When a scan is incomplete](results.md#when-a-scan-is-incomplete) lists the cases.
+
 GGUF Radar checks every GGUF file in a repository, whatever the file is called. A later part of a split model is a GGUF file with its own header and its own end, so it is checked too.
 
-Use `--max-files` to limit the number of files that are checked in one repository. When the limit leaves files out, the output lists how many and which files were not checked, and the JSON report lists them in `files_not_scanned`. The repository is then reported as `ERROR`, with exit code 1, and never as `CLEAN`, because it was not checked completely. A finding in the files that were checked still gives `SUSPICIOUS` or `MALICIOUS`.
+Use `--max-files` to limit the number of files that are checked in one repository. When the limit leaves files out, the output lists how many and which files were not checked, and the JSON report lists them in `files_not_scanned`. The repository is then reported as `INCOMPLETE`, with exit code 3, and never as `CLEAN`, because it was not checked completely. A finding in the files that were checked still gives `SUSPICIOUS` or `MALICIOUS`.
 
 ## Many targets at once
 
@@ -63,6 +65,20 @@ gguf-radar scan --list targets.txt
 ```
 
 GGUF Radar scans several targets at the same time. The default is four at once, and `--workers` changes it.
+
+## A fast check without the weights
+
+A full scan reads the whole file, because it looks for data hidden inside the weights. For a file of many gigabytes this takes time. Use `--skip-weights` when you want a fast check, for example before you load a model or in a CI job:
+
+```bash
+gguf-radar scan --skip-weights model.gguf
+```
+
+GGUF Radar then still checks the header, the chat templates, the tokenizer metadata, the padding between tensors and the bytes after the last tensor. It does not read the weights, so it cannot find data that is hidden in them.
+
+For this reason a file in which nothing is found is not reported as `CLEAN`. It gets the verdict `INCOMPLETE`, the output says that the weights were not checked, and the exit code is `3`. Add `--accept-incomplete` if your script should get exit code `0` for it. A finding in the parts that were checked still gives `SUSPICIOUS` or `MALICIOUS`.
+
+The option has no effect on Hugging Face targets and on chat template files.
 
 ## Hugging Face tokens
 
@@ -93,6 +109,8 @@ Use `--json -` to print only the JSON to the terminal. [Understanding the result
 
 | Option | What it does |
 | --- | --- |
+| `--skip-weights` | Does not read the weights of local GGUF files. See [A fast check without the weights](#a-fast-check-without-the-weights). |
+| `--accept-incomplete` | Exits with code `0`, not `3`, when the worst verdict is `INCOMPLETE`. See [When a scan is incomplete](results.md#when-a-scan-is-incomplete). |
 | `--timeout` | Sets how many seconds to wait for each request to Hugging Face. The default is 30. |
 | `--no-color` | Turns off colored output. |
 
