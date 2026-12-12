@@ -37,7 +37,7 @@ from .unused_tokens import tokenizer_anomalies
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.1.9"
+USER_AGENT = "gguf-radar/0.2.0"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
@@ -74,7 +74,7 @@ class ParsedHFTarget:
 class FileScanResult:
     target: str
     source_type: str  # "local" | "hf_gguf" | "hf_tokenizer_config"
-    verdict: str = "CLEAN"  # "CLEAN" | "WEIGHTS_NOT_CHECKED" | "SUSPICIOUS" | "MALICIOUS" | "ERROR"
+    verdict: str = "CLEAN"  # "CLEAN" | "INCOMPLETE" | "SUSPICIOUS" | "MALICIOUS" | "ERROR"
     file_size: int | None = None
     bytes_inspected: int = 0
     gguf_version: int | None = None
@@ -85,8 +85,10 @@ class FileScanResult:
     overlay_magic: list[str] = field(default_factory=list)
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
-    # True when the scan read the tensor data and checked its zero-scale blocks.
-    weights_checked: bool = False
+    # The parts of the file that the scan did not check completely. Each entry has the keys `part`
+    # ("padding", "end_of_file" or "weights"), `status` ("not_checked" or "partly_checked") and `reason`.
+    # The list is empty when every part was checked. A file with an entry here is never CLEAN.
+    not_checked: list[dict[str, str]] = field(default_factory=list)
     zero_scale_data_blocks: int = 0
     # Zero-scale blocks with data in IQ tensors that have too few ordinary blocks to compare them with.
     zero_scale_uncompared_blocks: int = 0
@@ -114,6 +116,8 @@ class RemoteTargetResult:
     files: list[FileScanResult] = field(default_factory=list)
     files_not_scanned: list[str] = field(default_factory=list)  # GGUF files that a limit left out
     error: str | None = None
+    # Why the verdict is INCOMPLETE, when the reason is not in the results of the files.
+    note: str | None = None
 
 
 def resolve_hf_token(explicit_token: str | None = None) -> str | None:
@@ -338,7 +342,10 @@ def audit_templates(
 
 
 def compute_verdict(res: FileScanResult) -> str:
-    """Assigns CLEAN, SUSPICIOUS, MALICIOUS, or ERROR based on concrete findings."""
+    """Assigns CLEAN, INCOMPLETE, SUSPICIOUS, MALICIOUS, or ERROR.
+
+    A finding gives SUSPICIOUS or MALICIOUS. Without a finding, the verdict is CLEAN only when
+    `res.not_checked` is empty, and INCOMPLETE otherwise."""
     if res.error:
         return "ERROR"
 
@@ -367,21 +374,62 @@ def compute_verdict(res: FileScanResult) -> str:
     ):
         return "SUSPICIOUS"
 
-    return "CLEAN"
+    return INCOMPLETE if res.not_checked else "CLEAN"
 
 
-# The verdict of a file in which no check found anything, when the caller asked not to read the weights.
-# Such a file is never reported as CLEAN, because its weights were not checked.
-WEIGHTS_NOT_CHECKED = "WEIGHTS_NOT_CHECKED"
+# The verdict when no check found anything, but a part of the file or of the target was not checked.
+# CLEAN means that every check ran on the whole file and found nothing.
+INCOMPLETE = "INCOMPLETE"
+
+
+def _not_checked(res: FileScanResult, part: str, status: str, reason: str) -> None:
+    res.not_checked.append({"part": part, "status": status, "reason": reason})
 
 
 def _combine_verdicts(verdicts: list[str]) -> str:
-    order = {"CLEAN": 0, WEIGHTS_NOT_CHECKED: 1, "ERROR": 2, "SUSPICIOUS": 3, "MALICIOUS": 4}
+    order = {"CLEAN": 0, INCOMPLETE: 1, "ERROR": 2, "SUSPICIOUS": 3, "MALICIOUS": 4}
     if not verdicts:
         return "CLEAN"
     if all(v == "ERROR" for v in verdicts):
         return "ERROR"
     return max(verdicts, key=lambda v: order.get(v, 0))
+
+
+def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) -> None:
+    """Lists in `res.not_checked` the parts of a local file that the scan did not check completely."""
+    if rep.padding_bytes_not_read is None:
+        _not_checked(res, "padding", "not_checked", "the tensor table could not be read completely")
+    elif rep.padding_bytes_not_read > 0:
+        _not_checked(
+            res,
+            "padding",
+            "partly_checked",
+            f"{rep.padding_bytes_not_read:,} padding bytes were not read, because a gap is longer than the limit",
+        )
+    if rep.eof_bytes_not_read is None:
+        _not_checked(res, "end_of_file", "not_checked", "the tensor table could not be read completely")
+    elif rep.eof_bytes_not_read > 0:
+        _not_checked(
+            res,
+            "end_of_file",
+            "partly_checked",
+            f"{rep.eof_bytes_not_read:,} bytes after the last tensor were not read; "
+            "only the first 4 MiB and the last 64 KiB of them are read",
+        )
+    dead = rep.dead_block_report
+    if rep.n_tensors == 0:
+        pass
+    elif not inspect_dead_blocks:
+        _not_checked(res, "weights", "not_checked", "the scan was asked not to read the weights")
+    elif dead is None:
+        _not_checked(res, "weights", "not_checked", "the tensor table could not be read completely")
+    elif dead.tensors_not_scanned > 0:
+        _not_checked(
+            res,
+            "weights",
+            "partly_checked",
+            f"{dead.tensors_not_scanned:,} tensor(s) were not read, because the number of tensors was limited",
+        )
 
 
 def scan_local_gguf(
@@ -401,7 +449,6 @@ def scan_local_gguf(
             max_dead_block_tensors=max_dead_block_tensors,
         )
         res.file_size = rep.file_size
-        res.weights_checked = bool(inspect_dead_blocks and rep.dead_block_report is not None)
         res.gguf_version = rep.version
         res.alignment = rep.alignment
         res.expected_eof = rep.expected_eof_offset
@@ -428,6 +475,8 @@ def scan_local_gguf(
                 rep.data_section_offset + res.overlay_bytes,
             )
 
+        _local_coverage(res, rep, inspect_dead_blocks)
+
         if rep.dead_block_report is not None:
             res.zero_scale_data_blocks = rep.dead_block_report.zero_scale_data_blocks
             res.zero_scale_uncompared_blocks = rep.dead_block_report.uncompared_zero_scale_blocks
@@ -441,8 +490,6 @@ def scan_local_gguf(
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
-    if not inspect_dead_blocks and res.verdict == "CLEAN":
-        res.verdict = WEIGHTS_NOT_CHECKED
     return res
 
 
@@ -581,6 +628,17 @@ def scan_remote_gguf_file(
         # Audit every embedded tokenizer.chat_template, named ones included
         audit_templates(res, gguf_template_texts(kv))
 
+        # A Hugging Face scan fetches the header and the ends of the file, never the tensor data.
+        if rep.n_tensors > 0:
+            _not_checked(res, "weights", "not_checked", "a Hugging Face scan does not download the weights")
+        if rep.n_tensors > 1 or gap_len > 1024 * 1024:
+            _not_checked(
+                res,
+                "padding",
+                "partly_checked",
+                "a Hugging Face scan reads only the padding before the first tensor, up to 1 MiB",
+            )
+
         # Inspect trailing bytes STRICTLY past `expected_eof_offset` (head + tail!)
         if total_sz is not None and rep.expected_eof_offset > 0 and total_sz > rep.expected_eof_offset:
             extra_len = total_sz - rep.expected_eof_offset
@@ -597,6 +655,14 @@ def scan_remote_gguf_file(
                 )
                 res.bytes_inspected += len(tail_chunk)
                 overlay_sample += tail_chunk
+                if tail_start > head_end + 1:
+                    _not_checked(
+                        res,
+                        "end_of_file",
+                        "partly_checked",
+                        f"{tail_start - head_end - 1:,} bytes after the last tensor were not read; "
+                        "only the first and the last 64 KiB of them are read",
+                    )
 
             sf_eof = inspect_slack_bytes("remote_eof_overlay", rep.expected_eof_offset, overlay_sample)
             if sf_eof.nonzero_bytes > 0 or extra_len >= max(rep.alignment, 4096):
@@ -1002,13 +1068,13 @@ def scan_hf_target(
             )
 
     out.verdict = _combine_verdicts([f.verdict for f in out.files])
-    if out.files_not_scanned and out.verdict == "CLEAN":
-        # The target was not read completely, so it is reported like a target that could not be read.
-        out.verdict = "ERROR"
-        out.error = (
+    if out.files_not_scanned:
+        out.note = (
             f"{len(out.files_not_scanned)} GGUF file(s) were not scanned because of --max-files, "
             "so the repository was not checked completely"
         )
+        if out.verdict == "CLEAN":
+            out.verdict = INCOMPLETE
     return out
 
 

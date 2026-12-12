@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Scans a fixed list of clean public models and fails if any of them is not CLEAN.
+"""Scans a fixed list of clean public models and fails if any of them has a finding.
 
 Two lists are used. The remote list holds Hugging Face repositories, each pinned to a commit. They are
 scanned without a download, so only the start and the end of each GGUF file is read. The file list holds
 single GGUF files. They are downloaded completely, checked against a SHA-256 hash and scanned as local
 files, which runs the zero-scale block check on every tensor.
 
-The exit code is 0 if every target is CLEAN, 1 if one is not CLEAN or cannot be read.
+The exit code is 0 if no target has a finding, 1 if one has a finding or cannot be read. A downloaded file
+must be CLEAN. A repository that is scanned without a download is INCOMPLETE, because its weights are not read.
 """
 
 from __future__ import annotations
@@ -130,7 +131,7 @@ def _report_failure(files: list[FileScanResult], note: str | None) -> None:
     if note:
         print(f"      Note: {note}")
     for f in files:
-        if f.verdict != "CLEAN" or f.error:
+        if f.verdict not in ("CLEAN", "INCOMPLETE") or f.error:
             _print_file_result(f, color=False)
 
 
@@ -157,7 +158,8 @@ def check_remote(targets: list[str], workers: int, timeout: int) -> tuple[list[s
     for t in targets:
         r = done[t]
         files = [f for f in r.files if f.source_type == "hf_gguf"]
-        failed = r.verdict != "CLEAN" or not files
+        # A scan without a download does not read the weights, so its result without a finding is INCOMPLETE.
+        failed = r.verdict not in ("CLEAN", "INCOMPLETE") or not files
         print(f"[{'FAIL' if failed else 'OK'}] {r.verdict:<10} remote {t} ({len(files)} GGUF file(s))")
         if failed:
             _report_failure(r.files, r.error or ("no GGUF file was scanned" if not files else None))

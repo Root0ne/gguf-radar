@@ -411,6 +411,8 @@ class DeadBlockStegoReport:
     # Recognisable content found in zero-scale bytes, such as a file signature or readable text.
     content_evidence: list[str] = field(default_factory=list)
     suspicious_tensors: list[dict[str, Any]] = field(default_factory=list)
+    # Tensors of the inspected types that were not read, because `max_tensors` limited the number.
+    tensors_not_scanned: int = 0
 
 
 @dataclass
@@ -434,6 +436,12 @@ class GGUFForensicReport:
     dead_block_report: DeadBlockStegoReport | None = None
     tensor_dir_complete: bool = True
     is_partial_buffer: bool = False
+    # Padding bytes that the padding check did not read: the part of the gap before the first tensor past
+    # 16 MiB, and gaps between tensors that are longer than 4 MiB. None when the check did not run.
+    padding_bytes_not_read: int | None = None
+    # Bytes after the last tensor that the check of the end of the file did not read. It reads the first
+    # 4 MiB and the last 64 KiB of them. None when the check did not run.
+    eof_bytes_not_read: int | None = None
     # The full values of the keys in TOKENIZER_ARRAY_KEYS, last value wins. Filled only when the parser
     # keeps large arrays in full, so that a scan does not hold them in memory.
     tokenizer_arrays: dict[str, list[Any]] = field(default_factory=dict)
@@ -740,14 +748,18 @@ def parse_gguf_stream(
         )
 
     slack_findings: list[SlackFinding] = []
+    padding_not_read: int | None = None
+    eof_not_read: int | None = None
     if inspect_slack and tensor_dir_complete:
         # 1. Header-to-data alignment slack
         gap_len = data_section_offset - tensor_dir_end_offset
+        header_gap_not_read = max(0, gap_len)
         if gap_len > 0:
             try:
                 reader.seek(tensor_dir_end_offset)
                 read_len = min(gap_len, 16 * 1024 * 1024)
                 gap_bytes = reader.read_exact(read_len)
+                header_gap_not_read = gap_len - read_len
                 sf = inspect_slack_bytes("header_alignment_slack", tensor_dir_end_offset, gap_bytes)
                 if sf.nonzero_bytes > 0:
                     slack_findings.append(sf)
@@ -762,10 +774,14 @@ def parse_gguf_stream(
         if not is_partial_buffer and total_file_size is not None:
             sorted_tensors = sorted(tensors, key=lambda t: t.abs_offset)
             inter_nonzero_total = 0
+            padding_not_read = header_gap_not_read
+            eof_not_read = 0
             for i in range(len(sorted_tensors) - 1):
                 cur_end = sorted_tensors[i].abs_offset + sorted_tensors[i].byte_size
                 nxt_start = sorted_tensors[i + 1].abs_offset
                 igap = nxt_start - cur_end
+                if igap > 0 and not (igap <= 4 * 1024 * 1024 and sorted_tensors[i].byte_size > 0):
+                    padding_not_read += igap
                 if 0 < igap <= 4 * 1024 * 1024 and sorted_tensors[i].byte_size > 0:
                     reader.seek(cur_end)
                     ibytes = reader.read_exact(igap)
@@ -794,6 +810,7 @@ def parse_gguf_stream(
                     tail_len = min(65536, eof_extra - head_len)
                     reader.seek(total_file_size - tail_len)
                     sample_extra += reader.read_exact(tail_len)
+                    eof_not_read = eof_extra - head_len - tail_len
                 sf_eof = inspect_slack_bytes("eof_overlay", expected_eof, sample_extra)
                 sf_eof.byte_length = eof_extra
                 if sf_eof.nonzero_bytes > 0 or eof_extra >= max(alignment, 4096):
@@ -844,6 +861,8 @@ def parse_gguf_stream(
         dead_block_report=dead_report,
         tensor_dir_complete=tensor_dir_complete,
         is_partial_buffer=is_partial_buffer,
+        padding_bytes_not_read=padding_not_read,
+        eof_bytes_not_read=eof_not_read,
         tokenizer_arrays=tokenizer_arrays,
         unused_tokens=unused_tokens,
     )
@@ -2427,6 +2446,7 @@ def scan_dead_blocks(
     iq_pending: dict[int, deque[_IqVerdicts]] = {}
     candidates = [t for t in tensors if t.ggml_type in ZERO_SCALE_LAYOUTS]
     if max_tensors is not None:
+        rep.tensors_not_scanned = max(0, len(candidates) - max_tensors)
         candidates = candidates[:max_tensors]
     for te in candidates:
         if te.byte_size == 0:

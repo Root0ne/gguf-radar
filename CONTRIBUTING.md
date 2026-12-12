@@ -42,7 +42,7 @@ The download is about 3.7 GB. A file that is already in the cache directory with
 
 The `Clean models` workflow runs the script every week, on request and in pull requests that change `src/` or these files. It is a separate workflow, so a network problem on Hugging Face does not block an ordinary pull request. If a model on the list is reported as not `CLEAN`, treat it as a possible false positive. Open an issue with the output instead of removing the model from the list.
 
-To add a model, scan it first, use the hash of the commit that you scanned and add it only if the result is `CLEAN`. Use only public repositories that need no token.
+To add a model, scan it first, use the hash of the commit that you scanned and add it only if the result is `CLEAN` for a downloaded file, or `INCOMPLETE` without any finding for a repository that is scanned without a download. Use only public repositories that need no token.
 
 ## Branches
 
