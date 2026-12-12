@@ -70,13 +70,15 @@ Every scan ends with one of these verdicts.
 
 | Verdict | What it means |
 | --- | --- |
-| `CLEAN` | Nothing suspicious was found. |
-| `WEIGHTS_NOT_CHECKED` | Nothing was found, but the weights were not read. Only with `--skip-weights`. |
+| `CLEAN` | Every check ran on the whole file and found nothing. |
+| `INCOMPLETE` | Nothing was found, but a part was not checked. The output says which part. |
 | `SUSPICIOUS` | Something unusual was found. A person should look at it. |
 | `MALICIOUS` | The file shows a pattern used in real attacks. Do not use it. |
 | `ERROR` | The file or the repository could not be read. |
 
-The command exits with code `0` for `CLEAN` and `WEIGHTS_NOT_CHECKED`, `2` for `SUSPICIOUS` or `MALICIOUS`, and `1` for `ERROR`, so it can stop a CI pipeline.
+`CLEAN` means that every check ran on the whole file. A scan of a Hugging Face model does not download the weights, so it ends with `INCOMPLETE` when nothing is found. Download the file and scan it on your disk to check it completely.
+
+The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`, `1` for `ERROR` and `3` for `INCOMPLETE`, so it can stop a CI pipeline. With `--accept-incomplete`, `INCOMPLETE` gives code `0`.
 
 ## Documentation
 

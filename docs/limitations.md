@@ -24,7 +24,7 @@ The description of a note says that the test reaches the content through a deriv
 
 **GGUF Radar does not check what the model has learned.** A model can be trained to give harmful answers without any change to its file structure or its template. Finding that kind of change needs different tools.
 
-**Zero-scale blocks are checked only in files on your disk.** The check needs the whole file, so it does not run on Hugging Face scans. It also does not run when you scan a file with `--skip-weights`; such a file is then never reported as `CLEAN`. It reads every tensor of every block format of llama.cpp.
+**Zero-scale blocks are checked only in files on your disk.** The check needs the whole file, so it does not run on Hugging Face scans, and it does not run when you scan a file with `--skip-weights`. In both cases a file in which nothing is found is reported as `INCOMPLETE` and never as `CLEAN`. It reads every tensor of every block format of llama.cpp.
 
 **Some formats allow more than one encoding of the same weights.** `TQ1_0` packs its values in base 3, and several byte values decode to the same weights. GGUF Radar does not check which of them a block uses, and `sanitize` keeps them. It also does not check fields that the format derives from other fields and that no dequantizer reads, such as the sum `s` of `Q8_1`. The sums of `Q8_K` are the exception, because they follow from the values in the same block. In `NVFP4`, `sanitize` clears the top bit of each scale byte where the dequantizer of llama.cpp on the CPU does not read it. GGUF Radar states that the weights stay the same for that dequantizer only, and another code path of llama.cpp may read this bit differently.
 

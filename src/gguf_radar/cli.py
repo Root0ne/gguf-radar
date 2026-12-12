@@ -24,8 +24,8 @@ from .cdr import sanitize_gguf_file
 from .compare_template import CompareResult, GroupResult, compare_target, make_hub_client
 from .extract_template import default_output_path, extract, write_templates
 from .hf_scanner import (
+    INCOMPLETE,
     MAX_NAMED_TEMPLATES,
-    WEIGHTS_NOT_CHECKED,
     FileScanResult,
     RemoteTargetResult,
     load_target_list,
@@ -69,10 +69,10 @@ def _supports_color() -> bool:
 
 def _badge(verdict: str, color: bool) -> str:
     if not color:
-        return f"[{verdict.replace('_', ' ')}]"
+        return f"[{verdict}]"
     palette = {
         "CLEAN": "\033[32m[CLEAN]\033[0m",
-        WEIGHTS_NOT_CHECKED: "\033[33m[WEIGHTS NOT CHECKED]\033[0m",
+        INCOMPLETE: "\033[36m[INCOMPLETE]\033[0m",
         "SUSPICIOUS": "\033[33m[SUSPICIOUS]\033[0m",
         "MALICIOUS": "\033[1;31m[MALICIOUS]\033[0m",
         "ERROR": "\033[35m[ERROR]\033[0m",
@@ -157,9 +157,14 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             print(f"      Anomaly: {_esc(anom)}")
 
 
-def _print_weights_warning(f: FileScanResult, *, skip_weights: bool) -> None:
-    if skip_weights and f.source_type == "local" and f.gguf_version is not None and not f.weights_checked:
-        print("      Warning: the weights were not checked (--skip-weights). Hidden data in the weights is not found.")
+_PART_NAMES = {"weights": "the weights", "padding": "the padding", "end_of_file": "the bytes after the last tensor"}
+
+
+def _print_not_checked(f: FileScanResult) -> None:
+    for entry in f.not_checked:
+        label = "Not checked" if entry.get("status") == "not_checked" else "Partly checked"
+        part = _PART_NAMES.get(entry.get("part", ""), entry.get("part", ""))
+        print(f"      {label}: {_esc(part)} ({_esc(entry.get('reason', ''))})")
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -210,29 +215,28 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 print(f"  Note: {_esc(r.error)}")
             for f in r.files:
                 _print_file_result(f, color)
-                _print_weights_warning(f, skip_weights=args.skip_weights)
+                _print_not_checked(f)
             if r.files_not_scanned:
                 print(f"  Not scanned: {len(r.files_not_scanned)} GGUF file(s), left out by --max-files:")
                 for name in r.files_not_scanned:
                     print(f"    {_esc(name)}")
-                if r.files:
-                    print(f"  Note: {_esc(r.error)}")
+            if r.note:
+                print(f"  Note: {_esc(r.note)}")
             print()
 
-        counts = {"MALICIOUS": 0, "SUSPICIOUS": 0, "CLEAN": 0, WEIGHTS_NOT_CHECKED: 0, "ERROR": 0}
+        counts = {"MALICIOUS": 0, "SUSPICIOUS": 0, "CLEAN": 0, INCOMPLETE: 0, "ERROR": 0}
         for r in results:
             counts[r.verdict] = counts.get(r.verdict, 0) + 1
         auth_label = "authenticated" if token else "unauthenticated (public API)"
         print(
             f"Summary ({auth_label}): {len(results)} target(s) | "
             f"MALICIOUS={counts['MALICIOUS']} SUSPICIOUS={counts['SUSPICIOUS']} "
-            f"CLEAN={counts['CLEAN']} ERROR={counts['ERROR']}"
-            + (f" WEIGHTS_NOT_CHECKED={counts[WEIGHTS_NOT_CHECKED]}" if counts[WEIGHTS_NOT_CHECKED] else "")
+            f"CLEAN={counts['CLEAN']} INCOMPLETE={counts[INCOMPLETE]} ERROR={counts['ERROR']}"
         )
-        if counts[WEIGHTS_NOT_CHECKED]:
+        if counts[INCOMPLETE]:
             print(
-                f"Warning: {counts[WEIGHTS_NOT_CHECKED]} target(s) have the verdict WEIGHTS NOT CHECKED. "
-                "Nothing was found in them, but their weights were not read (--skip-weights)."
+                f"Warning: {counts[INCOMPLETE]} target(s) are INCOMPLETE. Nothing was found in them, "
+                "but not every part was checked, so they are not reported as CLEAN."
             )
         if args.json:
             print(f"JSON report written to: {_esc(args.json)}")
@@ -241,6 +245,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         return 2
     if any(r.verdict == "ERROR" for r in results):
         return 1
+    if any(r.verdict == INCOMPLETE for r in results) and not args.accept_incomplete:
+        return 3
     return 0
 
 
@@ -520,7 +526,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Do not read the weights of local GGUF files, for a fast check of large files. "
             "The header, chat templates, padding and bytes after the last tensor are still checked. "
-            "A file in which nothing is found is then reported as WEIGHTS NOT CHECKED, never as CLEAN."
+            "A file in which nothing is found is then reported as INCOMPLETE, never as CLEAN."
+        ),
+    )
+    p_scan.add_argument(
+        "--accept-incomplete",
+        action="store_true",
+        help=(
+            "Exit with code 0, not 3, when the worst verdict is INCOMPLETE. A target is INCOMPLETE when nothing "
+            "was found but a part was not checked, for example the weights in a Hugging Face scan."
         ),
     )
     p_scan.add_argument(

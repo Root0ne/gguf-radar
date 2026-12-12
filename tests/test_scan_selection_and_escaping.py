@@ -46,15 +46,21 @@ def test_a_limit_never_leaves_files_out_silently(fake_repo, capsys: pytest.Captu
     res = scan_hf_target("owner/repo", max_files_per_repo=2)
     assert scanned == names[:2]
     assert res.files_not_scanned == [f"owner/repo/{n}" for n in names[2:]]
-    assert res.verdict == "ERROR" and "not scanned" in (res.error or "")
+    # Nothing was found, but the repository was not checked completely: INCOMPLETE, not CLEAN and not ERROR.
+    assert res.verdict == "INCOMPLETE" and res.error is None and "not scanned" in (res.note or "")
 
-    assert cli.main(["scan", "owner/repo", "--max-files", "2", "--no-color"]) == 1
+    assert cli.main(["scan", "owner/repo", "--max-files", "2", "--no-color"]) == 3
     out = capsys.readouterr().out
     assert "Not scanned: 2 GGUF file(s)" in out and "m-00004-of-00004.gguf" in out
-    assert "[ERROR] owner/repo" in out
+    assert "[INCOMPLETE] owner/repo" in out
+    assert "Note: 2 GGUF file(s) were not scanned because of --max-files" in out
 
-    assert cli.main(["scan", "owner/repo", "--max-files", "2", "--json", "-"]) == 1
+    assert cli.main(["scan", "owner/repo", "--max-files", "2", "--accept-incomplete", "--no-color"]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["scan", "owner/repo", "--max-files", "2", "--json", "-"]) == 3
     payload = json.loads(capsys.readouterr().out)
+    assert payload["results"][0]["verdict"] == "INCOMPLETE"
     assert payload["results"][0]["files_not_scanned"] == [f"owner/repo/{n}" for n in names[2:]]
 
     assert cli.main(["scan", "owner/repo", "--no-color"]) == 0

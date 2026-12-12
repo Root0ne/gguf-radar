@@ -6,11 +6,11 @@ GGUF Radar gives every file a verdict. When a target contains several files, suc
 
 | Verdict | When GGUF Radar gives it |
 | --- | --- |
-| `CLEAN` | No check found anything. |
-| `WEIGHTS_NOT_CHECKED` | No check found anything, but the scan ran with `--skip-weights`, so the weights of the file were not read. The output shows it as `WEIGHTS NOT CHECKED`. See [A fast check without the weights](scanning.md#a-fast-check-without-the-weights). |
+| `CLEAN` | Every check ran on the whole file, and no check found anything. |
+| `INCOMPLETE` | No check found anything, but a part of the file or of the target was not checked. The output names the part and the reason. See [When a scan is incomplete](#when-a-scan-is-incomplete). |
 | `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero or zero-scale blocks whose bytes do not look like quantizer output. |
 | `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or a file signature or readable text inside zero-scale blocks. |
-| `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. A Hugging Face repository is also `ERROR` when `--max-files` left GGUF files out and nothing else was found, because it was not checked completely. |
+| `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. |
 
 ## Exit codes
 
@@ -18,9 +18,41 @@ The command finishes with an exit code that scripts and CI systems can read.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Every target is `CLEAN` or, with `--skip-weights`, `WEIGHTS_NOT_CHECKED`. |
+| `0` | Every target is `CLEAN`. |
 | `2` | At least one target is `SUSPICIOUS` or `MALICIOUS`. |
 | `1` | No target was flagged, but at least one target could not be read. |
+| `3` | No target was flagged and every target could be read, but at least one target is `INCOMPLETE`. With `--accept-incomplete` the code is `0`. |
+
+## When a scan is incomplete
+
+`CLEAN` has one meaning: every check ran on the whole file and found nothing. When nothing is found but a part was not checked, the verdict is `INCOMPLETE`. The verdict follows from what the scan read, not from the option that you used.
+
+The output names each part under the file, with the reason:
+
+```text
+[INCOMPLETE] Qwen/Qwen2.5-0.5B-Instruct-GGUF
+  [INCOMPLETE] Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-fp16.gguf
+      Info: GGUF v3, arch=qwen2, size=1.27 GB, fetched=6.29 MB, alignment=32B
+      Not checked: the weights (a Hugging Face scan does not download the weights)
+      Partly checked: the padding (a Hugging Face scan reads only the padding before the first tensor, up to 1 MiB)
+```
+
+The JSON report lists the same parts in `not_checked` for every file. Each entry has a `part` (`weights`, `padding` or `end_of_file`), a `status` (`not_checked` or `partly_checked`) and a `reason`.
+
+A scan is incomplete in these cases:
+
+| Case | What was not checked |
+| --- | --- |
+| A scan of a GGUF file on Hugging Face | The weights, and the padding between tensors. Only the beginning and the end of the file are fetched. |
+| A scan with `--skip-weights` | The weights. |
+| A repository scan in which `--max-files` left GGUF files out | The files that were left out. The output lists them. |
+| More than 4 MiB plus 64 KiB of zero bytes after the last tensor | The middle of these bytes. |
+| A gap between two tensors that is longer than 4 MiB | The bytes of this gap. |
+| A tensor of a type that GGUF Radar does not know | The size of such a tensor is not known, so its data and the bytes after the last tensor are not checked. |
+
+To check a Hugging Face model completely, download the file and scan it on your disk.
+
+In a script or a CI job, `INCOMPLETE` gives exit code `3`. If you accept such results, for example because you scan Hugging Face models only for their chat templates, add `--accept-incomplete`. The verdict and the warning stay in the output, and the exit code is `0`.
 
 ## Reading the output
 
@@ -31,6 +63,7 @@ Each file in the output starts with its verdict and its name. The lines below it
 - **Alignment slack** means the padding before the weights contains bytes that are not zero.
 - **Zero-scale blocks** means that the bytes stored under a zero scale look wrong. They contain a file signature, readable text or an excessive number of Windows program markers, they do not look like quantizer output, or a scale is stored as negative zero in a format where the quantizer never writes one.
 - **Note** reports zero-scale blocks that hold ordinary leftover bytes. This is normal and does not change the verdict. [How the checks work](how-it-works.md#zero-scale-blocks) explains why. A second note reports zero-scale blocks in `IQ` tensors that have too few ordinary blocks to compare them with. It does not change the verdict either.
+- **Not checked** and **Partly checked** name a part of the file that the scan did not check completely, with the reason. A file with such a line is never `CLEAN`.
 - **Chat template findings** lists what the template check found. Each finding names the key of the template that holds it, such as `tokenizer.chat_template.tool_use`. The heading gives the template with the highest risk, its risk score from 0 to 100 and its fingerprint.
 
 ## Chat template findings

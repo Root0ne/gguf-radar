@@ -11,7 +11,7 @@ pip install gguf-radar
 To install a specific release, add its version:
 
 ```bash
-pip install gguf-radar==0.1.9
+pip install gguf-radar==0.2.0
 ```
 
 To install from the repository instead, run `pip install git+https://github.com/Root0ne/gguf-radar`.
@@ -37,7 +37,7 @@ A clean file gives a short result. The first line gives the verdict of the targe
   [CLEAN] model.gguf
       Info: GGUF v3, arch=llama, size=1.44 KB, alignment=32B
 
-Summary (unauthenticated (public API)): 1 target(s) | MALICIOUS=0 SUSPICIOUS=0 CLEAN=1 ERROR=0
+Summary (unauthenticated (public API)): 1 target(s) | MALICIOUS=0 SUSPICIOUS=0 CLEAN=1 INCOMPLETE=0 ERROR=0
 ```
 
 A file with a problem lists what was found. In this example, a test file has data appended after its weights and a chat template that unpacks and runs it. The output below is shortened to the most important findings.
@@ -58,6 +58,8 @@ A file with a problem lists what was found. In this example, a test file has dat
 ## What to do next
 
 If a file is `MALICIOUS`, do not load it. Delete it, or keep it only for analysis. If you need the model, look for a copy from the original publisher and scan that copy too.
+
+If a file or a model is `INCOMPLETE`, nothing was found, but a part was not checked. This is the normal result for a model on Hugging Face, because its weights are not downloaded. [When a scan is incomplete](results.md#when-a-scan-is-incomplete) explains what to do.
 
 If a file is `SUSPICIOUS`, read the findings. Some of them, such as a web address inside a chat template, can be harmless. [Understanding the results](results.md) helps you decide.
 
