@@ -7,6 +7,7 @@ GGUF Radar gives every file a verdict. When a target contains several files, suc
 | Verdict | When GGUF Radar gives it |
 | --- | --- |
 | `CLEAN` | No check found anything. |
+| `WEIGHTS_NOT_CHECKED` | No check found anything, but the scan ran with `--skip-weights`, so the weights of the file were not read. The output shows it as `WEIGHTS NOT CHECKED`. See [A fast check without the weights](scanning.md#a-fast-check-without-the-weights). |
 | `SUSPICIOUS` | A check found something unusual that is not proof of an attack. Examples are a web address or a shell command inside the chat template, a small block of low-randomness data after the weights, a duplicate metadata key, a scale stored as negative zero or zero-scale blocks whose bytes do not look like quantizer output. |
 | `MALICIOUS` | A check found a pattern that real attacks use. Examples are a template that reads and starts a program, a template that gives hidden orders to a coding agent, data after the weights that has a file signature, looks very random or is larger than 64 KiB, hidden data in the padding, or a file signature or readable text inside zero-scale blocks. |
 | `ERROR` | The target could not be read. The path may be wrong, the file may not be a GGUF file, or Hugging Face may have refused the request. A Hugging Face repository is also `ERROR` when `--max-files` left GGUF files out and nothing else was found, because it was not checked completely. |
@@ -17,7 +18,7 @@ The command finishes with an exit code that scripts and CI systems can read.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Every target is `CLEAN`. |
+| `0` | Every target is `CLEAN` or, with `--skip-weights`, `WEIGHTS_NOT_CHECKED`. |
 | `2` | At least one target is `SUSPICIOUS` or `MALICIOUS`. |
 | `1` | No target was flagged, but at least one target could not be read. |
 
