@@ -66,16 +66,17 @@ The template is saved with the same bytes that the file stores, and it is never 
 
 ## Results
 
-Every scan ends with one of four verdicts.
+Every scan ends with one of these verdicts.
 
 | Verdict | What it means |
 | --- | --- |
 | `CLEAN` | Nothing suspicious was found. |
+| `WEIGHTS_NOT_CHECKED` | Nothing was found, but the weights were not read. Only with `--skip-weights`. |
 | `SUSPICIOUS` | Something unusual was found. A person should look at it. |
 | `MALICIOUS` | The file shows a pattern used in real attacks. Do not use it. |
 | `ERROR` | The file or the repository could not be read. |
 
-The command exits with code `0` for `CLEAN`, `2` for `SUSPICIOUS` or `MALICIOUS`, and `1` for `ERROR`, so it can stop a CI pipeline.
+The command exits with code `0` for `CLEAN` and `WEIGHTS_NOT_CHECKED`, `2` for `SUSPICIOUS` or `MALICIOUS`, and `1` for `ERROR`, so it can stop a CI pipeline.
 
 ## Documentation
 

@@ -74,7 +74,7 @@ class ParsedHFTarget:
 class FileScanResult:
     target: str
     source_type: str  # "local" | "hf_gguf" | "hf_tokenizer_config"
-    verdict: str = "CLEAN"  # "CLEAN" | "SUSPICIOUS" | "MALICIOUS" | "ERROR"
+    verdict: str = "CLEAN"  # "CLEAN" | "WEIGHTS_NOT_CHECKED" | "SUSPICIOUS" | "MALICIOUS" | "ERROR"
     file_size: int | None = None
     bytes_inspected: int = 0
     gguf_version: int | None = None
@@ -85,7 +85,8 @@ class FileScanResult:
     overlay_magic: list[str] = field(default_factory=list)
     overlay_entropy: float = 0.0
     slack_nonzero_bytes: int = 0
-    zero_scale_checked: bool = False
+    # True when the scan read the tensor data and checked its zero-scale blocks.
+    weights_checked: bool = False
     zero_scale_data_blocks: int = 0
     # Zero-scale blocks with data in IQ tensors that have too few ordinary blocks to compare them with.
     zero_scale_uncompared_blocks: int = 0
@@ -369,8 +370,13 @@ def compute_verdict(res: FileScanResult) -> str:
     return "CLEAN"
 
 
+# The verdict of a file in which no check found anything, when the caller asked not to read the weights.
+# Such a file is never reported as CLEAN, because its weights were not checked.
+WEIGHTS_NOT_CHECKED = "WEIGHTS_NOT_CHECKED"
+
+
 def _combine_verdicts(verdicts: list[str]) -> str:
-    order = {"CLEAN": 0, "ERROR": 1, "SUSPICIOUS": 2, "MALICIOUS": 3}
+    order = {"CLEAN": 0, WEIGHTS_NOT_CHECKED: 1, "ERROR": 2, "SUSPICIOUS": 3, "MALICIOUS": 4}
     if not verdicts:
         return "CLEAN"
     if all(v == "ERROR" for v in verdicts):
@@ -395,7 +401,7 @@ def scan_local_gguf(
             max_dead_block_tensors=max_dead_block_tensors,
         )
         res.file_size = rep.file_size
-        res.zero_scale_checked = bool(inspect_dead_blocks and rep.dead_block_report is not None)
+        res.weights_checked = bool(inspect_dead_blocks and rep.dead_block_report is not None)
         res.gguf_version = rep.version
         res.alignment = rep.alignment
         res.expected_eof = rep.expected_eof_offset
@@ -435,6 +441,8 @@ def scan_local_gguf(
     except Exception as exc:
         res.error = str(exc)
     res.verdict = compute_verdict(res)
+    if not inspect_dead_blocks and res.verdict == "CLEAN":
+        res.verdict = WEIGHTS_NOT_CHECKED
     return res
 
 

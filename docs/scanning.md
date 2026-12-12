@@ -64,6 +64,20 @@ gguf-radar scan --list targets.txt
 
 GGUF Radar scans several targets at the same time. The default is four at once, and `--workers` changes it.
 
+## A fast check without the weights
+
+A full scan reads the whole file, because it looks for data hidden inside the weights. For a file of many gigabytes this takes time. Use `--skip-weights` when you want a fast check, for example before you load a model or in a CI job:
+
+```bash
+gguf-radar scan --skip-weights model.gguf
+```
+
+GGUF Radar then still checks the header, the chat templates, the tokenizer metadata, the padding between tensors and the bytes after the last tensor. It does not read the weights, so it cannot find data that is hidden in them.
+
+For this reason a file in which nothing is found is not reported as `CLEAN`. It gets the verdict `WEIGHTS NOT CHECKED` (`WEIGHTS_NOT_CHECKED` in the JSON report), and the output prints a warning for the file and at the end. The exit code is `0`. A finding in the parts that were checked still gives `SUSPICIOUS` or `MALICIOUS`.
+
+The option has no effect on Hugging Face targets and on chat template files.
+
 ## Hugging Face tokens
 
 Public models need no token. You need a Hugging Face token for private or gated models, and it also helps when you scan many models, because Hugging Face allows more requests to signed-in users.
@@ -93,7 +107,7 @@ Use `--json -` to print only the JSON to the terminal. [Understanding the result
 
 | Option | What it does |
 | --- | --- |
-| `--skip-zero-scale` | Skips the zero-scale block check on local GGUF files, so multi-gigabyte weights are not read. The header, chat templates, padding, tokenizer consistency and bytes after the last tensor are still checked, and the output notes that zero-scale blocks were not checked (`zero_scale_checked: false` in JSON). |
+| `--skip-weights` | Does not read the weights of local GGUF files. See [A fast check without the weights](#a-fast-check-without-the-weights). |
 | `--timeout` | Sets how many seconds to wait for each request to Hugging Face. The default is 30. |
 | `--no-color` | Turns off colored output. |
 

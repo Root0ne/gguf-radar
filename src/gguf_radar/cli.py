@@ -25,6 +25,7 @@ from .compare_template import CompareResult, GroupResult, compare_target, make_h
 from .extract_template import default_output_path, extract, write_templates
 from .hf_scanner import (
     MAX_NAMED_TEMPLATES,
+    WEIGHTS_NOT_CHECKED,
     FileScanResult,
     RemoteTargetResult,
     load_target_list,
@@ -68,9 +69,10 @@ def _supports_color() -> bool:
 
 def _badge(verdict: str, color: bool) -> str:
     if not color:
-        return f"[{verdict}]"
+        return f"[{verdict.replace('_', ' ')}]"
     palette = {
         "CLEAN": "\033[32m[CLEAN]\033[0m",
+        WEIGHTS_NOT_CHECKED: "\033[33m[WEIGHTS NOT CHECKED]\033[0m",
         "SUSPICIOUS": "\033[33m[SUSPICIOUS]\033[0m",
         "MALICIOUS": "\033[1;31m[MALICIOUS]\033[0m",
         "ERROR": "\033[35m[ERROR]\033[0m",
@@ -155,9 +157,9 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             print(f"      Anomaly: {_esc(anom)}")
 
 
-def _print_skip_zero_scale_note(f: FileScanResult, *, skip_zero_scale: bool) -> None:
-    if skip_zero_scale and f.source_type == "local" and f.gguf_version is not None and not f.zero_scale_checked:
-        print("      Note: zero-scale blocks were not checked (--skip-zero-scale).")
+def _print_weights_warning(f: FileScanResult, *, skip_weights: bool) -> None:
+    if skip_weights and f.source_type == "local" and f.gguf_version is not None and not f.weights_checked:
+        print("      Warning: the weights were not checked (--skip-weights). Hidden data in the weights is not found.")
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -180,7 +182,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         workers=args.workers,
         max_files_per_repo=args.max_files,
         timeout=args.timeout,
-        inspect_dead_blocks=not args.skip_zero_scale,
+        inspect_dead_blocks=not args.skip_weights,
     )
 
     payload = {
@@ -208,7 +210,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 print(f"  Note: {_esc(r.error)}")
             for f in r.files:
                 _print_file_result(f, color)
-                _print_skip_zero_scale_note(f, skip_zero_scale=args.skip_zero_scale)
+                _print_weights_warning(f, skip_weights=args.skip_weights)
             if r.files_not_scanned:
                 print(f"  Not scanned: {len(r.files_not_scanned)} GGUF file(s), left out by --max-files:")
                 for name in r.files_not_scanned:
@@ -217,7 +219,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     print(f"  Note: {_esc(r.error)}")
             print()
 
-        counts = {"MALICIOUS": 0, "SUSPICIOUS": 0, "CLEAN": 0, "ERROR": 0}
+        counts = {"MALICIOUS": 0, "SUSPICIOUS": 0, "CLEAN": 0, WEIGHTS_NOT_CHECKED: 0, "ERROR": 0}
         for r in results:
             counts[r.verdict] = counts.get(r.verdict, 0) + 1
         auth_label = "authenticated" if token else "unauthenticated (public API)"
@@ -225,7 +227,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             f"Summary ({auth_label}): {len(results)} target(s) | "
             f"MALICIOUS={counts['MALICIOUS']} SUSPICIOUS={counts['SUSPICIOUS']} "
             f"CLEAN={counts['CLEAN']} ERROR={counts['ERROR']}"
+            + (f" WEIGHTS_NOT_CHECKED={counts[WEIGHTS_NOT_CHECKED]}" if counts[WEIGHTS_NOT_CHECKED] else "")
         )
+        if counts[WEIGHTS_NOT_CHECKED]:
+            print(
+                f"Warning: {counts[WEIGHTS_NOT_CHECKED]} target(s) have the verdict WEIGHTS NOT CHECKED. "
+                "Nothing was found in them, but their weights were not read (--skip-weights)."
+            )
         if args.json:
             print(f"JSON report written to: {_esc(args.json)}")
 
@@ -507,11 +515,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds to wait for each request to Hugging Face. The default is 30.",
     )
     p_scan.add_argument(
-        "--skip-zero-scale",
+        "--skip-weights",
         action="store_true",
         help=(
-            "Skip the zero-scale block check on local GGUF files. "
-            "Checks the header, chat templates, padding and bytes after the last tensor without reading the weights."
+            "Do not read the weights of local GGUF files, for a fast check of large files. "
+            "The header, chat templates, padding and bytes after the last tensor are still checked. "
+            "A file in which nothing is found is then reported as WEIGHTS NOT CHECKED, never as CLEAN."
         ),
     )
     p_scan.add_argument(

@@ -16,7 +16,13 @@ All notable changes to this project are listed here. The format follows [Keep a 
   - Besides the main template and `tool_use`, at most 16 extra templates are saved, because a crafted file can hold thousands. Use `--all` to save every template.
   - From Python: `gguf_radar.extract_template.extract()`.
   - Thanks to @vegax87 for the command (#55).
-- Option `--skip-zero-scale` on `gguf-radar scan` (and keyword parameter `inspect_dead_blocks: bool = True` on `scan_local_gguf` and `scan_targets`) to check local GGUF headers, chat templates, tokenizer consistency, alignment padding and trailing bytes without reading the full tensor weights. The default still inspects zero-scale blocks; when skipped, text output prints a note and the JSON report sets `zero_scale_checked: false`.
+- Option `--skip-weights` for `gguf-radar scan`: a fast check of large local GGUF files that does not read the weights.
+  - The header, the chat templates, the tokenizer metadata, the padding and the bytes after the last tensor are still checked.
+  - A file in which nothing is found gets the new verdict `WEIGHTS_NOT_CHECKED`, shown as `[WEIGHTS NOT CHECKED]`, and never `CLEAN`. The output also prints a warning for each file and at the end.
+  - The exit code for `WEIGHTS_NOT_CHECKED` is `0`. A finding still gives `SUSPICIOUS` or `MALICIOUS` and exit code `2`.
+  - The JSON report has the new field `weights_checked` for every file.
+  - From Python: `scan_local_gguf(path, inspect_dead_blocks=False)` and `scan_targets(targets, inspect_dead_blocks=False)`.
+  - Thanks to @JoshZad for the option (#57).
 
 ## [0.1.9] - 2026-12-04
 
