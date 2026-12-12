@@ -7,6 +7,7 @@ what the scan read, not from the option that was used.
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import pytest
@@ -149,3 +150,33 @@ def test_bytes_after_the_last_tensor_that_were_not_read_are_reported(tmp_path: P
     res = scan_local_gguf(path)
     assert ("end_of_file", "partly_checked") in [(e["part"], e["status"]) for e in res.not_checked]
     assert res.verdict != "CLEAN"
+
+
+def _one_tensor_gguf(path: Path, ggml_type: int, rel_offset: int, lead: bytes = b"") -> Path:
+    """A GGUF v3 file with no metadata and one tensor of 32 elements, written by hand."""
+    name = b"t"
+    head = struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+    head += struct.pack("<Q", len(name)) + name
+    head += struct.pack("<IQIQ", 1, 32, ggml_type, rel_offset)
+    head += b"\x00" * (-len(head) % 32)
+    path.write_bytes(head + lead + struct.pack("<32f", *[0.5] * 32))
+    return path
+
+
+def test_a_tensor_of_an_unknown_type_makes_the_end_of_the_file_unchecked(tmp_path: Path) -> None:
+    known = scan_local_gguf(_one_tensor_gguf(tmp_path / "f32.gguf", 0, 0))
+    assert known.verdict == "CLEAN" and known.not_checked == []
+
+    res = scan_local_gguf(_one_tensor_gguf(tmp_path / "unknown.gguf", 999, 0))
+    assert res.verdict == INCOMPLETE
+    parts = [(e["part"], e["status"]) for e in res.not_checked]
+    assert parts == [("end_of_file", "not_checked"), ("weights", "partly_checked")]
+
+
+def test_bytes_before_the_first_tensor_are_read(tmp_path: Path) -> None:
+    zero_lead = scan_local_gguf(_one_tensor_gguf(tmp_path / "zero.gguf", 0, 32, lead=b"\x00" * 32))
+    assert zero_lead.verdict == "CLEAN" and zero_lead.not_checked == []
+
+    hidden = scan_local_gguf(_one_tensor_gguf(tmp_path / "hidden.gguf", 0, 32, lead=b"HIDDEN_DATA_BEFORE_FIRST_TENSOR!"))
+    assert hidden.verdict == "MALICIOUS"
+    assert hidden.slack_nonzero_bytes > 0

@@ -775,7 +775,21 @@ def parse_gguf_stream(
             sorted_tensors = sorted(tensors, key=lambda t: t.abs_offset)
             inter_nonzero_total = 0
             padding_not_read = header_gap_not_read
-            eof_not_read = 0
+            # The end of the tensor data is not known when a tensor has an unknown type, so the check of the
+            # bytes after the last tensor cannot run.
+            eof_not_read = None if unknown_qtypes else 0
+            # Bytes between the start of the data section and the first tensor. A writer puts the first tensor
+            # at offset 0, so these bytes are padding like a gap between two tensors.
+            lead = sorted_tensors[0].abs_offset - data_section_offset if sorted_tensors else 0
+            if 0 < lead <= 4 * 1024 * 1024 and data_section_offset + lead <= total_file_size:
+                reader.seek(data_section_offset)
+                lbytes = reader.read_exact(lead)
+                nz = len(lbytes) - lbytes.count(0)
+                if nz > 0:
+                    inter_nonzero_total += nz
+                    slack_findings.append(inspect_slack_bytes("before_first_tensor", data_section_offset, lbytes))
+            elif lead > 0:
+                padding_not_read += lead
             for i in range(len(sorted_tensors) - 1):
                 cur_end = sorted_tensors[i].abs_offset + sorted_tensors[i].byte_size
                 nxt_start = sorted_tensors[i + 1].abs_offset

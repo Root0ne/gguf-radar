@@ -15,8 +15,12 @@ This release changes verdicts and exit codes. Read this part before you update a
 - A scan of a GGUF file on Hugging Face does not download the weights. When nothing is found, its verdict is now `INCOMPLETE` and no longer `CLEAN`. To check a model completely, download the file and scan it on your disk.
 - New exit code `3`: no target was flagged and every target could be read, but at least one target is `INCOMPLETE`. A CI job that scans Hugging Face models and expects exit code `0` must add `--accept-incomplete`, or scan the downloaded files.
 - A repository in which `--max-files` left GGUF files out is now `INCOMPLETE` with exit code `3`. Before, it was `ERROR` with exit code `1`. `ERROR` now means only that a target could not be read.
-- A local file is also `INCOMPLETE` when a part of its padding or of the bytes after the last tensor is longer than the check reads.
+- A local file is also `INCOMPLETE` when a part of its padding or of the bytes after the last tensor is longer than the check reads. It is also `INCOMPLETE` when it has a tensor of an unknown type, because the size of such a tensor is not known. Before, such a file could be `CLEAN`.
 - [When a scan is incomplete](docs/results.md#when-a-scan-is-incomplete) lists all cases.
+
+### Fixed
+
+- Bytes between the start of the tensor data and the first tensor were not read. They are now checked like the padding between two tensors, and bytes that are not zero there are reported as hidden data.
 
 ### Added
 

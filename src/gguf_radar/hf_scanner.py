@@ -397,17 +397,20 @@ def _combine_verdicts(verdicts: list[str]) -> str:
 
 def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) -> None:
     """Lists in `res.not_checked` the parts of a local file that the scan did not check completely."""
+    no_table = "the tensor table could not be read completely"
+    unknown = "the file has tensors of an unknown type, so their size is not known"
     if rep.padding_bytes_not_read is None:
-        _not_checked(res, "padding", "not_checked", "the tensor table could not be read completely")
+        _not_checked(res, "padding", "not_checked", no_table)
     elif rep.padding_bytes_not_read > 0:
         _not_checked(
             res,
             "padding",
             "partly_checked",
-            f"{rep.padding_bytes_not_read:,} padding bytes were not read, because a gap is longer than the limit",
+            f"{rep.padding_bytes_not_read:,} padding bytes were not read, because a gap is longer than the limit "
+            "or lies next to a tensor without data",
         )
     if rep.eof_bytes_not_read is None:
-        _not_checked(res, "end_of_file", "not_checked", "the tensor table could not be read completely")
+        _not_checked(res, "end_of_file", "not_checked", unknown if rep.unknown_quant_types else no_table)
     elif rep.eof_bytes_not_read > 0:
         _not_checked(
             res,
@@ -422,7 +425,7 @@ def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) ->
     elif not inspect_dead_blocks:
         _not_checked(res, "weights", "not_checked", "the scan was asked not to read the weights")
     elif dead is None:
-        _not_checked(res, "weights", "not_checked", "the tensor table could not be read completely")
+        _not_checked(res, "weights", "not_checked", no_table)
     elif dead.tensors_not_scanned > 0:
         _not_checked(
             res,
@@ -430,6 +433,8 @@ def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) ->
             "partly_checked",
             f"{dead.tensors_not_scanned:,} tensor(s) were not read, because the number of tensors was limited",
         )
+    elif rep.unknown_quant_types:
+        _not_checked(res, "weights", "partly_checked", unknown)
 
 
 def scan_local_gguf(
@@ -629,6 +634,15 @@ def scan_remote_gguf_file(
         audit_templates(res, gguf_template_texts(kv))
 
         # A Hugging Face scan fetches the header and the ends of the file, never the tensor data.
+        if not rep.tensor_dir_complete:
+            _not_checked(res, "end_of_file", "not_checked", "the tensor table could not be read completely")
+        elif rep.unknown_quant_types:
+            _not_checked(
+                res,
+                "end_of_file",
+                "not_checked",
+                "the file has tensors of an unknown type, so their size is not known",
+            )
         if rep.n_tensors > 0:
             _not_checked(res, "weights", "not_checked", "a Hugging Face scan does not download the weights")
         if rep.n_tensors > 1 or gap_len > 1024 * 1024:

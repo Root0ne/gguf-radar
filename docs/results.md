@@ -48,6 +48,7 @@ A scan is incomplete in these cases:
 | A repository scan in which `--max-files` left GGUF files out | The files that were left out. The output lists them. |
 | More than 4 MiB plus 64 KiB of zero bytes after the last tensor | The middle of these bytes. |
 | A gap between two tensors that is longer than 4 MiB | The bytes of this gap. |
+| A tensor of a type that GGUF Radar does not know | The size of such a tensor is not known, so its data and the bytes after the last tensor are not checked. |
 
 To check a Hugging Face model completely, download the file and scan it on your disk.
 
