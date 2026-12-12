@@ -16,6 +16,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
   - Besides the main template and `tool_use`, at most 16 extra templates are saved, because a crafted file can hold thousands. Use `--all` to save every template.
   - From Python: `gguf_radar.extract_template.extract()`.
   - Thanks to @vegax87 for the command (#55).
+- Option `--skip-zero-scale` on `gguf-radar scan` (and keyword parameter `inspect_dead_blocks: bool = True` on `scan_local_gguf` and `scan_targets`) to check local GGUF headers, chat templates, tokenizer consistency, alignment padding and trailing bytes without reading the full tensor weights. The default still inspects zero-scale blocks; when skipped, text output prints a note and the JSON report sets `zero_scale_checked: false`.
 
 ## [0.1.9] - 2026-12-04
 

@@ -155,6 +155,11 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             print(f"      Anomaly: {_esc(anom)}")
 
 
+def _print_skip_zero_scale_note(f: FileScanResult, *, skip_zero_scale: bool) -> None:
+    if skip_zero_scale and f.source_type == "local" and f.gguf_version is not None and not f.zero_scale_checked:
+        print("      Note: zero-scale blocks were not checked (--skip-zero-scale).")
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     targets: list[str] = list(args.targets or [])
     if args.list:
@@ -175,6 +180,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         workers=args.workers,
         max_files_per_repo=args.max_files,
         timeout=args.timeout,
+        inspect_dead_blocks=not args.skip_zero_scale,
     )
 
     payload = {
@@ -202,6 +208,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 print(f"  Note: {_esc(r.error)}")
             for f in r.files:
                 _print_file_result(f, color)
+                _print_skip_zero_scale_note(f, skip_zero_scale=args.skip_zero_scale)
             if r.files_not_scanned:
                 print(f"  Not scanned: {len(r.files_not_scanned)} GGUF file(s), left out by --max-files:")
                 for name in r.files_not_scanned:
@@ -498,6 +505,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=30,
         help="Seconds to wait for each request to Hugging Face. The default is 30.",
+    )
+    p_scan.add_argument(
+        "--skip-zero-scale",
+        action="store_true",
+        help=(
+            "Skip the zero-scale block check on local GGUF files. "
+            "Checks the header, chat templates, padding and bytes after the last tensor without reading the weights."
+        ),
     )
     p_scan.add_argument(
         "--json",
