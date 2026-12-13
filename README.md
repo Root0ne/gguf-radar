@@ -99,4 +99,4 @@ Bug reports, missed detections and false alarms are welcome as [issues](https://
 
 ## License
 
-GGUF Radar is released under the [MIT License](https://github.com/Root0ne/gguf-radar/blob/main/LICENSE). This covers the code, the YARA rules, the documentation and the logo.
+The code is released under the [MIT License](https://github.com/Root0ne/gguf-radar/blob/main/LICENSE). The logo, the documentation and the YARA rules are released under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), as described in [`LICENSE-ASSETS`](https://github.com/Root0ne/gguf-radar/blob/main/LICENSE-ASSETS). Both licenses only ask that you keep the credit to @Root0ne.
