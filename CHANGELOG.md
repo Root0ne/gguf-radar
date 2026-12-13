@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+
+- The whole project is now under the MIT License. The YARA rules, the documentation and the logo were under CC BY 4.0 before; the file `LICENSE-ASSETS` is removed.
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed
