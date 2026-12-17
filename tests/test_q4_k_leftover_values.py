@@ -11,13 +11,21 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import struct
 import zlib
+from dataclasses import asdict
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 import gguf_radar.parser as parser
+from gguf_radar.cdr import _pack_tensor_info
+from gguf_radar.cli import _print_file_result
+from gguf_radar.hf_scanner import scan_local_gguf
 from gguf_radar.parser import (
+    GGUF_DEFAULT_ALIGNMENT,
+    GGUF_MAGIC,
     ZERO_SCALE_FLAT_WINDOW_BYTES,
     GGMLQuantType,
     TensorEntry,
@@ -222,3 +230,102 @@ def test_base64_among_evenly_spread_leftovers_breaks_the_rule() -> None:
     data = base64.b64encode(rng.integers(0, 256, size=96 * WINDOW, dtype=np.uint8).tobytes())[: 128 * WINDOW]
     values = np.frombuffer(data, dtype=np.uint8).reshape(WINDOW, 128)
     assert not parser.q4_k_values_can_be_leftovers(values).any()
+
+
+# Flat windows that pass only because of the rule are counted, so that they do not vanish silently. Data can be shaped
+# to pass: the values alone cannot tell it from leftovers.
+def _shaped(rng: np.random.Generator, n_blocks: int, zeros: bool) -> np.ndarray:
+    """Random value bytes in which every part without a 14 or a 15 gets one 15 and, with `zeros`, every part without a
+    0 gets one 0. This changes about 0.04 percent of the values, or 0.4 percent with `zeros`."""
+    parts = _parts(rng.integers(0, 256, size=(n_blocks, 128), dtype=np.uint8)).copy()
+    rows, cols = np.nonzero(parts.max(axis=2) < 14)
+    parts[rows, cols, 0] = 15
+    if zeros:
+        # The smallest value of the part becomes 0, so that its 14 or 15 stays.
+        rows, cols = np.nonzero(parts.min(axis=2) > 0)
+        parts[rows, cols, parts[rows, cols].argmin(axis=1)] = 0
+    groups = parts.reshape(n_blocks, 4, 2, 32)
+    return (groups[:, :, 0] | (groups[:, :, 1] << 4)).reshape(n_blocks, 128).astype(np.uint8)
+
+
+def _count(rep) -> int:
+    return rep.flat_quantizer_consistent_blocks
+
+
+def test_flat_windows_that_the_quantizer_can_have_written_are_counted() -> None:
+    blocks = _evenly_spread_leftovers(651, 12 * WINDOW)
+    flat_windows = int(_windows_are_flat(blocks[:, 16:144].reshape(12, -1)).sum())
+    rep = _scan(blocks)
+    assert rep.nonzero_payload_in_dead_blocks == 0
+    assert _count(rep) == flat_windows * WINDOW
+    assert rep.suspicious_tensors[0]["flat_quantizer_consistent_blocks"] == flat_windows * WINDOW
+
+
+def _alone(values: np.ndarray) -> np.ndarray:
+    blocks = np.zeros((values.shape[0], 144), dtype=np.uint8)
+    blocks[:, 16:144] = values
+    return blocks
+
+
+@pytest.mark.parametrize("windows", [1, 2, 4, 16])
+def test_flat_data_shaped_to_follow_the_rule_is_flagged_because_too_few_parts_hold_a_zero(windows: int) -> None:
+    n = windows * WINDOW
+    values = _shaped(np.random.default_rng(671 + windows), n, zeros=False)
+    assert parser.q4_k_values_can_be_leftovers(values).all()
+    assert _windows_are_flat(values.reshape(windows, -1)).all()
+    rep = _scan(_alone(values))
+    assert rep.nonzero_payload_in_dead_blocks == n
+    assert _count(rep) == 0
+
+
+@pytest.mark.parametrize("windows", [1, 2, 4, 16])
+def test_flat_data_shaped_to_pass_both_conditions_is_counted_but_not_flagged(windows: int) -> None:
+    # The limit of what the values can show: such data is not flagged, but it is counted and shown.
+    n = windows * WINDOW
+    values = _shaped(np.random.default_rng(681 + windows), n, zeros=True)
+    assert parser.q4_k_values_can_be_leftovers(values).all()
+    assert _windows_are_flat(values.reshape(windows, -1)).all()
+    rep = _scan(_alone(values))
+    assert rep.nonzero_payload_in_dead_blocks == 0
+    assert _count(rep) == n
+
+
+def test_the_share_of_parts_with_a_zero_is_counted_over_the_window() -> None:
+    values = np.full((WINDOW, 128), 0xFE, dtype=np.uint8)  # no part holds a 0
+    assert (parser.q4_k_share_of_parts_with_a_zero(values.reshape(1, -1)) == 0).all()
+    values[:, 0] = 0x00  # parts 0 and 1 of every block hold a 0
+    assert np.allclose(parser.q4_k_share_of_parts_with_a_zero(values.reshape(1, -1)), 2 / 8)
+    values[:, 32 * np.arange(4)[:, None] + np.array([5])] = 0x00
+    assert np.allclose(parser.q4_k_share_of_parts_with_a_zero(values.reshape(1, -1)), 1.0)
+
+
+def test_nothing_is_counted_for_leftovers_that_are_not_flat_or_for_data_that_is_flagged() -> None:
+    rng = np.random.default_rng(673)
+    bell = quantize_q4_k((rng.standard_normal(256 * 8 * WINDOW) * 5e-7).astype(np.float32))
+    assert not bell[:, 0:2].any()
+    rep = _scan(bell)
+    assert rep.nonzero_payload_in_dead_blocks == 0 and _count(rep) == 0
+    blocks = np.zeros((4 * WINDOW, 144), dtype=np.uint8)
+    blocks[:, 16:144] = rng.integers(0, 256, size=(4 * WINDOW, 128), dtype=np.uint8)
+    rep = _scan(blocks)
+    assert rep.nonzero_payload_in_dead_blocks == 4 * WINDOW and _count(rep) == 0
+
+
+def test_the_count_is_shown_without_changing_the_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    blocks = _evenly_spread_leftovers(651, 12 * WINDOW)
+    flat_windows = int(_windows_are_flat(blocks[:, 16:144].reshape(12, -1)).sum())
+    info = _pack_tensor_info("blk.0.ffn_gate_exps.weight", (256, 12 * WINDOW), int(GGMLQuantType.Q4_K), 0)
+    header = GGUF_MAGIC + struct.pack("<IQQ", 3, 1, 0) + info
+    data_start = -(-len(header) // GGUF_DEFAULT_ALIGNMENT) * GGUF_DEFAULT_ALIGNMENT
+    path = tmp_path / "even.gguf"
+    path.write_bytes(header.ljust(data_start, b"\x00") + blocks.tobytes())
+    res = scan_local_gguf(path)
+    assert res.error is None
+    assert res.verdict == "CLEAN"
+    assert res.dead_block_payloads == 0
+    assert res.flat_quantizer_consistent_blocks == flat_windows * WINDOW
+    assert asdict(res)["flat_quantizer_consistent_blocks"] == flat_windows * WINDOW
+    _print_file_result(res, color=False)
+    out = capsys.readouterr().out
+    assert f"{flat_windows * WINDOW:,} zero-scale block(s) are as flat as encrypted data" in out
+    assert "not counted as a finding" in out
