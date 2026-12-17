@@ -92,6 +92,8 @@ class FileScanResult:
     zero_scale_data_blocks: int = 0
     # Zero-scale blocks with data in IQ tensors that have too few ordinary blocks to compare them with.
     zero_scale_uncompared_blocks: int = 0
+    # Zero-scale blocks in Q4_K windows as flat as encrypted data that the quantizer can have written. Not a finding.
+    flat_quantizer_consistent_blocks: int = 0
     # Blocks with a scale that is not zero whose other unused bits hold data, for example under a zero sub-scale.
     partly_unused_data_blocks: int = 0
     dead_block_payloads: int = 0
@@ -485,6 +487,7 @@ def scan_local_gguf(
         if rep.dead_block_report is not None:
             res.zero_scale_data_blocks = rep.dead_block_report.zero_scale_data_blocks
             res.zero_scale_uncompared_blocks = rep.dead_block_report.uncompared_zero_scale_blocks
+            res.flat_quantizer_consistent_blocks = rep.dead_block_report.flat_quantizer_consistent_blocks
             res.partly_unused_data_blocks = rep.dead_block_report.partly_unused_data_blocks
             res.dead_block_payloads = rep.dead_block_report.nonzero_payload_in_dead_blocks
             res.zero_scale_content = list(rep.dead_block_report.content_evidence)

@@ -198,14 +198,15 @@ def test_flat_data_in_zero_scale_blocks_of_its_own_is_still_flagged(kind: str) -
 
 def test_a_few_planted_blocks_are_flagged_when_one_of_them_breaks_the_rule() -> None:
     # Below one window, the payload shares its window with leftovers. The window is flat either way, so it is
-    # flagged exactly when a payload block is one that the quantizer cannot have written.
-    # One random block in ten is one that the quantizer cannot have written.
+    # flagged when a payload block is one that the quantizer cannot have written. Payload blocks that follow the rule
+    # and hold a 0 in every part leave the window as leftovers would, so it is not flagged, only counted.
     rng = np.random.default_rng(663)
     pool = rng.integers(0, 256, size=(400, 128), dtype=np.uint8)
     written = parser.q4_k_values_can_be_leftovers(pool)
     assert 0.8 < written.mean() < 0.97
+    like_leftovers = written & (_parts(pool).min(axis=2) == 0).all(axis=1)
     for breaks in (True, False):
-        payload = np.concatenate([pool[~written][:1], pool[written][:7]]) if breaks else pool[written][7:15]
+        payload = np.concatenate([pool[~written][:1], pool[like_leftovers][:7]]) if breaks else pool[like_leftovers][7:15]
         blocks = _evenly_spread_leftovers(665, 4 * WINDOW)
         blocks[40:48, 16:144] = payload
         assert _windows_are_flat(blocks[WINDOW : 2 * WINDOW, 16:144].reshape(1, -1)).all()
