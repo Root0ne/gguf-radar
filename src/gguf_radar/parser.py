@@ -898,6 +898,21 @@ ZERO_SCALE_FLAT_MAX = 0.01
 # files that were measured, between 33000 and 166000 windows per type, the lowest windows were 0.256 for Q5_0,
 # 0.078 for Q5_K, 0.148 for Q3_K and 0.124 for Q6_K.
 ZERO_SCALE_FLAT_VALUES_MAX = 0.04
+# In Q4_K, a flat window is not reported when the quantizer can have written every one of its blocks. When d is
+# zero in 16 bits, quantize_row_q4_K_ref and quantize_row_q4_K_impl skip their second pass over the weights
+# (`if (!d) continue;`, ggml-quants.c lines 1520 and 1617 at commit 9c003a97), so the 4-bit values of each part of
+# 32 weights are those that make_qkx2_quants or make_qkx3_quants chose (lines 1486 and 1593). Both functions either
+# write 32 zeros (lines 828 and 1024) or keep the codes of a candidate that computes the code of the largest weight
+# x_max of the part as nearest_int(iscale * (x_max - min)) with iscale = f / (x_max - min). That is f up to a few
+# units in the last place: f is 15 for the first candidate (lines 833 and 1029) and between 14 and 16 for every
+# later one (lines 849 and 1045), and the code is cut to 15 (lines 838, 853, 1034 and 1050). A later candidate is
+# taken only when its codes are not all equal (D > 0, lines 861 and 1058). Every part therefore holds a 14 or a 15,
+# or only zeros. In 20 million parts of many kinds of weights, quantized by this C code with and without an
+# importance matrix and with and without fused multiply-add, and in 5 million blocks whose d was zero, no part broke
+# this. Random bytes break it in 1.4 percent of parts, so in 10.4 percent of blocks and in 97.1 percent of windows
+# of 32 blocks. The rule cannot be made stricter from the values alone: any 32 values that contain a 15 are what
+# make_qkx2_quants writes for weights equal to them.
+ZERO_SCALE_Q4_K_TOP_VALUE = 14
 # A block is text-like when this share of its unused bytes is printable, and when no more than the
 # second share of them repeat the byte before them.
 ZERO_SCALE_TEXT_MIN_RATIO = 0.9
@@ -951,13 +966,26 @@ def _values_are_flat(values: np.ndarray, levels: int) -> np.ndarray:
     return flat
 
 
+def q4_k_values_can_be_leftovers(values: np.ndarray) -> np.ndarray:
+    """Says for each row of the 128 bytes of 4-bit values of a Q4_K block whether the quantizer can have left them
+    under a zero d: every part of 32 values holds a value of at least `ZERO_SCALE_Q4_K_TOP_VALUE`, or only zeros.
+    Part 2k is the low halves of bytes 32k to 32k+31, and part 2k+1 their high halves."""
+    groups = values.reshape(values.shape[0], 4, 32)
+    ok = np.ones(values.shape[0], dtype=bool)
+    for half in (groups & 0x0F, groups >> 4):
+        top = half.max(axis=2)
+        ok &= ((top >= ZERO_SCALE_Q4_K_TOP_VALUE) | (top == 0)).all(axis=1)
+    return ok
+
+
 class _FlatnessStream:
     """Tests the zero-scale blocks of all tensors of one type as one sequence of windows.
 
     Data split into small pieces across many tensors is still seen this way. Only the blocks of an
     unfinished window are kept between tensors, so memory use does not grow with the file. A window is
     flat when its 4-bit values in the bytes `flat` of the layout are flat, or when the values decoded
-    from the bytes `flat_values` are.
+    from the bytes `flat_values` are, unless the layout's `leftover_values` says that the quantizer can have
+    written every block of the window.
     """
 
     def __init__(self, layout: ZeroScaleLayout) -> None:
@@ -1011,6 +1039,9 @@ class _FlatnessStream:
         if layout.flat_values is not None and layout.decode_values is not None:
             values = layout.decode_values(body[:, layout.flat_values.start - start : layout.flat_values.stop - start])
             flat |= _values_are_flat(values.reshape(n_windows, -1), layout.value_levels)
+        if layout.leftover_values is not None and flat.any():
+            # A flat window that the quantizer can have written block by block is leftovers, not data.
+            flat &= ~layout.leftover_values(body).reshape(n_windows, -1).all(axis=1)
         return flat
 
     def finish(self) -> None:
@@ -1227,6 +1258,9 @@ class ZeroScaleLayout:
     flat_values: slice | None = None
     decode_values: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
     value_levels: int = 0
+    # A function that says for each zero-scale block, from its bytes `flat_rows`, whether the quantizer can have left
+    # them there. A flat window in which every block passes is not reported. Only Q4_K has such a rule.
+    leftover_values: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
 
     @property
     def text_min_run(self) -> int:
@@ -1336,6 +1370,7 @@ ZERO_SCALE_LAYOUTS: dict[int, ZeroScaleLayout] = {
         bits_dmin=_bit_mask(144, *_K_MIN_BITS),
         sub_scales=_q4_k_zero_sub_scales,
         sub_scale_bits=tuple(_bit_mask(144, _q4_k_part(s, 16)) for s in range(8)),
+        leftover_values=q4_k_values_can_be_leftovers,
     ),
     GGMLQuantType.Q5_K: ZeroScaleLayout(
         176,
@@ -2438,8 +2473,10 @@ def scan_dead_blocks(
       of every block to 127 or -127 and never writes -128.
     - A stretch of zero-scale bytes that is as flat as encrypted or compressed data. The zero-scale
       blocks of all tensors of one type are tested as one sequence, so that data split into small
-      pieces across many tensors is still seen. In the IQ types, whose real indexes are nearly flat
-      too, the stretch must also look more like random bytes than like the other blocks of its tensor.
+      pieces across many tensors is still seen. In Q4_K, the stretch must also hold a block that the
+      quantizer cannot have written, because tiny evenly spread weights leave flat values. In the IQ
+      types, whose real indexes are nearly flat too, the stretch must also look more like random bytes
+      than like the other blocks of its tensor.
     - In the IQ types, zero-scale blocks with data that sit among blocks of ordinary scales. The
       quantizer leaves data under a zero scale only in rows of tiny weights.
     - A zero-scale block that starts with a known file signature or that is readable text.

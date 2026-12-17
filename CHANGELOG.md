@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- A clean `Q4_K` model could be reported as `SUSPICIOUS` because the bytes left under zero scales by tiny, evenly spread weights are as flat as encrypted data. This happened in an expert tensor of `Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated.Q4_K_M.gguf`. A flat `Q4_K` window is now reported only when at least one of its blocks cannot have been written by the quantizer of llama.cpp. Under a zero scale, the quantizer leaves a 14 or a 15 in every part of 32 values, or only zeros. Random and encrypted data breaks this in 97 percent of windows. [How the checks work](docs/how-it-works.md#zero-scale-blocks) explains the rule and what it costs. Thanks to @J4ck-of-4ll-g4mes for the report (#65).
+
 ## [0.2.0] - 2026-12-13
 
 ### Changed
