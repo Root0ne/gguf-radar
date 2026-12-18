@@ -1996,7 +1996,11 @@ def _messages_names(below: list[nodes.Node]) -> set[str]:
     """Returns `messages` and the variables that the template sets from it, as in
     `{% set loop_messages = messages[1:] %}`."""
     names = {_MESSAGES_NAME}
-    assigns = [(n.target.name, _names_in(n.node)) for n in below if isinstance(n, nodes.Assign) and isinstance(n.target, nodes.Name)]
+    assigns = [
+        (n.target.name, _names_in(n.node))
+        for n in below
+        if isinstance(n, nodes.Assign) and isinstance(n.target, nodes.Name)
+    ]
     for _ in range(_MAX_FLOW_PASSES):
         added = {target for target, read in assigns if target not in names and read & names}
         if not added:
@@ -2050,7 +2054,8 @@ class _TurnWriting:
         # variable `loop`, the tools, the messages and the namespaces that count turns.
         self.place_names = {"loop", _TOOLS_NAME, *self.loop_names} | {
             a.target.name for a in below
-            if isinstance(a, nodes.Assign) and isinstance(a.target, nodes.Name) and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
+            if isinstance(a, nodes.Assign) and isinstance(a.target, nodes.Name)
+            and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
         }
         self.has_per_call = any(_mentions(f.iter, _TOOL_CALLS_FIELD, True) for f in loops)
         self.stopped = False
