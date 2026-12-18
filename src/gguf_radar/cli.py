@@ -140,6 +140,12 @@ def _print_file_result(f: FileScanResult, color: bool) -> None:
             f"      Note: {f.zero_scale_uncompared_blocks:,} zero-scale block(s) in IQ tensors could not be compared, "
             "because their tensors have too few blocks with an ordinary scale. Only their neighbours were checked."
         )
+    if f.flat_quantizer_consistent_blocks > 0:
+        print(
+            f"      Note: {f.flat_quantizer_consistent_blocks:,} zero-scale block(s) are as flat as encrypted data but are "
+            "what the Q4_K quantizer writes for evenly spread tiny weights; not counted as a finding. "
+            "Data shaped to look like this would be counted here too. sanitize clears these bytes."
+        )
     if f.template_findings:
         worst_key = f" in {_short_key(f.template_key)}" if f.template_key else ""
         print(

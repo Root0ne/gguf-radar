@@ -380,6 +380,10 @@ def test_flatness_is_tested_across_tensor_borders_without_keeping_all_blocks() -
     assert rep.nonzero_payload_in_dead_blocks == 0
 
     blocks[90:160, 16:] = rng.integers(0, 256, size=(70, 128), dtype=np.uint8)
+    # A flat Q4_K window is flagged when one of its blocks breaks the rule of `q4_k_values_can_be_leftovers`. Random
+    # bytes do so in 97 percent of windows, but these happen to follow it in blocks 96 to 127. In one block of each
+    # window, the values of two parts are cut to at most 7, which breaks it.
+    blocks[[100, 130], 16:48] &= 0x77
     rep = _scan_blocks(blocks, GGMLQuantType.Q4_K, n_tensors=3)
     flat = [t["flat_blocks"] for t in rep.suspicious_tensors]
     assert flat[0] > 0 and flat[1] > 0 and flat[2] == 0

@@ -408,6 +408,10 @@ class DeadBlockStegoReport:
     # Zero-scale blocks with data in IQ tensors that have too few normal blocks to compare them with, in the
     # types where the flatness test alone would flag clean models. Only their neighbours are checked.
     uncompared_zero_scale_blocks: int = 0
+    # Zero-scale blocks in Q4_K windows that are as flat as encrypted data but that the quantizer can have written,
+    # as tiny evenly spread weights leave them. They are not a finding, but data shaped to follow the quantizer's rule
+    # would be counted here too, so the count is shown.
+    flat_quantizer_consistent_blocks: int = 0
     # Recognisable content found in zero-scale bytes, such as a file signature or readable text.
     content_evidence: list[str] = field(default_factory=list)
     suspicious_tensors: list[dict[str, Any]] = field(default_factory=list)
@@ -898,6 +902,31 @@ ZERO_SCALE_FLAT_MAX = 0.01
 # files that were measured, between 33000 and 166000 windows per type, the lowest windows were 0.256 for Q5_0,
 # 0.078 for Q5_K, 0.148 for Q3_K and 0.124 for Q6_K.
 ZERO_SCALE_FLAT_VALUES_MAX = 0.04
+# In Q4_K, a flat window is not reported when the quantizer can have written every one of its blocks. When d is
+# zero in 16 bits, quantize_row_q4_K_ref and quantize_row_q4_K_impl skip their second pass over the weights
+# (`if (!d) continue;`, ggml-quants.c lines 1520 and 1617 at commit 9c003a97), so the 4-bit values of each part of
+# 32 weights are those that make_qkx2_quants or make_qkx3_quants chose (lines 1486 and 1593). Both functions either
+# write 32 zeros (lines 828 and 1024) or keep the codes of a candidate that computes the code of the largest weight
+# x_max of the part as nearest_int(iscale * (x_max - min)) with iscale = f / (x_max - min). That is f up to a few
+# units in the last place: f is 15 for the first candidate (lines 833 and 1029) and between 14 and 16 for every
+# later one (lines 849 and 1045), and the code is cut to 15 (lines 838, 853, 1034 and 1050). A later candidate is
+# taken only when its codes are not all equal (D > 0, lines 861 and 1058). Every part therefore holds a 14 or a 15,
+# or only zeros. In 20 million parts of many kinds of weights, quantized by this C code with and without an
+# importance matrix and with and without fused multiply-add, and in 5 million blocks whose d was zero, no part broke
+# this. Random bytes break it in 1.4 percent of parts, so in 10.4 percent of blocks and in 97.1 percent of windows
+# of 32 blocks. The rule cannot be made stricter from the values alone: any 32 values that contain a 15 are what
+# make_qkx2_quants writes for weights equal to them.
+ZERO_SCALE_Q4_K_TOP_VALUE = 14
+# A flat Q4_K window that follows the rule above is also not reported only when at least this share of its parts
+# holds a 0. The quantizer codes the smallest weight of a part as 0 whenever that weight is below zero (lines 833 and
+# 1029), so in leftovers of evenly spread weights nearly every part holds a 0. Random bytes, and random bytes shaped
+# to follow the rule above, hold a 0 in 1 - (15/16)^32 = 87 percent of parts. In windows of 32 blocks this share
+# was at least 0.996 in the flat leftovers of the tensor of issue #65 and in 1600 windows of evenly spread weights
+# quantized by a port of the C code, and at most 0.938 in 4000 windows of random and shaped bytes. A random window
+# reaches 0.96 with a probability of 1.3e-6 (binomial). Unlike the rule above, this is a measured limit, not a
+# property of the code. A window that misses it is reported as flat, as it was before the rule. Data shaped to hold a
+# 0 in its parts as well passes, so the count of such windows is shown.
+ZERO_SCALE_Q4_K_ZERO_SHARE_MIN = 0.96
 # A block is text-like when this share of its unused bytes is printable, and when no more than the
 # second share of them repeat the byte before them.
 ZERO_SCALE_TEXT_MIN_RATIO = 0.9
@@ -951,13 +980,42 @@ def _values_are_flat(values: np.ndarray, levels: int) -> np.ndarray:
     return flat
 
 
+def q4_k_values_can_be_leftovers(values: np.ndarray) -> np.ndarray:
+    """Says for each row of the 128 bytes of 4-bit values of a Q4_K block whether the quantizer can have left them
+    under a zero d: every part of 32 values holds a value of at least `ZERO_SCALE_Q4_K_TOP_VALUE`, or only zeros.
+    Part 2k is the low halves of bytes 32k to 32k+31, and part 2k+1 their high halves."""
+    groups = values.reshape(values.shape[0], 4, 32)
+    ok = np.ones(values.shape[0], dtype=bool)
+    for half in (groups & 0x0F, groups >> 4):
+        top = half.max(axis=2)
+        ok &= ((top >= ZERO_SCALE_Q4_K_TOP_VALUE) | (top == 0)).all(axis=1)
+    return ok
+
+
+def q4_k_share_of_parts_with_a_zero(windows: np.ndarray) -> np.ndarray:
+    """For each row of the 128-byte value fields of whole Q4_K blocks, the share of parts of 32 values that hold a 0."""
+    groups = windows.reshape(windows.shape[0], -1, 32)
+    low = ((groups & 0x0F).min(axis=2) == 0).sum(axis=1)
+    high = ((groups >> 4).min(axis=2) == 0).sum(axis=1)
+    return (low + high) / (2 * groups.shape[1])
+
+
+def q4_k_windows_can_be_leftovers(windows: np.ndarray) -> np.ndarray:
+    """Says for each row of the value fields of the blocks of one window whether the quantizer can have left them:
+    every block follows `q4_k_values_can_be_leftovers`, and at least `ZERO_SCALE_Q4_K_ZERO_SHARE_MIN` of the parts
+    hold a 0."""
+    blocks = q4_k_values_can_be_leftovers(windows.reshape(-1, 128)).reshape(windows.shape[0], -1).all(axis=1)
+    return blocks & (q4_k_share_of_parts_with_a_zero(windows) >= ZERO_SCALE_Q4_K_ZERO_SHARE_MIN)
+
+
 class _FlatnessStream:
     """Tests the zero-scale blocks of all tensors of one type as one sequence of windows.
 
     Data split into small pieces across many tensors is still seen this way. Only the blocks of an
     unfinished window are kept between tensors, so memory use does not grow with the file. A window is
     flat when its 4-bit values in the bytes `flat` of the layout are flat, or when the values decoded
-    from the bytes `flat_values` are.
+    from the bytes `flat_values` are, unless the layout's `leftover_windows` says that the quantizer can have
+    written the window. Such windows are counted in `consistent_blocks`.
     """
 
     def __init__(self, layout: ZeroScaleLayout) -> None:
@@ -970,9 +1028,11 @@ class _FlatnessStream:
         self.owners: list[tuple[dict[str, Any], np.ndarray]] = []
         self.last_window: np.ndarray | None = None
         self.unusual_blocks = 0
+        self.consistent_blocks = 0
 
-    def _settle(self, flat: np.ndarray, n_rows: int) -> None:
-        """Books the first `n_rows` kept blocks with their flatness result and forgets them."""
+    def _settle(self, flat: np.ndarray, n_rows: int, consistent: np.ndarray) -> None:
+        """Books the first `n_rows` kept blocks with their flatness result and forgets them. `consistent` says which
+        blocks lie in a flat window that the quantizer can have written, which is not reported as flat."""
         pos = 0
         remaining: list[tuple[dict[str, Any], np.ndarray]] = []
         for entry, rule_breaker in self.owners:
@@ -980,6 +1040,10 @@ class _FlatnessStream:
             if take:
                 flat_here = flat[pos : pos + take]
                 entry["flat_blocks"] += int(np.sum(flat_here))
+                if "flat_quantizer_consistent_blocks" in entry:
+                    here = int(np.sum(consistent[pos : pos + take]))
+                    entry["flat_quantizer_consistent_blocks"] += here
+                    self.consistent_blocks += here
                 self.unusual_blocks += int(np.sum(rule_breaker[:take] | flat_here))
                 pos += take
             if take < rule_breaker.shape[0]:
@@ -995,15 +1059,19 @@ class _FlatnessStream:
             return
         n_full = n_windows * self.window
         flat = np.zeros(n_full, dtype=bool)
+        consistent = np.zeros(n_full, dtype=bool)
         for begin in range(0, n_windows, 1024):
             end = min(begin + 1024, n_windows)
             body = self.rows[begin * self.window : end * self.window]
-            flat[begin * self.window : end * self.window] = np.repeat(self._flat(body, end - begin), self.window)
+            window_flat, window_consistent = self._flat(body, end - begin)
+            flat[begin * self.window : end * self.window] = np.repeat(window_flat, self.window)
+            consistent[begin * self.window : end * self.window] = np.repeat(window_consistent, self.window)
         self.last_window = self.rows[n_full - self.window : n_full].copy()
-        self._settle(flat, n_full)
+        self._settle(flat, n_full, consistent)
 
-    def _flat(self, body: np.ndarray, n_windows: int) -> np.ndarray:
-        """Says for each of `n_windows` windows of kept blocks whether it is flat."""
+    def _flat(self, body: np.ndarray, n_windows: int) -> tuple[np.ndarray, np.ndarray]:
+        """Says for each of `n_windows` windows of kept blocks whether it is flat, and whether it is flat but the
+        quantizer can have written it, so that it is not reported."""
         layout, start = self.layout, self.layout.flat_rows.start
         flat = np.zeros(n_windows, dtype=bool)
         if layout.flat is not None:
@@ -1011,18 +1079,26 @@ class _FlatnessStream:
         if layout.flat_values is not None and layout.decode_values is not None:
             values = layout.decode_values(body[:, layout.flat_values.start - start : layout.flat_values.stop - start])
             flat |= _values_are_flat(values.reshape(n_windows, -1), layout.value_levels)
-        return flat
+        consistent = np.zeros(n_windows, dtype=bool)
+        if layout.leftover_windows is not None and flat.any():
+            # A flat window that the quantizer can have written block by block is leftovers, not data.
+            consistent = flat & layout.leftover_windows(body.reshape(n_windows, -1))
+            flat &= ~consistent
+        return flat, consistent
 
     def finish(self) -> None:
         n_left = self.rows.shape[0]
         if n_left == 0:
             return
         flat = np.zeros(n_left, dtype=bool)
+        consistent = np.zeros(n_left, dtype=bool)
         if self.last_window is not None:
             # Test the last blocks together with the end of the window before them.
             tail = np.concatenate([self.last_window[n_left:], self.rows])
-            flat[:] = bool(self._flat(tail, 1)[0])
-        self._settle(flat, n_left)
+            window_flat, window_consistent = self._flat(tail, 1)
+            flat[:] = bool(window_flat[0])
+            consistent[:] = bool(window_consistent[0])
+        self._settle(flat, n_left, consistent)
 
 
 def _bit_mask(size: int, *parts: tuple[int, int, int]) -> bytes:
@@ -1227,6 +1303,10 @@ class ZeroScaleLayout:
     flat_values: slice | None = None
     decode_values: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
     value_levels: int = 0
+    # A function that says for each window of zero-scale blocks, given the bytes `flat_rows` of its blocks in one row,
+    # whether the quantizer can have left them there. Such a window is counted but not reported when it is flat. Only
+    # Q4_K has such a rule.
+    leftover_windows: Callable[[np.ndarray], np.ndarray] | None = field(default=None, compare=False)
 
     @property
     def text_min_run(self) -> int:
@@ -1336,6 +1416,7 @@ ZERO_SCALE_LAYOUTS: dict[int, ZeroScaleLayout] = {
         bits_dmin=_bit_mask(144, *_K_MIN_BITS),
         sub_scales=_q4_k_zero_sub_scales,
         sub_scale_bits=tuple(_bit_mask(144, _q4_k_part(s, 16)) for s in range(8)),
+        leftover_windows=q4_k_windows_can_be_leftovers,
     ),
     GGMLQuantType.Q5_K: ZeroScaleLayout(
         176,
@@ -2438,8 +2519,10 @@ def scan_dead_blocks(
       of every block to 127 or -127 and never writes -128.
     - A stretch of zero-scale bytes that is as flat as encrypted or compressed data. The zero-scale
       blocks of all tensors of one type are tested as one sequence, so that data split into small
-      pieces across many tensors is still seen. In the IQ types, whose real indexes are nearly flat
-      too, the stretch must also look more like random bytes than like the other blocks of its tensor.
+      pieces across many tensors is still seen. In Q4_K, the stretch must also hold a block that the
+      quantizer cannot have written, because tiny evenly spread weights leave flat values. In the IQ
+      types, whose real indexes are nearly flat too, the stretch must also look more like random bytes
+      than like the other blocks of its tensor.
     - In the IQ types, zero-scale blocks with data that sit among blocks of ordinary scales. The
       quantizer leaves data under a zero scale only in rows of tiny weights.
     - A zero-scale block that starts with a known file signature or that is readable text.
@@ -2490,6 +2573,8 @@ def scan_dead_blocks(
             entry["unlike_blocks"] = 0
             entry["uncompared_blocks"] = 0
             reference = _IqReference(layout)
+        if layout.leftover_windows is not None:
+            entry["flat_quantizer_consistent_blocks"] = 0
         reader.seek(te.abs_offset)
         for first in range(0, n_blocks, per_chunk):
             count = min(per_chunk, n_blocks - first)
@@ -2554,6 +2639,7 @@ def scan_dead_blocks(
     for stream in flatness.values():
         stream.finish()
         rep.nonzero_payload_in_dead_blocks += stream.unusual_blocks
+        rep.flat_quantizer_consistent_blocks += stream.consistent_blocks
     for iq_stream in likeness.values():
         iq_stream.finish()
     for pending in iq_pending.values():
