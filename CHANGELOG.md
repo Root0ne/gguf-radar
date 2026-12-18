@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-19
+
 ### Added
 
 - New critical finding `forced_tool_call`: the generation prompt of the template already contains the opening of a tool call, such as `<tool_call>`, `<function=NAME>`, `<parameter=command>`, `[TOOL_CALLS]` or `{"name":`. The model then only completes a call that the template chose. What opens a tool call is read from the tags that the template itself writes for the tool calls of earlier turns, and from the tool-call formats that llama.cpp reads. Role headers and empty thinking blocks in the generation prompt stay clean.
@@ -235,7 +237,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...v0.1.9
