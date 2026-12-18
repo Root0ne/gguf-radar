@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
 ### Fixed
 
 - A clean `Q4_K` model could be reported as `SUSPICIOUS` because the bytes left under zero scales by tiny, evenly spread weights are as flat as encrypted data. This happened in an expert tensor of `Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated.Q4_K_M.gguf`. A flat `Q4_K` window is now reported only when at least one of its blocks cannot have been written by the quantizer of llama.cpp. Under a zero scale, the quantizer leaves a 14 or a 15 in every part of 32 values, or only zeros. The window must also hold a 0 in at least 96 percent of its parts, as such leftovers do and random data does not. Random and encrypted data misses these conditions in 97 percent of windows. Flat windows that meet them are counted in the new field `flat_quantizer_consistent_blocks` and shown as a note, without a change of verdict, because data can be shaped to meet them. [How the checks work](docs/how-it-works.md#zero-scale-blocks) explains the rule and what it costs. Thanks to @J4ck-of-4ll-g4mes for the report (#65).
@@ -219,7 +221,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/Root0ne/gguf-radar/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/Root0ne/gguf-radar/compare/v0.1.7...v0.1.8
