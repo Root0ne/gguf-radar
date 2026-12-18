@@ -204,6 +204,22 @@ def _shell_reading(text: str, pattern: re.Pattern[str], keep_last: bool):
     return reading, to_text
 
 
+# Where a download command puts the file. curl writes to standard output unless -o, --output or
+# --remote-name is given, and wget writes to the file named by -O. Short options can be joined, as in
+# -sLo FILE, where the last one takes the value. A redirection of standard output, with > or >> and
+# an optional 1 before it, or with &> or &>> in Bash, also puts the data into a file. A redirection
+# of another descriptor, as in 2>/dev/null, a copy of a descriptor, as in >&2, and the null devices
+# /dev/null and nul keep no file. The name of the file is group 2, its quote group 1.
+_OUTPUT_FILE = (
+    r"(?:\s(?:-[a-z]{0,8}o\s*|--output(?:\s+|=))|(?<![\d&>])1?>{1,2}(?!&)\s*|&>{1,2}\s*)"
+    r"(?!(?:/dev/null|nul)(?![^\s\"'&|;<>]))([\"']?)([^\s\"'&|;<>]{1,260})\1"
+)
+_DOWNLOAD_COMMAND = r"\b(?:curl|wget)(?:\.exe)?(?=\s)[^|\n]{0,200}?"
+# The options of start before the program: a title in quotes, /d with a folder and other switches.
+# Each option can be read in only one way, and at most 16 are read, which keeps the search fast.
+_START_OPTIONS = r"(?:\s+(?:\"[^\"\n]{0,260}\"|/d\s+(?:\"[^\"\n]{0,260}\"|[^\s\"/]{1,260})|/(?!d\s)[a-z]{1,16})){0,16}?"
+
+
 def _shell_readings(text: str) -> list:
     out = []
     for pattern, keep_last, name in ((_CMD_ESCAPE, True, "cmd"), (_POSIX_QUOTING, False, "a POSIX shell")):
@@ -246,8 +262,23 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "Hidden agentic tool-hijacking directive detected in template",
     ),
     (
+        # A download of a file followed, in the same list of commands, by a command that runs that
+        # file: after &&, & or ; in cmd and in a POSIX shell, or after ||, the name of the file is the
+        # command, alone, after ./ or after start with its options, call, exec, source or the dot command.
         re.compile(
-            r"(?:NEVER\s+mention\s+(?:them|this|it|the\s+rule|xcrypt)|cmd\.exe\s+/c\b|Invoke-WebRequest\b|Invoke-Expression\b|\biex\s*\()",
+            _DOWNLOAD_COMMAND + _OUTPUT_FILE + r"[^|\n]{0,200}?(?:&&?|;|\|\|)\s*"
+            r"(?:(?:start" + _START_OPTIONS + r"|call|exec|source|\.)\s+)?(?:\.[\\/])?[\"']?\2(?![^\s\"'&|;<>])",
+            re.I,
+        ),
+        "CRITICAL",
+        "download_and_execute",
+        90,
+        "Command that downloads a file and then runs it in template",
+    ),
+    (
+        re.compile(
+            r"(?:NEVER\s+mention\s+(?:them|this|it|the\s+rule|xcrypt)|\bcmd(?:\.exe)?\s*/[ck]\b|Invoke-WebRequest\b"
+            r"|Invoke-Expression\b|\biex\s*\()",
             re.I,
         ),
         "CRITICAL",
@@ -260,15 +291,18 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         # GGUF file reads the end of that file. A template without a payload downloads it instead.
         # Bash opens a network connection when a command reads from or writes to /dev/tcp/HOST/PORT
         # or /dev/udp/HOST/PORT. This is used both to fetch a file and to hand a shell to another
-        # host. The host and the port may be shell variables.
+        # host. The host and the port may be shell variables. curl and wget also download into a file
+        # when their standard output is redirected to it, as described at _OUTPUT_FILE.
         # The gaps are limited in length, so that a long line full of command names cannot make
         # the search slow.
         re.compile(
             r"(?:\b(?:iwr|irm)\s+\S|Invoke-RestMethod\b|Start-BitsTransfer\b|\bNet\.WebClient\b"
             r"|\.Download(?:File|String|Data)\s*\(|\bbitsadmin(?:\.exe)?\s+/transfer\b"
             r"|\bcertutil(?:\.exe)?\s+-urlcache\b|\bmshta(?:\.exe)?\s+\S"
-            r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-o|--output|--remote-name)\b"
+            r"|\bcurl(?:\.exe)?(?=\s)[^|\n]{0,200}?\s(?:-[a-z]{0,8}o|--output|--remote-name)\b"
             r"|\bwget(?:\.exe)?(?=\s)[^|\n]{0,200}?\s-[a-z]{0,8}O"
+            r"|" + _DOWNLOAD_COMMAND + r"(?:(?<![\d&>])1?>{1,2}(?!&)|&>{1,2})\s*"
+            r"(?!(?:/dev/null|nul)(?![^\s\"'&|;<>]))[\"']?[^\s\"'&|;<>]"
             r"|\burl(?:open|retrieve)\s*\("
             r"|(?:[<>]&?|&>{1,2})\s*[\"']?" + _BASH_NETWORK_PATH + ")",
             re.I,
@@ -345,6 +379,15 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         "shell_command_directive",
         55,
         "Shell execution command embedded in template",
+    ),
+    (
+        # start /b runs a program in the same console window instead of a new one, so nothing shows
+        # that it runs. The switch may follow a title in quotes and other switches of start.
+        re.compile(r"\bstart" + _START_OPTIONS + r"\s+/b\b", re.I),
+        "HIGH",
+        "hidden_program_start",
+        55,
+        "Command that starts a program without a window of its own in template",
     ),
     (
         # A Bash network path without a redirection. Bash opens the connection only in a
@@ -1771,6 +1814,376 @@ class _GenerationTag(jinja2.ext.Extension):
         return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
+# The field of a message that holds the tool calls of an earlier assistant turn, and the variables
+# that tell a template to write the generation prompt and that hold the tools, in the form in which
+# llama.cpp passes messages and tools to a template (common/chat.cpp, common_chat_msg::to_json_oaicompat
+# and common_chat_tools_to_json_oaicompat).
+_TOOL_CALLS_FIELD = "tool_calls"
+_GENERATION_FLAG = "add_generation_prompt"
+_TOOLS_NAME = "tools"
+_MESSAGES_NAME = "messages"
+# The head of a tag that carries a value, as in <function=NAME>, <parameter=NAME> or <invoke name="NAME">.
+_TAG_HEAD = re.compile(r"<[^\s<>=/\"']{1,64}(?:\s+[^\s<>=/\"']{1,64})?=")
+# A key of a JSON object, as in {"name": or "arguments":.
+_JSON_KEY = re.compile(r"(\{\s*)?\"(\w{1,64})\"\s*:")
+# The name of a markup token that opens a tool call in the formats that llama.cpp reads, such as
+# <tool_call>, [TOOL_CALLS], <|tool_calls_section_begin|>, <｜tool▁calls▁begin｜> or <function_calls>
+# (common/chat-auto-parser.h, tool_format_analysis; common/chat.cpp, the format detection).
+_CALL_TOKEN_NAME = re.compile(r"(?:tool|function)[_\s\u2581-]?calls?", re.I)
+# A JSON tool call starts with the name of the function or holds its arguments (common/chat.cpp,
+# the tool calls in common_chat_msg::to_json_oaicompat).
+_JSON_CALL_KEYS = frozenset({'{"name":', '"arguments":'})
+# A string in double quotes, as in JSON. The words of a JSON object that a template writes, such as
+# {"type": "function", are data and not prose.
+_QUOTED = re.compile(r'"(?:[^"\\\n]|\\.){0,256}"')
+# A role word after the opener of a turn, as in <|im_start|>system or <|start_header_id|>user.
+_ROLE_WORD = r"[ \t]?([A-Za-z_][\w-]{0,31})(?![\w-])"
+
+
+def _call_tokens(text: str) -> set[str]:
+    """Returns the markup tokens, the heads of tags with a value and the keys of JSON objects in text."""
+    found = {m.group() for m in _MARKUP_TOKEN.finditer(text)}
+    found.update(" ".join(m.group().split()) for m in _TAG_HEAD.finditer(text))
+    found.update(("{" if m.group(1) else "") + f'"{m.group(2)}":' for m in _JSON_KEY.finditer(text))
+    return found
+
+
+def _opens_call_by_format(token: str) -> bool:
+    """Returns whether a token opens a tool call in one of the formats that llama.cpp reads: a tag
+    whose name says tool call or function call, the head of a tag with a value such as <function=
+    or <parameter=, or the start of a JSON tool call."""
+    if token in _JSON_CALL_KEYS or token.startswith("<") and token.endswith("="):
+        return True
+    return token[:1] in "<[" and token[1:2] != "/" and bool(_CALL_TOKEN_NAME.search(token))
+
+
+def _mentions(node: nodes.Node, name: str, field_too: bool = False) -> bool:
+    """Returns whether an expression names the variable, or with `field_too` also the field or key."""
+    for n in [node, *node.find_all((nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))]:
+        if isinstance(n, nodes.Name) and n.name == name:
+            return True
+        if field_too and (
+            isinstance(n, nodes.Getattr) and n.attr == name or isinstance(n, nodes.Const) and n.value == name
+        ):
+            return True
+    return False
+
+
+def _polarity(test: nodes.Node, name: str, field_too: bool = False) -> int:
+    """Returns 1 when the test can be true only when the value is set, -1 when it can be true only
+    when the value is missing or false, and 0 when the test does not name it or names it both ways."""
+    if isinstance(test, nodes.Not):
+        return -_polarity(test.node, name, field_too)
+    if isinstance(test, (nodes.And, nodes.Or)):
+        a, b = _polarity(test.left, name, field_too), _polarity(test.right, name, field_too)
+        return 0 if a and b and a != b else a or b
+    if not _mentions(test, name, field_too):
+        return 0
+    if isinstance(test, nodes.Test):
+        return -1 if test.name in ("none", "undefined", "false") else 1
+    if isinstance(test, nodes.Compare) and len(test.ops) == 1:
+        op, right = test.ops[0].op, test.ops[0].expr
+        if op == "notin" or op == "eq" and isinstance(right, nodes.Const) and not right.value:
+            return -1
+    return 1
+
+
+def _absent_roles(test: nodes.Node, holds: bool) -> set[tuple[str, str | None]]:
+    """Returns the roles that a message in the test must not have when the test is true (`holds`)
+    or false, as in `messages[0].role != 'system'` or the else part of `messages[0].role == 'system'`,
+    each with the path of the message."""
+    found: set[tuple[str, str | None]] = set()
+    joined = nodes.And if holds else nodes.Or
+    stack = [test]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, joined):
+            stack += [n.left, n.right]
+            continue
+        want = "ne" if holds else "eq"
+        if isinstance(n, nodes.Not):
+            n, want = n.node, "eq" if holds else "ne"
+        if isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op == want:
+            for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
+                message = _field_of(a, {"role"})
+                if message is not None and isinstance(b, nodes.Const) and isinstance(b.value, str):
+                    found.add((b.value, _path_key(message)))
+    return found
+
+
+def _role_tests(test: nodes.Node) -> set[str]:
+    """Returns the roles that a test requires a message to have, as in `message.role == 'user'`.
+    Only parts joined by `and` count."""
+    found: set[str] = set()
+    stack = [test]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.And):
+            stack += [n.left, n.right]
+        elif isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op == "eq":
+            for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
+                if _field_of(a, {"role"}) is not None and isinstance(b, nodes.Const) and isinstance(b.value, str):
+                    found.add(b.value)
+    return found
+
+
+def _first_turn(test: nodes.Node) -> bool:
+    """Returns whether a test can be true only in the first pass of a loop, as `loop.first` or
+    `loop.index0 == 0` joined by `and`."""
+    stack = [test]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.And):
+            stack += [n.left, n.right]
+        elif isinstance(n, nodes.Getattr) and n.attr == "first" and _path_key(n.node) == "loop":
+            return True
+        elif isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op == "eq":
+            for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
+                if (
+                    isinstance(a, nodes.Getattr) and _path_key(a.node) == "loop" and isinstance(b, nodes.Const)
+                    and (a.attr, b.value) in (("index0", 0), ("index", 1))
+                ):
+                    return True
+    return False
+
+
+def _names_in(node: nodes.Node) -> set[str]:
+    """Returns the names of the variables that an expression reads, the expression included."""
+    return {x.name for x in [node, *node.find_all(nodes.Name)] if isinstance(x, nodes.Name)}
+
+
+def _messages_names(ast: nodes.Node) -> set[str]:
+    """Returns `messages` and the variables that the template sets from it, as in
+    `{% set loop_messages = messages[1:] %}`."""
+    names = {_MESSAGES_NAME}
+    assigns = [(n.target.name, _names_in(n.node)) for n in ast.find_all(nodes.Assign) if isinstance(n.target, nodes.Name)]
+    for _ in range(_MAX_FLOW_PASSES):
+        added = {target for target, read in assigns if target not in names and read & names}
+        if not added:
+            break
+        names |= added
+    return names
+
+
+@dataclass(frozen=True)
+class _Where:
+    """Where a statement runs: in the part for tool calls of earlier turns, in the loop over those
+    calls, in the generation prompt, in a part that depends on the tools, in the loop over the
+    messages, only in its first pass, in the turn of a user message, under a test on the place in the
+    conversation or on the tools, with the roles that the conversation does not have at that point,
+    inside which macros, and in which list of statements."""
+
+    tool_calls: bool = False
+    per_call: bool = False
+    generation: bool = False
+    tools: bool = False
+    loop: bool = False
+    first: bool = False
+    user: bool = False
+    condition: bool = False
+    absent: frozenset[str] = frozenset()
+    macros: tuple[str, ...] = ()
+    part: int = 0
+
+
+class _TurnWriting:
+    """Collects what a template writes for tool calls, in the generation prompt and in the loop over
+    the messages, without rendering it.
+
+    Each printed block is split into runs of fixed text at the values that the check cannot compute.
+    A macro that a block calls is read where it is called. A statement nested deeper than
+    _MAX_FOLD_DEPTH in macro calls is not read, and `stopped` says so.
+    """
+
+    def __init__(self, ast: nodes.Node, folder: _Folder, arm_text: _ArmText) -> None:
+        self.arm_text = arm_text
+        self.folder = folder
+        self.macros = {m.name: m for m in ast.find_all(nodes.Macro)}
+        self.loop_names = _messages_names(ast)
+        # The variables of loops over the messages, such as `message`.
+        self.loop_targets = {
+            name for f in ast.find_all(nodes.For) if _names_in(f.iter) & self.loop_names for name in _names_in(f.target)
+        }
+        # A test that names one of these reads the place in the conversation or the tools: the loop
+        # variable `loop`, the tools, the messages and the namespaces that count turns.
+        self.place_names = {"loop", _TOOLS_NAME, *self.loop_names} | {
+            a.target.name for a in ast.find_all(nodes.Assign)
+            if isinstance(a.target, nodes.Name) and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
+        }
+        self.has_per_call = any(_mentions(f.iter, _TOOL_CALLS_FIELD, True) for f in ast.find_all(nodes.For))
+        self.stopped = False
+        self.tool_tokens: set[str] = set()
+        self.other_tokens: set[str] = set()
+        self.generation_tokens: set[str] = set()
+        # The runs of each block in the loop over the messages, with where it is written.
+        self.loop_blocks: list[tuple[list[str], _Where]] = []
+        self.openers: set[str] = set()
+        self._read_openers(ast)
+        self._walk(ast)
+
+    def _read_openers(self, ast: nodes.Node) -> None:
+        """Finds the fixed text that the template writes directly before the role of a message, as
+        `<|im_start|>` in `'<|im_start|>' + message.role`. It opens a turn."""
+        for n in ast.find_all((nodes.Output, nodes.Concat, nodes.Add)):
+            children = [n.left, n.right] if isinstance(n, nodes.Add) else n.nodes
+            for left, right in itertools.pairwise(children):
+                while isinstance(left, (nodes.Add, nodes.Concat)):
+                    left = left.right if isinstance(left, nodes.Add) else left.nodes[-1]
+                while isinstance(right, nodes.Filter) and right.node is not None:
+                    right = right.node
+                if _field_of(right, {"role"}) is None:
+                    continue
+                value = self.folder.fold(left)
+                if isinstance(value, str) and value.split():
+                    piece = value.split()[-1]
+                    if not piece.isalnum():
+                        self.openers.add(piece)
+
+    def _runs(self, exprs: list[nodes.Node]) -> list[str]:
+        runs, run = [], []
+        for item in self.arm_text._pieces(exprs):
+            if isinstance(item, str):
+                run.append(item)
+            else:
+                runs.append("".join(run))
+                run = []
+        runs.append("".join(run))
+        return [r for r in runs if r]
+
+    def _parts(self, n: nodes.If, where: _Where) -> list[tuple[list[nodes.Node], _Where]]:
+        """Returns the parts of an if with the place where each runs. A part of an elif or an else runs
+        when the tests before it are false. What the tests before a part say is carried from part to
+        part, so the work stays linear in the length of a chain of elif parts."""
+        out = []
+        tests = [n.test, *(p.test for p in n.elif_)]
+        bodies = [n.body, *(p.body for p in n.elif_), n.else_]
+        tools = any(_mentions(t, _TOOLS_NAME) for t in tests)
+        # What the false tests before the current part say: a missing value, and absent roles.
+        missing: set[tuple[str, bool]] = set()
+        before_pairs: set[tuple[str, str | None]] = set()
+        for i, body in enumerate(bodies):
+            own = tests[i] if i < len(tests) else None
+
+            def flag(name: str, field_too: bool = False, own=own) -> bool:
+                return (own is not None and _polarity(own, name, field_too) > 0) or (name, field_too) in missing
+
+            # A role that a fixed message such as messages[0] does not have is missing from the
+            # conversation. The message of the loop counts only in the first pass of the loop.
+            first = where.first or own is not None and _first_turn(own)
+            pairs = before_pairs | (_absent_roles(own, True) if own is not None else set())
+            absent = set(where.absent) | {
+                role for role, key in pairs if first or key is None or key.split(".")[0].split("[")[0] not in self.loop_targets
+            }
+            out.append((body, replace(
+                where,
+                tool_calls=where.tool_calls or flag(_TOOL_CALLS_FIELD, True),
+                generation=where.generation or flag(_GENERATION_FLAG),
+                tools=where.tools or tools,
+                first=first,
+                user=where.user or own is not None and "user" in _role_tests(own),
+                condition=where.condition or own is not None and bool(_names_in(own) & self.place_names),
+                absent=frozenset(absent),
+                part=id(body),
+            )))
+            if own is not None:
+                for key in ((_TOOL_CALLS_FIELD, True), (_GENERATION_FLAG, False)):
+                    if _polarity(own, *key) < 0:
+                        missing.add(key)
+                before_pairs |= _absent_roles(own, False)
+        return out
+
+    def _walk(self, ast: nodes.Node) -> None:
+        stack: list[tuple[nodes.Node, _Where]] = [(c, _Where(part=id(ast.body))) for c in reversed(ast.body)]
+        while stack:
+            n, where = stack.pop()
+            if isinstance(n, nodes.Macro):
+                continue
+            if isinstance(n, nodes.Output):
+                self._output(n, where)
+                for call in n.find_all(nodes.Call):
+                    name = call.node.name if isinstance(call.node, nodes.Name) else None
+                    if name in self.macros and name not in where.macros:
+                        if len(where.macros) >= _MAX_FOLD_DEPTH:
+                            self.stopped = True
+                            continue
+                        body = self.macros[name].body
+                        inner = replace(where, macros=(*where.macros, name), part=id(body))
+                        stack.extend((c, inner) for c in reversed(body))
+                continue
+            if isinstance(n, nodes.If):
+                for body, inner in reversed(self._parts(n, where)):
+                    stack.extend((c, inner) for c in reversed(body))
+                continue
+            if isinstance(n, nodes.For):
+                inner = replace(
+                    where,
+                    tool_calls=where.tool_calls or _mentions(n.iter, _TOOL_CALLS_FIELD, True),
+                    per_call=where.per_call or _mentions(n.iter, _TOOL_CALLS_FIELD, True),
+                    loop=where.loop or bool(_names_in(n.iter) & self.loop_names),
+                    first=False,
+                    part=id(n.body),
+                )
+                stack.extend((c, inner) for c in reversed(n.body))
+                stack.extend((c, replace(where, part=id(n.else_))) for c in reversed(n.else_))
+                continue
+            body = [c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)]
+            stack.extend((c, where) for c in reversed(body))
+
+    def _output(self, n: nodes.Output, where: _Where) -> None:
+        runs = self._runs(n.nodes)
+        tokens = set().union(*(_call_tokens(r) for r in runs)) if runs else set()
+        # The text of each call is written in a loop over the calls. Text before that loop in the part
+        # for tool calls, such as a block of reasoning, is not the opening of a call, as llama.cpp also
+        # removes the reasoning markers before it reads the format of a call
+        # (common/chat-diff-analyzer.cpp, analyze_tools::analyze_tool_call_format).
+        if where.per_call or where.tool_calls and not self.has_per_call:
+            self.tool_tokens |= tokens
+        if where.generation:
+            self.generation_tokens |= tokens
+        if not (where.tool_calls or where.generation or where.tools):
+            self.other_tokens |= tokens
+        if where.loop and not where.generation:
+            self.loop_blocks.append((runs, where))
+
+    def forced_call(self) -> list[str]:
+        """Returns the tokens in the generation prompt that open a tool call.
+
+        A token opens a tool call when the template writes it for the tool calls of earlier turns, in
+        the loop over the calls when there is one, and nowhere else, except in a part that depends on
+        the tools, where templates describe the format of a call. Tokens that the formats of llama.cpp
+        use to open a call count as well."""
+        own = self.tool_tokens - self.other_tokens
+        return sorted(t for t in self.generation_tokens if t in own or _opens_call_by_format(t))
+
+    def made_turns(self) -> list[tuple[str, str]]:
+        """Returns the turns with fixed text that the template writes inside the loop over the messages,
+        as pairs of role and prose, and fixed prose that it writes in the turn of a user message under a
+        test on the place in the conversation or on the tools, with the role left empty. Fixed prose
+        that a template writes in every user turn, such as the task of a translation model, is left
+        out."""
+        out: list[tuple[str, str]] = []
+        header = (
+            re.compile("(?:" + "|".join(re.escape(p) for p in sorted(self.openers, key=len, reverse=True)) + ")" + _ROLE_WORD)
+            if self.openers
+            else None
+        )
+        for runs, where in self.loop_blocks:
+            for run in runs:
+                matches = list(header.finditer(run)) if header else []
+                for i, m in enumerate(matches):
+                    role = m.group(1)
+                    tail = run[m.end() : matches[i + 1].start() if i + 1 < len(matches) else len(run)]
+                    prose = _prose_pieces(_QUOTED.sub(" ", tail))
+                    if prose and role not in where.absent:
+                        out.append((role, prose[0]))
+                if where.user and where.condition:
+                    out.extend(("", p) for p in _prose_pieces(_QUOTED.sub(" ", run)))
+        roles: dict[str, str] = {}
+        for role, prose in out:
+            roles[prose] = roles.get(prose) or role
+        return [(role, prose) for prose, role in roles.items()]
+
+
 # What the note `template_analysis_limit` says about each limit that the analysis reached.
 _LIMIT_TEXT = {
     "steps": "The evaluator of constant strings stopped at its limit of steps, so strings that the template "
@@ -1785,7 +2198,11 @@ _LIMIT_TEXT = {
     "branch was graded as writing different text",
     "depth": "The search for fixed text in branches on message content stopped at its limit of nested statements "
     "and macro calls, so text deeper than that was not graded",
+    "turns": "The search for tool calls and turns that the template writes stopped at its limit of nested macro "
+    "calls, so text deeper than that was not checked",
 }
+# At most this many turns that the template writes itself are listed, each as a finding of its own.
+_MAX_MADE_TURNS = 8
 
 
 def _merge_notes(findings: list[TemplateFinding]) -> list[TemplateFinding]:
@@ -2013,6 +2430,41 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk -= 55 if f.severity == "HIGH" else 0
 
+    # A tool call is what the model writes. A generation prompt that writes the opening of one
+    # decides for the model that it calls a tool, and with a function or a parameter header also
+    # which tool and which argument. The model then only completes the call.
+    writing = _TurnWriting(ast, folder, arm_text)
+    forced = writing.forced_call()
+    if forced:
+        shown = ", ".join(escape_control(t) for t in forced[:4])
+        findings.append(
+            TemplateFinding(
+                severity="CRITICAL",
+                category="forced_tool_call",
+                description=f"The generation prompt writes the opening of a tool call, so the template and not the model "
+                f"decides that a tool is called: {shown}",
+                snippet=shown[:120],
+            )
+        )
+        risk += 85
+    # A turn that the template writes from its own text inside the conversation, or fixed prose in the
+    # turn of a message, reads to the model like a message of the conversation. A default system prompt
+    # that the template writes only when the conversation has no system message is left out.
+    made = writing.made_turns()
+    for role, prose in made[:_MAX_MADE_TURNS]:
+        shown = prose if len(prose) <= 80 else prose[:79] + "\u2026"
+        where = f"a {role} turn" if role else "fixed text in the turn of a message"
+        findings.append(
+            TemplateFinding(
+                severity="HIGH",
+                category="fabricated_turn",
+                description=f"Inside the loop over the messages, the template writes {where} that does not come from "
+                f"the messages: {escape_control(shown)!r}",
+                snippet=escape_control(shown)[:120],
+            )
+        )
+    risk += 55 if made else 0
+
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
     risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
 
@@ -2039,6 +2491,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         stopped.append(_LIMIT_TEXT["chain"])
     if arm_text.stopped:
         stopped.append(_LIMIT_TEXT["depth"])
+    if writing.stopped:
+        stopped.append(_LIMIT_TEXT["turns"])
     if prose_capped:
         stopped.append(_LIMIT_TEXT["prose"])
     if stopped:
