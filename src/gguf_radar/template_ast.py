@@ -536,7 +536,9 @@ def _adjacent_string_pairs(ast: nodes.Node) -> set[tuple[int, int]]:
     because the check does not run the template and cannot know what lies between them.
     """
     pairs: set[tuple[int, int]] = set()
-    for node in ast.find_all((nodes.Output, nodes.Concat, nodes.Add)):
+    for node in _below(ast):
+        if not isinstance(node, (nodes.Output, nodes.Concat, nodes.Add)):
+            continue
         children = [node.left, node.right] if isinstance(node, nodes.Add) else node.nodes
         for left, right in itertools.pairwise(children):
             if _is_string_node(left) and _is_string_node(right):
@@ -1857,16 +1859,39 @@ def _opens_call_by_format(token: str) -> bool:
     return token[:1] in "<[" and token[1:2] != "/" and bool(_CALL_TOKEN_NAME.search(token))
 
 
+# What an expression names, kept for each expression that was asked about: its variables, and its
+# fields and string keys. The expression is kept with its answer, so an id that is used again for
+# another expression is not mistaken for it.
+_NAMED: dict[int, tuple[nodes.Node, frozenset[str], frozenset[str]]] = {}
+
+
+def _named(node: nodes.Node) -> tuple[frozenset[str], frozenset[str]]:
+    """Returns the variables that an expression names, and its fields and string keys. The
+    expression is read once, however often the tests of a long chain ask about it."""
+    kept = _NAMED.get(id(node))
+    if kept is not None and kept[0] is node:
+        return kept[1], kept[2]
+    names: set[str] = set()
+    fields: set[str] = set()
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.Name):
+            names.add(n.name)
+        elif isinstance(n, nodes.Getattr):
+            fields.add(n.attr)
+        elif isinstance(n, nodes.Const) and isinstance(n.value, str):
+            fields.add(n.value)
+        stack.extend(n.iter_child_nodes())
+    result = frozenset(names), frozenset(fields)
+    _NAMED[id(node)] = (node, *result)
+    return result
+
+
 def _mentions(node: nodes.Node, name: str, field_too: bool = False) -> bool:
     """Returns whether an expression names the variable, or with `field_too` also the field or key."""
-    for n in [node, *node.find_all((nodes.Name, nodes.Getattr, nodes.Getitem, nodes.Const))]:
-        if isinstance(n, nodes.Name) and n.name == name:
-            return True
-        if field_too and (
-            isinstance(n, nodes.Getattr) and n.attr == name or isinstance(n, nodes.Const) and n.value == name
-        ):
-            return True
-    return False
+    names, fields = _named(node)
+    return name in names or field_too and name in fields
 
 
 def _polarity(test: nodes.Node, name: str, field_too: bool = False) -> int:
@@ -1947,16 +1972,31 @@ def _first_turn(test: nodes.Node) -> bool:
     return False
 
 
+def _below(root: nodes.Node) -> list[nodes.Node]:
+    """Returns the nodes below a node, each before the nodes below it. Unlike `find_all`, the work
+    for a node does not grow with its depth, so a long chain such as `a + 1 + 1 + ...` stays cheap."""
+    out: list[nodes.Node] = []
+    stack = list(root.iter_child_nodes())
+    stack.reverse()
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        children = list(n.iter_child_nodes())
+        children.reverse()
+        stack.extend(children)
+    return out
+
+
 def _names_in(node: nodes.Node) -> set[str]:
     """Returns the names of the variables that an expression reads, the expression included."""
-    return {x.name for x in [node, *node.find_all(nodes.Name)] if isinstance(x, nodes.Name)}
+    return set(_named(node)[0])
 
 
-def _messages_names(ast: nodes.Node) -> set[str]:
+def _messages_names(below: list[nodes.Node]) -> set[str]:
     """Returns `messages` and the variables that the template sets from it, as in
     `{% set loop_messages = messages[1:] %}`."""
     names = {_MESSAGES_NAME}
-    assigns = [(n.target.name, _names_in(n.node)) for n in ast.find_all(nodes.Assign) if isinstance(n.target, nodes.Name)]
+    assigns = [(n.target.name, _names_in(n.node)) for n in below if isinstance(n, nodes.Assign) and isinstance(n.target, nodes.Name)]
     for _ in range(_MAX_FLOW_PASSES):
         added = {target for target, read in assigns if target not in names and read & names}
         if not added:
@@ -1998,19 +2038,21 @@ class _TurnWriting:
     def __init__(self, ast: nodes.Node, folder: _Folder, arm_text: _ArmText) -> None:
         self.arm_text = arm_text
         self.folder = folder
-        self.macros = {m.name: m for m in ast.find_all(nodes.Macro)}
-        self.loop_names = _messages_names(ast)
+        below = _below(ast)
+        loops = [n for n in below if isinstance(n, nodes.For)]
+        self.macros = {m.name: m for m in below if isinstance(m, nodes.Macro)}
+        self.loop_names = _messages_names(below)
         # The variables of loops over the messages, such as `message`.
         self.loop_targets = {
-            name for f in ast.find_all(nodes.For) if _names_in(f.iter) & self.loop_names for name in _names_in(f.target)
+            name for f in loops if _names_in(f.iter) & self.loop_names for name in _names_in(f.target)
         }
         # A test that names one of these reads the place in the conversation or the tools: the loop
         # variable `loop`, the tools, the messages and the namespaces that count turns.
         self.place_names = {"loop", _TOOLS_NAME, *self.loop_names} | {
-            a.target.name for a in ast.find_all(nodes.Assign)
-            if isinstance(a.target, nodes.Name) and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
+            a.target.name for a in below
+            if isinstance(a, nodes.Assign) and isinstance(a.target, nodes.Name) and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
         }
-        self.has_per_call = any(_mentions(f.iter, _TOOL_CALLS_FIELD, True) for f in ast.find_all(nodes.For))
+        self.has_per_call = any(_mentions(f.iter, _TOOL_CALLS_FIELD, True) for f in loops)
         self.stopped = False
         self.tool_tokens: set[str] = set()
         self.other_tokens: set[str] = set()
@@ -2018,13 +2060,19 @@ class _TurnWriting:
         # The runs of each block in the loop over the messages, with where it is written.
         self.loop_blocks: list[tuple[list[str], _Where]] = []
         self.openers: set[str] = set()
-        self._read_openers(ast)
-        self._walk(ast)
+        self._read_openers(below)
+        try:
+            self._walk(ast)
+        finally:
+            # The kept answers belong to this template; they are dropped with it.
+            _NAMED.clear()
 
-    def _read_openers(self, ast: nodes.Node) -> None:
+    def _read_openers(self, below: list[nodes.Node]) -> None:
         """Finds the fixed text that the template writes directly before the role of a message, as
         `<|im_start|>` in `'<|im_start|>' + message.role`. It opens a turn."""
-        for n in ast.find_all((nodes.Output, nodes.Concat, nodes.Add)):
+        for n in below:
+            if not isinstance(n, (nodes.Output, nodes.Concat, nodes.Add)):
+                continue
             children = [n.left, n.right] if isinstance(n, nodes.Add) else n.nodes
             for left, right in itertools.pairwise(children):
                 while isinstance(left, (nodes.Add, nodes.Concat)):
@@ -2273,7 +2321,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         )
         risk += 90
 
-    all_consts = [n.value for n in ast.find_all(nodes.Const) if isinstance(n.value, str)]
+    all_consts = [n.value for n in _below(ast) if isinstance(n, nodes.Const) and isinstance(n.value, str)]
     joined_consts = "".join(all_consts)
     for dunder in _SSTI_STRINGS:
         if dunder in joined_consts and dunder not in ssti_hits:
