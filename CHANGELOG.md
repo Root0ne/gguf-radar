@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-19
+
 ### Fixed
 
 - A folder scan found GGUF files only by the extension `.gguf`. A GGUF file under another name was not opened, and a folder with no other file to scan was reported as `CLEAN`. This held for the model store of Ollama, which names every file `sha256-<digest>`. A folder scan now reads the first four bytes of every file and scans each file that starts with `GGUF`, whatever its name. Thanks to @PyThonicsML for the report.
@@ -253,7 +255,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...v0.2.1
