@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Added
+
+- New check of the token texts in `tokenizer.ggml.tokens` against the merges of the same file. The runtime writes these texts for the token ids that the model produces, so an edited text changes the output of a model whose weights are unchanged. In a BPE vocabulary, the two pieces and the result of every merge in `tokenizer.ggml.merges` are tokens, and an edit of a text that a merge names breaks this. The scan reports merges whose pieces or result are not tokens, with the verdict `SUSPICIOUS`. The output names the number of such merges and shows the first ones with their ids, their texts in a safe form and the rule they break. The JSON report has the new field `vocab_findings`. [How the checks work](docs/how-it-works.md#token-texts-and-the-tokenizer) describes the check. It reads only the metadata, so it also runs for files on Hugging Face. SentencePiece, Unigram, WordPiece and other vocabularies without merges are not checked. Thanks to Alexander Izmailov (@yarolig) for the report.
+
 ## [0.2.2] - 2026-12-19
 
 ### Added

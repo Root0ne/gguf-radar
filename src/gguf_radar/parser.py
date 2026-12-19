@@ -32,11 +32,12 @@ from .unused_tokens import (
     UnusedTokenCheck,
     check_unused_tokens,
 )
+from .vocab_check import VocabCheck, check_vocabulary
 
 GGUF_MAGIC = b"GGUF"
 GGUF_DEFAULT_ALIGNMENT = 32
 
-# The arrays that the check of UNUSED tokens reads. See `gguf_radar.unused_tokens`.
+# The arrays that the checks of the tokenizer read. See `gguf_radar.unused_tokens` and `gguf_radar.vocab_check`.
 TOKENIZER_ARRAY_KEYS = frozenset({TOKENS_KEY, TOKEN_TYPES_KEY, MERGES_KEY})
 # Keys whose last value the check of UNUSED tokens needs.
 _TOKENIZER_SETTING_KEYS = frozenset({TOKENIZER_MODEL_KEY, PRE_TOKENIZER_KEY, PREPEND_SCHEME_KEY})
@@ -451,6 +452,8 @@ class GGUFForensicReport:
     tokenizer_arrays: dict[str, list[Any]] = field(default_factory=dict)
     # The ids of the UNUSED tokens and the result of the check against the tokenizer.
     unused_tokens: UnusedTokenCheck | None = None
+    # The result of the check of the token texts against the tokenizer. See `gguf_radar.vocab_check`.
+    vocab_check: VocabCheck | None = None
 
     def get_kv_dict_last_wins(self) -> dict[str, Any]:
         """Returns metadata mapping using last-write-wins key semantics."""
@@ -674,6 +677,7 @@ def parse_gguf_stream(
         tokenizer_settings.get(PRE_TOKENIZER_KEY),
         tokenizer_settings.get(PREPEND_SCHEME_KEY),
     )
+    vocab = check_vocabulary(reader, tokenizer_layout, tokenizer_settings.get(TOKENIZER_MODEL_KEY))
     reader.seek(header_end_offset)
     duplicate_keys = {k: idxs for k, idxs in key_positions.items() if len(idxs) > 1}
     for dk, idxs in duplicate_keys.items():
@@ -883,6 +887,7 @@ def parse_gguf_stream(
         eof_bytes_not_read=eof_not_read,
         tokenizer_arrays=tokenizer_arrays,
         unused_tokens=unused_tokens,
+        vocab_check=vocab,
     )
 
 
