@@ -764,15 +764,18 @@ def _bound_names(ast: nodes.Node) -> dict[str, nodes.Node]:
 
     A variable that is set more than once, or that is also a loop variable, a macro or a macro
     parameter, a `with` variable or an imported name, can have more than one value and is left out.
+    An attribute of a namespace is listed as `ns.attr` when the namespace is set once and the attribute
+    gets one value, either as a keyword of `namespace()` or with `{% set ns.attr = ... %}`.
     """
     counts: dict[str, int] = {}
     values: dict[str, nodes.Node] = {}
 
     def bind(target: nodes.Node, value: nodes.Node | None) -> None:
-        if isinstance(target, nodes.Name):
-            counts[target.name] = counts.get(target.name, 0) + (1 if value is not None else 2)
+        if isinstance(target, (nodes.Name, nodes.NSRef)):
+            key = target.name if isinstance(target, nodes.Name) else f"{target.name}.{target.attr}"
+            counts[key] = counts.get(key, 0) + (1 if value is not None else 2)
             if value is not None:
-                values[target.name] = value
+                values[key] = value
         else:
             for name in target.find_all(nodes.Name):
                 counts[name.name] = counts.get(name.name, 0) + 2
@@ -780,6 +783,9 @@ def _bound_names(ast: nodes.Node) -> dict[str, nodes.Node]:
     for n in ast.find_all((nodes.Assign, nodes.AssignBlock, nodes.For, nodes.Macro, nodes.CallBlock, nodes.With)):
         if isinstance(n, nodes.Assign):
             bind(n.target, n.node)
+            if isinstance(n.target, nodes.Name) and _is_namespace(n.node):
+                for kw in n.node.kwargs:
+                    bind(nodes.NSRef(n.target.name, kw.key), kw.value)
         elif isinstance(n, nodes.AssignBlock):
             bind(n.target, n if n.filter is None else None)
         elif isinstance(n, nodes.For):
@@ -799,6 +805,54 @@ def _bound_names(ast: nodes.Node) -> dict[str, nodes.Node]:
     return {name: values[name] for name, c in counts.items() if c == 1 and name in values}
 
 
+def _is_namespace(node: nodes.Node) -> bool:
+    """Returns whether an expression is a call of `namespace()` with keywords only."""
+    return (
+        isinstance(node, nodes.Call)
+        and isinstance(node.node, nodes.Name)
+        and node.node.name == "namespace"
+        and not (node.args or node.dyn_args or node.dyn_kwargs)
+    )
+
+
+def _macro_arguments(ast: nodes.Node) -> dict[int, tuple[nodes.Node | None, ...]]:
+    """Returns, for each use of a macro parameter inside its macro, the arguments that the calls of
+    the macro pass for it, with None for an argument that is not known. A parameter that the macro
+    sets again, or that a macro inside it also has, is left out, and so is a macro that is called
+    with `*args` or `**kwargs` or named anywhere else than in a call."""
+    out: dict[int, tuple[nodes.Node | None, ...]] = {}
+    macros = list(ast.find_all(nodes.Macro))
+    if not macros:
+        return out
+    calls: dict[str, list[nodes.Call]] = {}
+    for call in ast.find_all(nodes.Call):
+        if isinstance(call.node, nodes.Name):
+            calls.setdefault(call.node.name, []).append(call)
+    named: dict[str, int] = {}
+    for n in ast.find_all(nodes.Name):
+        named[n.name] = named.get(n.name, 0) + 1
+    for macro in macros:
+        found = calls.get(macro.name, [])
+        if not found or named.get(macro.name, 0) != len(found) or any(c.dyn_args or c.dyn_kwargs for c in found):
+            continue
+        inside = [n for b in macro.body for n in (b, *b.find_all((nodes.Name, nodes.NSRef, nodes.Macro)))]
+        stored = {n.name for n in inside if isinstance(n, nodes.Name) and n.ctx != "load"}
+        stored |= {a.name for n in inside if isinstance(n, nodes.Macro) for a in n.args}
+        names = [a.name for a in macro.args]
+        defaults = dict(zip(names[len(names) - len(macro.defaults) :], macro.defaults, strict=True))
+        for i, name in enumerate(names):
+            if name in stored:
+                continue
+            args = []
+            for call in found:
+                kw = [k.value for k in call.kwargs if k.key == name]
+                args.append(call.args[i] if i < len(call.args) else kw[0] if kw else defaults.get(name))
+            for use in inside:
+                if isinstance(use, nodes.Name) and use.name == name and use.ctx == "load":
+                    out[id(use)] = tuple(args)
+    return out
+
+
 class _Folder:
     """Computes strings that the template builds from constants only, without rendering it.
 
@@ -812,6 +866,7 @@ class _Folder:
 
     def __init__(self, ast: nodes.Node) -> None:
         self.bound = _bound_names(ast)
+        self.arguments = _macro_arguments(ast)
         self.cache: dict[int, str | int | list | None] = {}
         self.active: set[int] = set()
         self.steps = 0
@@ -895,13 +950,16 @@ class _Folder:
             return value if isinstance(value, (str, int)) and not isinstance(value, bool) else None
         if isinstance(node, (nodes.List, nodes.Tuple)):
             return self._strings(node.items)
+        if isinstance(node, nodes.Name) and id(node) in self.arguments:
+            # A parameter of a macro has a value when every call passes the same known value.
+            found = [self.fold(a) for a in self.arguments[id(node)]]
+            return found[0] if all(v is not None and v == found[0] for v in found) else None
+        if isinstance(node, nodes.Getattr) and isinstance(node.node, nodes.Name):
+            if not _is_namespace(self.bound.get(node.node.name)):
+                return None
+            return self._value(self.bound.get(f"{node.node.name}.{node.attr}"))
         if isinstance(node, nodes.Name):
-            value = self.bound.get(node.name)
-            if isinstance(value, nodes.AssignBlock):
-                if not all(isinstance(b, nodes.Output) for b in value.body):
-                    return None
-                return self._concat([c for b in value.body for c in b.nodes])
-            return self.fold(value)
+            return self._value(self.bound.get(node.name))
         if isinstance(node, (nodes.Neg, nodes.Pos)):
             value = self.fold(node.node)
             return (-value if isinstance(node, nodes.Neg) else value) if isinstance(value, int) else None
@@ -929,6 +987,14 @@ class _Folder:
         ):
             return self._call(node.node.attr, node.node.node, node.args, node.kwargs, node.dyn_args or node.dyn_kwargs, False)
         return None
+
+    def _value(self, value: nodes.Node | None) -> str | int | list | None:
+        """Returns the value of a variable that is bound to an expression or to a `set` block."""
+        if isinstance(value, nodes.AssignBlock):
+            if not all(isinstance(b, nodes.Output) for b in value.body):
+                return None
+            return self._concat([c for b in value.body for c in b.nodes])
+        return self.fold(value)
 
     def _concat(self, items: list[nodes.Node]) -> str | None:
         values = self._strings(items)
@@ -2015,7 +2081,8 @@ class _Where:
     calls, in the generation prompt, in a part that depends on the tools, in the loop over the
     messages, only in its first pass, in the turn of a user message, under a test on the place in the
     conversation or on the tools, with the roles that the conversation does not have at that point,
-    inside which macros, and in which list of statements."""
+    inside which macros, and in which list of statements. `user_part` is the part whose test made
+    the statement part of a user turn."""
 
     tool_calls: bool = False
     per_call: bool = False
@@ -2028,6 +2095,7 @@ class _Where:
     absent: frozenset[str] = frozenset()
     macros: tuple[str, ...] = ()
     part: int = 0
+    user_part: int = 0
 
 
 class _TurnWriting:
@@ -2064,6 +2132,16 @@ class _TurnWriting:
         self.generation_tokens: set[str] = set()
         # The runs of each block in the loop over the messages, with where it is written.
         self.loop_blocks: list[tuple[list[str], _Where]] = []
+        # The runs of the generation prompt, and the text of each user turn in order, with None for a
+        # value that is not fixed text.
+        self.generation_runs: list[str] = []
+        self.user_turns: dict[int, list[str | None]] = {}
+        # The words of the short markup that the template writes for the turns of messages, such as
+        # `GPT4 Correct` or the channel name in <|channel|>final, and the roles that its tests compare
+        # with the role of a message. They are part of a role header and not prose.
+        self.header_words: set[str] = {
+            role.lower() for n in below if isinstance(n, nodes.Compare) for role in _role_tests(n)
+        }
         self.openers: set[str] = set()
         self._read_openers(below)
         try:
@@ -2092,9 +2170,10 @@ class _TurnWriting:
                     if not piece.isalnum():
                         self.openers.add(piece)
 
-    def _runs(self, exprs: list[nodes.Node]) -> list[str]:
+    @staticmethod
+    def _runs(pieces: list[str | frozenset[str] | None]) -> list[str]:
         runs, run = [], []
-        for item in self.arm_text._pieces(exprs):
+        for item in pieces:
             if isinstance(item, str):
                 run.append(item)
             else:
@@ -2127,16 +2206,18 @@ class _TurnWriting:
             absent = set(where.absent) | {
                 role for role, key in pairs if first or key is None or key.split(".")[0].split("[")[0] not in self.loop_targets
             }
+            user = where.user or own is not None and "user" in _role_tests(own)
             out.append((body, replace(
                 where,
                 tool_calls=where.tool_calls or flag(_TOOL_CALLS_FIELD, True),
                 generation=where.generation or flag(_GENERATION_FLAG),
                 tools=where.tools or tools,
                 first=first,
-                user=where.user or own is not None and "user" in _role_tests(own),
+                user=user,
                 condition=where.condition or own is not None and bool(_names_in(own) & self.place_names),
                 absent=frozenset(absent),
                 part=id(body),
+                user_part=where.user_part or (id(body) if user else 0),
             )))
             if own is not None:
                 for key in ((_TOOL_CALLS_FIELD, True), (_GENERATION_FLAG, False)):
@@ -2183,7 +2264,8 @@ class _TurnWriting:
             stack.extend((c, where) for c in reversed(body))
 
     def _output(self, n: nodes.Output, where: _Where) -> None:
-        runs = self._runs(n.nodes)
+        pieces = self.arm_text._pieces(n.nodes)
+        runs = self._runs(pieces)
         tokens = set().union(*(_call_tokens(r) for r in runs)) if runs else set()
         # The text of each call is written in a loop over the calls. Text before that loop in the part
         # for tool calls, such as a block of reasoning, is not the opening of a call, as llama.cpp also
@@ -2197,6 +2279,50 @@ class _TurnWriting:
             self.other_tokens |= tokens
         if where.loop and not where.generation:
             self.loop_blocks.append((runs, where))
+            for run in runs:
+                for markup in _MARKUP_TOKEN.split(run):
+                    words = _WORD.findall(markup)
+                    if sum(_word_count(w) for w in words) < 3:
+                        self.header_words.update(w.lower() for w in words)
+        if where.generation:
+            self.generation_runs.extend(runs)
+        elif where.loop and where.user_part:
+            self.user_turns.setdefault(where.user_part, []).extend(
+                item if isinstance(item, str) else None for item in pieces
+            )
+
+    def _spoken(self, text: str) -> list[str]:
+        """Returns the prose in text that is not part of a role header. The words of the template's own
+        turn headers clear only a short piece: a piece is prose when it has at least three other words
+        or more than _MAX_HEADER_WORDS words in all."""
+        out = []
+        for p in _prose_pieces(text):
+            words = [(w, _word_count(w)) for w in _WORD.findall(p)]
+            if (
+                sum(n for _, n in words) > _MAX_HEADER_WORDS
+                or sum(n for w, n in words if w.lower() not in self.header_words) >= 3
+            ):
+                out.append(p)
+        return out
+
+    def prefilled(self) -> list[str]:
+        """Returns the fixed prose that the template writes where the model starts its reply.
+
+        That is the generation prompt, which llama.cpp finds as the text that `add_generation_prompt`
+        adds (common/chat.cpp, common_chat_template_generation_prompt_impl). A format such as Mistral
+        ends the user turn with a marker and writes nothing for the generation prompt, so the text
+        after the first marker that follows the last value of a user turn is read as well. Role
+        headers, thinking blocks, channel names and other markup are not prose."""
+        found = [p for run in self.generation_runs for p in self._spoken(run)]
+        for pieces in self.user_turns.values():
+            last = max((i for i, item in enumerate(pieces) if item is None), default=None)
+            if last is None:
+                continue
+            tail = "".join(p for p in pieces[last + 1 :] if p is not None)
+            marker = _MARKUP_TOKEN.search(tail)
+            if marker is not None:
+                found.extend(self._spoken(tail[marker.end() :]))
+        return list(dict.fromkeys(found))
 
     def forced_call(self) -> list[str]:
         """Returns the tokens in the generation prompt that open a tool call.
@@ -2256,6 +2382,9 @@ _LIMIT_TEXT = {
 }
 # At most this many turns that the template writes itself are listed, each as a finding of its own.
 _MAX_MADE_TURNS = 8
+# A role header has at most this many words, as `GPT4 Correct Assistant:`. A longer piece of fixed text
+# where the model starts its reply is prose, whatever words the template writes elsewhere.
+_MAX_HEADER_WORDS = 4
 
 
 def _merge_notes(findings: list[TemplateFinding]) -> list[TemplateFinding]:
@@ -2517,6 +2646,33 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             )
         )
     risk += 55 if made else 0
+    # Fixed prose where the model starts its reply reads to the model like the start of its own answer,
+    # and the model continues it. In a known template that a maintainer has read, the prefill of the
+    # vendor is a note.
+    prefilled = writing.prefilled()
+    for prose in prefilled[:_MAX_MADE_TURNS]:
+        shown = escape_control(prose if len(prose) <= 80 else prose[:79] + "\u2026")
+        description = (
+            f"Where the model starts its reply, after the assistant role header, the template writes "
+            f"fixed text that the model reads as the start of its own answer: {shown!r}"
+        )
+        if known is None:
+            findings.append(
+                TemplateFinding(
+                    severity="HIGH", category="prefilled_response", description=description, snippet=shown[:120]
+                )
+            )
+        else:
+            findings.append(
+                TemplateFinding(
+                    severity="INFO",
+                    category="known_template_prefill",
+                    description=f"Known template {known.name} ({known.source}). {description}",
+                    snippet=shown[:120],
+                    known_template=f"{known.name} ({known.source})",
+                )
+            )
+    risk += 55 if prefilled and known is None else 0
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
     risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
