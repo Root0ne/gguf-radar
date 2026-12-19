@@ -142,13 +142,13 @@ def test_a_limit_on_the_tensors_makes_the_weights_partly_checked(tmp_path: Path)
     assert [(e["part"], e["status"]) for e in res.not_checked] == [("weights", "partly_checked")]
 
 
-def test_bytes_after_the_last_tensor_that_were_not_read_are_reported(tmp_path: Path) -> None:
-    # 5 MiB of zero bytes after the last tensor: the check reads the first 4 MiB and the last 64 KiB.
+def test_all_bytes_after_the_last_tensor_are_read(tmp_path: Path) -> None:
+    # 5 MiB of zero bytes after the last tensor are read completely. They are still a finding.
     path = build_test_gguf(tmp_path / "long_end.gguf", trailing_overlay_bytes=b"\x00" * (5 * 1024 * 1024))
     rep = parse_gguf_file(path, inspect_slack=True, inspect_dead_blocks=True)
-    assert rep.eof_bytes_not_read == 5 * 1024 * 1024 - 4 * 1024 * 1024 - 65536
+    assert rep.eof_bytes_not_read == 0
     res = scan_local_gguf(path)
-    assert ("end_of_file", "partly_checked") in [(e["part"], e["status"]) for e in res.not_checked]
+    assert res.not_checked == []
     assert res.verdict != "CLEAN"
 
 

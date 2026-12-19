@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Fixed
+
+- A local scan read padding only in part. It read a gap between two tensors only when the gap was at most 4 MiB, the padding after the header only up to 16 MiB, and the bytes after the last tensor only in their first 4 MiB and last 64 KiB. With a large `general.alignment`, such as 8 MiB or 32 MiB, data in the unread part was not found, and the file was `INCOMPLETE`. A local scan now reads all padding and all bytes after the last tensor, in pieces of 1 MiB, with the same checks as before. A file signature or a system call stub that crosses the border of two pieces is still found. The memory of the check does not grow with the size of the padding. The reason `partly checked` for padding and for the bytes after the last tensor now appears only where a region cannot be read, such as the gap after a tensor of an unknown type. The gap after a tensor without elements is now read too. The anomaly for bytes after the last tensor now says `non-zero` instead of `non-zero sampled`, because all of these bytes are read. Hugging Face scans are unchanged. Thanks to @paisu-supai for the report and the proposed patch.
+
 ## [0.2.4] - 2026-12-19
 
 ### Fixed
