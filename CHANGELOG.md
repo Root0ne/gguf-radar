@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-19
+
 ### Added
 
 - Three official chat templates of LiquidAI audio models are added to the list of known templates: d1-Omni-2B, and LFM3-Omni-2B in its first version and in its current version. Each has a branch that tests the type of a content part for `audio_out`, which the check reported as `conditional_logic_bomb` with the verdict `SUSPICIOUS`. A maintainer has read every branch on message content and every place that uses what it sets. In a listed template these branches are `known_template_branch` notes, and any change to the template gives the high finding again.
@@ -275,7 +277,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.7...HEAD
+[0.2.7]: https://github.com/Root0ne/gguf-radar/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/Root0ne/gguf-radar/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
