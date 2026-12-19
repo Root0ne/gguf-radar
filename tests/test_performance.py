@@ -176,9 +176,14 @@ def test_a_template_file_of_the_size_limit_with_small_objects_is_read(tmp_path: 
 
 def test_a_large_vocabulary_with_unused_tokens_scans_quickly(tmp_path: Path) -> None:
     n = 300_000
-    tokens = [f"t{i}" for i in range(n - 1000)] + [f"<placeholder_{i}>" for i in range(n - 1000, n)]
+    # A consistent BPE vocabulary: 70 single characters, all their pairs and enough of their triples,
+    # each pair and triple made by a merge.
+    chars = [chr(0x100 + k) for k in range(70)]
+    pairs = [a + b for a in chars for b in chars]
+    triples = [p + c for p in pairs for c in chars][: n - 1000 - len(chars) - len(pairs)]
+    tokens = chars + pairs + triples + [f"<placeholder_{i}>" for i in range(n - 1000, n)]
     types = [1] * (n - 1000) + [5] * 1000
-    merges = [f"t{i} t{i + 1}" for i in range(n)]
+    merges = [f"{t[0]} {t[1]}" for t in pairs] + [f"{t[:2]} {t[2]}" for t in triples]
     arr, i32 = int(GGUFValueType.ARRAY), int(GGUFValueType.INT32)
     kvs = [
         ("tokenizer.ggml.model", STR, "gpt2"),

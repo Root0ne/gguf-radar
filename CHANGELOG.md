@@ -4,6 +4,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-19
+
+### Added
+
+- New check of the token texts in `tokenizer.ggml.tokens` against the merges of the same file. The runtime writes these texts for the token ids that the model produces, so an edited text changes the output of a model whose weights are unchanged. In a BPE vocabulary, the two pieces and the result of every merge in `tokenizer.ggml.merges` are tokens, and an edit of a text that a merge names breaks this. The scan reports merges whose pieces or result are not tokens, with the verdict `SUSPICIOUS`. The output names the number of such merges and shows the first ones with their ids, their texts in a safe form and the rule they break. The JSON report has the new field `vocab_findings`. [How the checks work](docs/how-it-works.md#token-texts-and-the-tokenizer) describes the check. It reads only the metadata, so it also runs for files on Hugging Face. SentencePiece, Unigram, WordPiece and other vocabularies without merges are not checked. Thanks to Alexander Izmailov (@yarolig) for the report.
+
 ## [0.2.2] - 2026-12-19
 
 ### Added
@@ -237,7 +243,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Root0ne/gguf-radar/compare/v0.1.9...v0.2.0
