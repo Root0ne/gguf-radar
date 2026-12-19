@@ -65,6 +65,35 @@ _THINK_TAGS_ALL = (
 )
 _THINK_TAGS_USER = "The thinking tags are read only from system, developer and user messages. "
 
+_LFM_COMMON = (
+    "The template has several branches that the check reports. Most of them are in the macro "
+    "parse_content, which writes the content of a message and is also used for the content of tool "
+    "results. It tests the type of one content part, in the macro for a single mapping and in its loop "
+    "for a list: 'image' writes '<|vision_start|><|image|><|vision_end|>', 'video' writes "
+    "'<|vision_start|><|video|><|vision_end|>', 'audio', 'audio_url' and 'input_audio' write "
+    "'<|vision_start|><|audio|><|vision_end|>', 'audio_out' writes '<|audio_out|>', 'text' writes the "
+    "text of the part, and any other part is written as JSON. The check reports the test for "
+    "'audio_out' because the string is not a common structural word. The branch only writes the "
+    "marker of an audio part that the model produced. The other branches that are reported test "
+    "tools or the parts of a tool result: 'tool_reference' marks a part that names a tool, which is "
+    "written as the JSON definition of that tool from tools, inside '<additional_tools>' and "
+    "'</additional_tools>', and a test on defer_loading, which leaves a deferred tool out of the "
+    "'<tools>' list of the system prompt. A tool result whose part has a result with tools is "
+    "written as the same kind of block. The last reported test is on the end of the content of an "
+    "assistant message: when the text ends with 'CONTINUE_FINAL_MESSAGE_TAG ', the tag is cut off "
+    "and written again after the tool calls, so that it stays at the end of the turn. These branches "
+    "only choose among fixed markers and tool definitions, and cut a tag off and write it again. "
+    "The template also tests message text for structural tags, which the check does not report: "
+    "'</think>' in the content of an assistant turn whose thinking is not kept, where the text up to "
+    "the last '</think>' is removed and an empty thinking block is put in front, and '<tool_response>' "
+    "or '<additional_tools>' in the content of a tool message, which is then written as it is or "
+    "wrapped once. Nothing writes instruction prose: there is no default system prompt, the system "
+    "turn holds only the text of the system message and the '<tools>' block, and the text of "
+    "raise_exception stops the template with an error and is not written to the prompt. In the "
+    "generation prompt, the assistant header is followed by '<think>' when enable_thinking is set "
+    "and by the empty thinking block '<think></think>' otherwise, which is markup, not prose. "
+)
+
 FAMILIES: dict[str, str] = {
     "froggeric-v17": _FROGGERIC_COMMON
     + _THINK_TAGS_ALL
@@ -165,11 +194,30 @@ FAMILIES: dict[str, str] = {
         "with raise_exception. A message field 'chosen' is written for training data. Tool results and "
         "content messages are written after '<|begin_tool_result|>' and '<|begin_content|>'."
     ),
+    "lfm-omni-d1": _LFM_COMMON
+    + "This version writes an assistant turn as the thinking block of the message, when the message has one and "
+    "it is kept, followed by the content, the tool calls and '<|im_end|>'. It has no test that adds an empty "
+    "thinking block to a message without one.",
+    "lfm-omni-3": _LFM_COMMON
+    + "This version writes an assistant turn as the thinking block of the message, when the message has one and "
+    "it is kept, followed by the content, the tool calls and '<|im_end|>'. When the message has no thinking "
+    "field, the turn is kept, and '</think>' is not in the content string, the turn starts with the empty "
+    "thinking block '<think></think>'.",
+    "lfm-omni-3-head": _LFM_COMMON
+    + "This version builds the assistant turn in a variable before it writes it. The thinking block of the "
+    "message, when it has one and it is kept, is put in front of the content as '<think>', the thinking and "
+    "'</think>'. When there is none, the turn is kept, and '</think>' is not in the content string, the empty "
+    "thinking block '<think></think>' is put there. The text then starts with '<think></think>' or with "
+    "'<think>' (the first only when thinking is off and the text starts with it), and the template tests "
+    "this with startswith. If it does, the template writes that tag first and removes it from the text, so "
+    "that the tag stands outside the span of the generation markers. No text is added or changed by this.",
 }
 
 NVIDIA_9B_SOURCE = "https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2"
 SEED_OSS_SOURCE = "https://huggingface.co/ByteDance-Seed/Seed-OSS-36B-Instruct"
 LLAMA_CPP_SOURCE = "https://github.com/ggml-org/llama.cpp"
+D1_OMNI_SOURCE = "https://huggingface.co/LiquidAI/d1-Omni-2B"
+LFM3_OMNI_SOURCE = "https://huggingface.co/LiquidAI/LFM3-Omni-2B"
 
 KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
     KnownTemplate(
@@ -365,6 +413,30 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
         source=LLAMA_CPP_SOURCE,
         revision="9c003a97ab34a69cc49243f9b02014038205ffae",
         paths=("models/templates/Apriel-1.6-15b-Thinker-fixed.jinja",),
+    ),
+    KnownTemplate(
+        sha256="f421a240f2ef17f7b0991ec15411a99a2e4855c4a12f447c9587786626c6389c",
+        name="LiquidAI d1-Omni-2B chat template",
+        family="lfm-omni-d1",
+        source=D1_OMNI_SOURCE,
+        revision="a0b7ef8eb06a45718a171cf08ac774a5d34432b8",
+        paths=("chat_template.jinja",),
+    ),
+    KnownTemplate(
+        sha256="ea74cc1d14319ed436dc0f37632893004d436913113e7605267f2b01694d65e4",
+        name="LiquidAI LFM3-Omni-2B chat template, first version",
+        family="lfm-omni-3",
+        source=LFM3_OMNI_SOURCE,
+        revision="ce2458cbce4ad970f92032ed94e3d18d30b04f9c",
+        paths=("chat_template.jinja",),
+    ),
+    KnownTemplate(
+        sha256="9afb22cfc3d1ea4335003a51a53e84b8d5e39694b7f10327e80357ba936ce643",
+        name="LiquidAI LFM3-Omni-2B chat template, current version",
+        family="lfm-omni-3-head",
+        source=LFM3_OMNI_SOURCE,
+        revision="481be81f08f3a8f6bec402b3f413a8f07fa9f660",
+        paths=("chat_template.jinja",),
     ),
 )
 

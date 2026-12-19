@@ -46,9 +46,7 @@ def _unlimited(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hf_scanner, "MAX_TEMPLATE_CHARS_TOTAL", 10**9)
 
 
-def test_many_metadata_entries_and_many_named_templates_are_cut_off(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_many_metadata_entries_and_many_named_templates_are_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     extra = [(f"tokenizer.chat_template.n{i:05d}", STR, SAFE) for i in range(40000)]
     extra += [(f"custom.entry.{i}", STR, "value") for i in range(20000)]
     path = build_test_gguf(tmp_path / "many.gguf", extra_kvs=extra)
@@ -140,9 +138,7 @@ def test_a_template_beyond_the_character_limit_is_cut_off(tmp_path: Path, monkey
     assert elapsed < 20.0
 
 
-def test_many_large_named_templates_are_cut_off_by_the_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_many_large_named_templates_are_cut_off_by_the_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     piece = "{{ messages[0].content }} plain text. "
     big = piece * (128 * 1024 // len(piece))
     extra = [(f"tokenizer.chat_template.n{i:02d}", STR, big) for i in range(MAX_NAMED_TEMPLATES)]
@@ -163,23 +159,33 @@ def _scan_config(tmp_path: Path, cfg: object):
     return res, time.perf_counter() - start
 
 
+def _fastest(tmp_path: Path, cfg: object, runs: int = 3):
+    """One scan result and the shortest of `runs` timings: the minimum drops pauses of a shared machine."""
+    results = [_scan_config(tmp_path, cfg) for _ in range(runs)]
+    return results[0][0], min(elapsed for _, elapsed in results)
+
+
 def _linear(tmp_path: Path, make, n: int) -> None:
-    """The scan of 2n entries takes less than three times the scan of n entries, and both are fast."""
-    small, t_small = _scan_config(tmp_path, make(n))
-    large, t_large = _scan_config(tmp_path, make(2 * n))
+    """The scan of 4n entries takes less than ten times the scan of n entries, and both are fast.
+
+    Four times the entries cost about 4 to 6 times the time when the scan is linear and 16 times when it
+    is quadratic, so the limit of 10 has room on both sides. With 2n against n the two cases were 2.4 and
+    4 against a limit of 3, and one slow run on a shared machine crossed it."""
+    small, t_small = _fastest(tmp_path, make(n))
+    large, t_large = _fastest(tmp_path, make(4 * n))
     for res in (small, large):
         assert res.verdict == "SUSPICIOUS"
         assert [f.category for f in res.template_findings].count("too_many_chat_templates") == 1
-    assert t_large < 3 * max(t_small, 0.1)
+    assert t_large < 10 * max(t_small, 0.05)
     assert t_large < 5.0
 
 
 def test_many_entries_with_the_same_name_in_a_template_file_scan_in_linear_time(tmp_path: Path) -> None:
-    _linear(tmp_path, lambda n: [{"name": "default", "template": SAFE}] * n, 20000)
+    _linear(tmp_path, lambda n: [{"name": "default", "template": SAFE}] * n, 10000)
 
 
 def test_many_distinct_names_in_a_template_file_scan_in_linear_time(tmp_path: Path) -> None:
-    _linear(tmp_path, lambda n: {f"n{i}": SAFE for i in range(n)}, 100000)
+    _linear(tmp_path, lambda n: {f"n{i}": SAFE for i in range(n)}, 50000)
 
 
 def test_a_template_file_of_the_size_limit_with_small_objects_is_read(tmp_path: Path) -> None:
