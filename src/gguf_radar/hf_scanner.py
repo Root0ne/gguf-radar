@@ -38,7 +38,7 @@ from .vocab_check import vocabulary_anomalies, vocabulary_findings
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.2.2"
+USER_AGENT = "gguf-radar/0.2.3"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
