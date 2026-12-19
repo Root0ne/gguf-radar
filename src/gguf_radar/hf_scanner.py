@@ -34,6 +34,7 @@ from .parser import (
 )
 from .template_ast import TemplateFinding, TemplateForensicReport, analyze_chat_template
 from .unused_tokens import tokenizer_anomalies
+from .vocab_check import vocabulary_anomalies, vocabulary_findings
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
@@ -107,6 +108,9 @@ class FileScanResult:
     # The key of the template with the highest risk score. It is empty when the file has no template.
     template_key: str = ""
     template_findings: list[TemplateFinding] = field(default_factory=list)
+    # The first merges that contradict the token texts of the file, each with the keys `kind` ("merge"),
+    # `id`, `text` (made safe to print and shortened) and `rule`.
+    vocab_findings: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
 
@@ -462,6 +466,8 @@ def scan_local_gguf(
         res.duplicate_keys = list(rep.duplicate_keys.keys())
         res.anomalies = list(rep.parser_anomalies)
         res.anomalies.extend(tokenizer_anomalies(rep))
+        res.anomalies.extend(vocabulary_anomalies(rep))
+        res.vocab_findings = vocabulary_findings(rep)
 
         kv = rep.get_kv_dict_last_wins()
         res.architecture = str(kv.get("general.architecture", ""))
@@ -611,6 +617,8 @@ def scan_remote_gguf_file(
         res.duplicate_keys = list(rep.duplicate_keys.keys())
         res.anomalies = list(rep.parser_anomalies)
         res.anomalies.extend(tokenizer_anomalies(rep))
+        res.anomalies.extend(vocabulary_anomalies(rep))
+        res.vocab_findings = vocabulary_findings(rep)
 
         kv = rep.get_kv_dict_last_wins()
         res.architecture = str(kv.get("general.architecture", ""))
