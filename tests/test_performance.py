@@ -281,9 +281,10 @@ res = scan_local_gguf(sys.argv[1])
 print(json.dumps([res.verdict, res.anomalies, res.error]))
 """
 
-# The address space that a scan may add. The tokenizer check added about 55 MB to the peak memory of a scan
-# of the file at the limits, and before the limits a scan of the 2,000,000 file needed more than this.
-_TOKENIZER_MEMORY_BOUND = 160 * 1024 * 1024
+# The address space that a scan may add. The scan of the file at the limits adds 62 to 77 MiB to the address space
+# on Python 3.10 and 3.13, with numpy 1.24 and 2.x (the peak varies with where the allocator places its blocks),
+# while a scan of the 2,000,000 file whose arrays are kept in full adds about 130 MiB.
+_TOKENIZER_MEMORY_BOUND = 100 * 1024 * 1024
 
 
 def _scan_in_child(path: Path) -> tuple[str, list[str], str]:

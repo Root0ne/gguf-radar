@@ -54,6 +54,8 @@ MAX_VOCAB_MERGES = 1024 * 1024
 # Findings shown in the output, and the characters shown of each text.
 MAX_EXAMPLES = 5
 MAX_SHOWN_CHARS = 80
+# The merges whose other readings are tested together, so that the memory of this test does not grow with the vocabulary.
+_READING_BATCH = 1 << 16
 
 # The byte-level text of U+FFFD (bytes EF BF BD, which the byte-level alphabet of src/unicode.cpp,
 # unicode_byte_to_utf8_map, keeps as U+00EF U+00BF U+00BD). A converter writes it for bytes that are not
@@ -185,16 +187,23 @@ def _read_otherwise(
     """The ids of the merges among `candidates` that another reading makes consistent."""
     if not candidates.any():
         return np.zeros(0, dtype=np.int64)
-    owners: list[int] = []
-    readings = array("q")
+    named_owners: list[np.ndarray] = []
+    owners, readings = array("q"), array("q")
+
+    def settle() -> None:
+        if owners:
+            named = _member(_column(readings), known).reshape(-1, 3).all(axis=1)
+            named_owners.append(np.unique(_column(owners)[named]))
+            del owners[:], readings[:]
+
     for i, raw in again(candidates):
         for left, right in _other_readings(raw):
             owners.append(i)
             readings.extend((hash(left), hash(right), hash(left + right)))
-    if not owners:
-        return np.zeros(0, dtype=np.int64)
-    named = _member(_column(readings), known).reshape(-1, 3).all(axis=1)
-    return np.unique(np.asarray(owners, dtype=np.int64)[named])
+        if len(owners) >= _READING_BATCH:
+            settle()
+    settle()
+    return np.unique(np.concatenate(named_owners)) if named_owners else np.zeros(0, dtype=np.int64)
 
 
 _MERGE_RULES = (RULE_MERGE_SEPARATOR, RULE_MERGE_PIECE, RULE_MERGE_RESULT)
