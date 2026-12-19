@@ -35,7 +35,7 @@ def test_the_list_is_consistent() -> None:
     # voice of the assistant and are not listed. The one-line files of v9 and v12 have other
     # findings and are not listed either.
     assert len(FROGGERIC) == 16
-    assert len(KNOWN_TEMPLATES) == 20
+    assert len(KNOWN_TEMPLATES) == 23
     assert not any(v in p for t in FROGGERIC for p in t.paths for v in ("v9", "v12", "v15", "v16"))
 
 
