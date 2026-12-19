@@ -270,25 +270,40 @@ def _positions_of(view: np.ndarray, pattern: _BytePattern) -> np.ndarray:
     return hit
 
 
-def find_syscall_stubs(raw: bytes) -> list[str]:
-    """Names every convention with MIN_SYSCALL_STUBS stubs in raw, with the offset of its first load.
+_KERNEL_LOOK_AHEAD = max(len(c.kernel_instruction) for c in SYSCALL_CONVENTIONS) - 1
 
-    The bytes are compared in pieces with array operations, so the time depends on the length of
-    raw and not on its content, and the memory stays at a few times the piece size. The search of a
-    convention stops at the threshold.
+
+class _StubCounter:
+    """Counts the stubs of each convention over consecutive pieces of one region.
+
+    A stub is counted in the piece where its kernel instruction starts. The bytes of a piece must be
+    given with _STUB_LOOK_BACK bytes before it and _KERNEL_LOOK_AHEAD bytes after it, where the region
+    has them, so a stub that crosses the border of two pieces is counted once.
     """
-    data = np.frombuffer(raw, dtype=np.uint8)
-    pending = list(SYSCALL_CONVENTIONS)
-    first: dict[str, int] = {}
-    count = dict.fromkeys((c.label for c in SYSCALL_CONVENTIONS), 0)
-    found: dict[str, int] = {}
-    for piece_start in range(0, data.size, _STUB_PIECE):
-        if not pending:
-            break
-        base = max(0, piece_start - _STUB_LOOK_BACK)
-        view = data[base : piece_start + _STUB_PIECE + 3]
+
+    def __init__(self) -> None:
+        self.pending = list(SYSCALL_CONVENTIONS)
+        self.first: dict[str, int] = {}
+        self.count = dict.fromkeys((c.label for c in SYSCALL_CONVENTIONS), 0)
+        self.found: dict[str, int] = {}
+
+    def feed(self, data: np.ndarray, data_base: int, lo: int, hi: int) -> None:
+        """Counts the stubs that start in data[lo:hi]. data[0] lies at offset data_base of the region."""
+        for piece_start in range(lo, hi, _STUB_PIECE):
+            if not self.pending:
+                return
+            piece_end = min(piece_start + _STUB_PIECE, hi)
+            view_start = max(0, piece_start - _STUB_LOOK_BACK)
+            self._feed_piece(
+                data[view_start : piece_end + _KERNEL_LOOK_AHEAD],
+                data_base + view_start,
+                data_base + piece_start,
+                data_base + piece_end,
+            )
+
+    def _feed_piece(self, view: np.ndarray, base: int, piece_start: int, piece_end: int) -> None:
         load_ends: dict[tuple[_BytePattern, ...], np.ndarray] = {}
-        for convention in list(pending):
+        for convention in list(self.pending):
             ends = load_ends.get(convention.loads)
             if ends is None:
                 # ends[i] is true when a load ends just before index i of the view.
@@ -303,16 +318,30 @@ def find_syscall_stubs(raw: bytes) -> list[str]:
                 near[gap:] |= ends[: kernel.size - gap]
             stubs = np.flatnonzero(kernel & near)
             # A kernel instruction belongs to the piece it starts in, so none is counted twice.
-            stubs = stubs[(stubs + base >= piece_start) & (stubs + base < piece_start + _STUB_PIECE)]
+            stubs = stubs[(stubs + base >= piece_start) & (stubs + base < piece_end)]
             for at in stubs.tolist():
-                if count[convention.label] == 0:
-                    first[convention.label] = base + _first_load_start(view, convention, at)
-                count[convention.label] += 1
-                if count[convention.label] >= MIN_SYSCALL_STUBS:
-                    found[convention.label] = first[convention.label]
-                    pending.remove(convention)
+                if self.count[convention.label] == 0:
+                    self.first[convention.label] = base + _first_load_start(view, convention, at)
+                self.count[convention.label] += 1
+                if self.count[convention.label] >= MIN_SYSCALL_STUBS:
+                    self.found[convention.label] = self.first[convention.label]
+                    self.pending.remove(convention)
                     break
-    return [f"{c.label} @ +{found[c.label]}" for c in SYSCALL_CONVENTIONS if c.label in found]
+
+    def hits(self) -> list[str]:
+        return [f"{c.label} @ +{self.found[c.label]}" for c in SYSCALL_CONVENTIONS if c.label in self.found]
+
+
+def find_syscall_stubs(raw: bytes) -> list[str]:
+    """Names every convention with MIN_SYSCALL_STUBS stubs in raw, with the offset of its first load.
+
+    The bytes are compared in pieces with array operations, so the time depends on the length of
+    raw and not on its content, and the memory stays at a few times the piece size. The search of a
+    convention stops at the threshold.
+    """
+    counter = _StubCounter()
+    counter.feed(np.frombuffer(raw, dtype=np.uint8), 0, 0, len(raw))
+    return counter.hits()
 
 
 def _first_load_start(view: np.ndarray, convention: SyscallConvention, kernel_at: int) -> int:
@@ -441,11 +470,11 @@ class GGUFForensicReport:
     dead_block_report: DeadBlockStegoReport | None = None
     tensor_dir_complete: bool = True
     is_partial_buffer: bool = False
-    # Padding bytes that the padding check did not read: the part of the gap before the first tensor past
-    # 16 MiB, and gaps between tensors that are longer than 4 MiB. None when the check did not run.
+    # Padding bytes that the padding check did not read: gaps after a tensor of an unknown type and padding that
+    # would end past the end of the file. The rest is read completely. None when the check did not run.
     padding_bytes_not_read: int | None = None
-    # Bytes after the last tensor that the check of the end of the file did not read. It reads the first
-    # 4 MiB and the last 64 KiB of them. None when the check did not run.
+    # Bytes after the last tensor that the check of the end of the file did not read. They are read
+    # completely, so this is 0, or None when the check did not run.
     eof_bytes_not_read: int | None = None
     # The full values of the keys in TOKENIZER_ARRAY_KEYS, last value wins. Filled only when the parser
     # keeps large arrays in full, so that a scan does not hold them in memory.
@@ -510,40 +539,159 @@ class _SafeReader:
         return raw.decode("utf-8", errors="replace")
 
 
+# Padding and the bytes after the last tensor are read from a file in pieces of this size, so the memory of the
+# check does not grow with the length of the region.
+REGION_CHUNK_BYTES = 1024 * 1024
+# Each piece is read with the bytes around it that a signature or a stub needs, so one that crosses the border
+# of two pieces is found in the piece where it starts.
+_REGION_LOOK_AHEAD = max(_KERNEL_LOOK_AHEAD, max(len(sig) for sig, _ in EMBEDDED_MAGIC_SIGNATURES) - 1)
+_MZ = b"MZ"
+_TEXT_RUN = re.compile(rb"[\x20-\x7e]{6,}")
+_TEXT_PREFIX = re.compile(rb"[\x20-\x7e]*")
+_MAX_SNIPPETS = 6
+_SNIPPET_BYTES = 120
+
+
+class _PrintableRuns:
+    """Collects the first runs of six or more printable characters over consecutive pieces of one region."""
+
+    def __init__(self) -> None:
+        self.snippets: list[str] = []
+        self.head = b""  # the first bytes of a run that reaches the end of the last piece
+        self.length = 0
+
+    def close(self) -> None:
+        if self.length >= 6 and len(self.snippets) < _MAX_SNIPPETS:
+            self.snippets.append(self.head.decode("ascii", errors="ignore"))
+        self.head = b""
+        self.length = 0
+
+    def feed(self, buf: bytes, lo: int, hi: int) -> None:
+        if len(self.snippets) >= _MAX_SNIPPETS:
+            return
+        if self.length:
+            match = _TEXT_PREFIX.match(buf, lo, hi)
+            n = match.end() - lo if match else 0
+            self.head += buf[lo : lo + max(0, min(n, _SNIPPET_BYTES - len(self.head)))]
+            self.length += n
+            if lo + n == hi:
+                return
+            self.close()
+            if len(self.snippets) >= _MAX_SNIPPETS:
+                return
+            lo += n
+        last_end = lo
+        for m in _TEXT_RUN.finditer(buf, lo, hi):
+            head = buf[m.start() : min(m.end(), m.start() + _SNIPPET_BYTES)]
+            if m.end() == hi:
+                self.head, self.length = head, m.end() - m.start()
+                return
+            self.snippets.append(head.decode("ascii", errors="ignore"))
+            if len(self.snippets) >= _MAX_SNIPPETS:
+                return
+            last_end = m.end()
+        # A run of fewer than six characters at the end of the piece may go on in the next one.
+        t = 0
+        while t < 5 and hi - t - 1 >= last_end and 0x20 <= buf[hi - t - 1] <= 0x7E:
+            t += 1
+        if t:
+            self.head = buf[hi - t : hi]
+            self.length = t
+
+
+class _RegionCheck:
+    """The checks of inspect_slack_bytes over a region that arrives in consecutive pieces.
+
+    The result is the same for every division of the region into pieces. A piece is given with the bytes
+    around it that _STUB_LOOK_BACK and _REGION_LOOK_AHEAD name, where the region has them, so a signature or a
+    stub that crosses the border of two pieces is found in the piece where it starts.
+    """
+
+    def __init__(self) -> None:
+        self.counts = np.zeros(256, dtype=np.int64)
+        self.digest = hashlib.sha256()
+        self.found_at: dict[bytes, int] = {}
+        self.stubs = _StubCounter()
+        self.text = _PrintableRuns()
+
+    def feed(self, buf: bytes, base: int, lo: int, hi: int) -> None:
+        """Takes the bytes buf[lo:hi], the next bytes of the region. buf[0] lies at offset base of the region."""
+        self.digest.update(memoryview(buf)[lo:hi])
+        zeros = buf.count(0, lo, hi)
+        if zeros == hi - lo:
+            # No signature, stub or text starts with a zero byte, so only the count changes.
+            self.counts[0] += zeros
+            self.text.close()
+            return
+        data = np.frombuffer(buf, dtype=np.uint8)
+        for p in range(lo, hi, _STUB_PIECE):
+            self.counts += np.bincount(data[p : min(p + _STUB_PIECE, hi)], minlength=256)
+        for sig in [s for s, _ in EMBEDDED_MAGIC_SIGNATURES] + [_MZ]:
+            if sig not in self.found_at:
+                idx = buf.find(sig, lo, hi + len(sig) - 1)
+                if idx != -1 and idx < hi:
+                    self.found_at[sig] = base + idx
+        self.stubs.feed(data, base, lo, hi)
+        self.text.feed(buf, lo, hi)
+
+    def finding(
+        self, region: str, start_offset: int, length: int, read_at: Callable[[int, int], bytes]
+    ) -> SlackFinding:
+        """The finding for the whole region. read_at(offset, n) reads n bytes of the region."""
+        self.text.close()
+        nonzero = length - int(self.counts[0])
+        if nonzero == 0:
+            return SlackFinding(region=region, start_offset=start_offset, byte_length=length, nonzero_bytes=0, entropy=0.0)
+        ent = -sum((c / length) * math.log2(c / length) for c in self.counts.tolist() if c)
+        found_at = self.found_at
+        magic_hits = [f"{label} @ +{found_at[sig]}" for sig, label in EMBEDDED_MAGIC_SIGNATURES if sig in found_at]
+        # Also detect generic Windows MZ + PE header within the inspected region
+        mz_idx = found_at.get(_MZ, -1)
+        if not any("PE/MZ" in h for h in magic_hits) and mz_idx != -1 and mz_idx + 64 <= length:
+            pe_rel = struct.unpack("<I", read_at(mz_idx + 60, 4))[0]
+            if 0 < pe_rel < length - mz_idx - 4 and read_at(mz_idx + pe_rel, 4) == b"PE\x00\x00":
+                magic_hits.append(f"Windows PE/MZ Executable @ +{mz_idx}")
+        magic_hits.extend(self.stubs.hits())
+        return SlackFinding(
+            region=region,
+            start_offset=start_offset,
+            byte_length=length,
+            nonzero_bytes=nonzero,
+            entropy=round(ent, 3),
+            ascii_snippets=self.text.snippets,
+            magic_hits=magic_hits,
+            sha256=self.digest.hexdigest(),
+        )
+
+
 def inspect_slack_bytes(region: str, start_offset: int, raw: bytes) -> SlackFinding:
     """Inspects an unreferenced binary region for non-zero bytes, entropy, and file signatures."""
-    nonzero = len(raw) - raw.count(0)
-    ent = shannon_entropy(raw) if nonzero > 0 else 0.0
-    snippets: list[str] = []
-    magic_hits: list[str] = []
-    if nonzero > 0:
-        for sig, label in EMBEDDED_MAGIC_SIGNATURES:
-            idx = raw.find(sig)
-            if idx != -1:
-                magic_hits.append(f"{label} @ +{idx}")
-        # Also detect generic Windows MZ + PE header within the inspected window
-        if not any("PE/MZ" in h for h in magic_hits):
-            mz_idx = raw.find(b"MZ")
-            if mz_idx != -1 and mz_idx + 64 <= len(raw):
-                pe_rel = struct.unpack_from("<I", raw, mz_idx + 60)[0]
-                if 0 < pe_rel < len(raw) - mz_idx - 4 and raw[mz_idx + pe_rel : mz_idx + pe_rel + 4] == b"PE\x00\x00":
-                    magic_hits.append(f"Windows PE/MZ Executable @ +{mz_idx}")
-        magic_hits.extend(find_syscall_stubs(raw))
-        for m in re.finditer(rb"[\x20-\x7e]{6,}", raw):
-            snippets.append(m.group(0).decode("ascii", errors="ignore")[:120])
-            if len(snippets) >= 6:
-                break
-    digest = hashlib.sha256(raw).hexdigest() if nonzero > 0 else ""
-    return SlackFinding(
-        region=region,
-        start_offset=start_offset,
-        byte_length=len(raw),
-        nonzero_bytes=nonzero,
-        entropy=round(ent, 3),
-        ascii_snippets=snippets,
-        magic_hits=magic_hits,
-        sha256=digest,
-    )
+    check = _RegionCheck()
+    check.feed(raw, 0, 0, len(raw))
+    return check.finding(region, start_offset, len(raw), lambda at, n: raw[at : at + n])
+
+
+def inspect_slack_region(
+    stream: BinaryIO, region: str, start_offset: int, length: int, chunk_bytes: int = REGION_CHUNK_BYTES
+) -> SlackFinding:
+    """Like inspect_slack_bytes for the `length` bytes of a stream at `start_offset`, read in pieces.
+
+    It holds one piece of `chunk_bytes` and a fixed amount of working memory at a time, however long the
+    region is, and gives the same result as inspect_slack_bytes on the whole region.
+    """
+    reader = _SafeReader(stream)
+
+    def read_at(at: int, n: int) -> bytes:
+        reader.seek(start_offset + at)
+        return reader.read_exact(n)
+
+    check = _RegionCheck()
+    for lo in range(0, length, chunk_bytes):
+        hi = min(lo + chunk_bytes, length)
+        base = max(0, lo - _STUB_LOOK_BACK)
+        # The piece is passed on directly, so it is freed before the next one is read.
+        check.feed(read_at(base, min(length, hi + _REGION_LOOK_AHEAD) - base), base, lo - base, hi - base)
+    return check.finding(region, start_offset, length, read_at)
 
 
 def _read_gguf_value(
@@ -759,27 +907,38 @@ def parse_gguf_stream(
     padding_not_read: int | None = None
     eof_not_read: int | None = None
     if inspect_slack and tensor_dir_complete:
+        # A full local stream is read completely, in pieces. A partial buffer holds only the start of the file.
+        full_stream = not is_partial_buffer and total_file_size is not None
+
+        def region_in_file(end: int) -> bool:
+            return full_stream and total_file_size is not None and end <= total_file_size
+
         # 1. Header-to-data alignment slack
         gap_len = data_section_offset - tensor_dir_end_offset
         header_gap_not_read = max(0, gap_len)
         if gap_len > 0:
-            try:
-                reader.seek(tensor_dir_end_offset)
-                read_len = min(gap_len, 16 * 1024 * 1024)
-                gap_bytes = reader.read_exact(read_len)
-                header_gap_not_read = gap_len - read_len
-                sf = inspect_slack_bytes("header_alignment_slack", tensor_dir_end_offset, gap_bytes)
+            sf: SlackFinding | None = None
+            if full_stream:
+                if region_in_file(data_section_offset):
+                    sf = inspect_slack_region(reader.stream, "header_alignment_slack", tensor_dir_end_offset, gap_len)
+            else:
+                try:
+                    reader.seek(tensor_dir_end_offset)
+                    gap_bytes = reader.read_exact(min(gap_len, 16 * 1024 * 1024))
+                    sf = inspect_slack_bytes("header_alignment_slack", tensor_dir_end_offset, gap_bytes)
+                except IncompleteBufferError:
+                    pass
+            if sf is not None:
+                header_gap_not_read = gap_len - sf.byte_length
                 if sf.nonzero_bytes > 0:
                     slack_findings.append(sf)
                     anomalies.append(
                         f"Non-zero hidden bytes ({sf.nonzero_bytes}/{gap_len} B) in header alignment slack "
                         f"(alignment={alignment}, entropy={sf.entropy:.2f}, magic={sf.magic_hits})"
                     )
-            except IncompleteBufferError:
-                pass
 
         # 2. Inter-tensor padding gaps and trailing EOF overlay (full local streams)
-        if not is_partial_buffer and total_file_size is not None:
+        if full_stream and total_file_size is not None:
             sorted_tensors = sorted(tensors, key=lambda t: t.abs_offset)
             inter_nonzero_total = 0
             padding_not_read = header_gap_not_read
@@ -789,35 +948,41 @@ def parse_gguf_stream(
             # Bytes between the start of the data section and the first tensor. A writer puts the first tensor
             # at offset 0, so these bytes are padding like a gap between two tensors.
             lead = sorted_tensors[0].abs_offset - data_section_offset if sorted_tensors else 0
-            if 0 < lead <= 4 * 1024 * 1024 and data_section_offset + lead <= total_file_size:
-                reader.seek(data_section_offset)
-                lbytes = reader.read_exact(lead)
-                nz = len(lbytes) - lbytes.count(0)
-                if nz > 0:
-                    inter_nonzero_total += nz
-                    slack_findings.append(inspect_slack_bytes("before_first_tensor", data_section_offset, lbytes))
+            if lead > 0 and region_in_file(data_section_offset + lead):
+                sf_lead = inspect_slack_region(reader.stream, "before_first_tensor", data_section_offset, lead)
+                if sf_lead.nonzero_bytes > 0:
+                    inter_nonzero_total += sf_lead.nonzero_bytes
+                    slack_findings.append(sf_lead)
             elif lead > 0:
                 padding_not_read += lead
+            # A gap starts where the data of all tensors before it ends, so a tensor that lies inside another or
+            # that has no elements does not make the data of a larger tensor count as a gap.
+            data_end = sorted_tensors[0].abs_offset if sorted_tensors else 0
+            end_name = ""
             for i in range(len(sorted_tensors) - 1):
-                cur_end = sorted_tensors[i].abs_offset + sorted_tensors[i].byte_size
+                te = sorted_tensors[i]
                 nxt_start = sorted_tensors[i + 1].abs_offset
-                igap = nxt_start - cur_end
-                if igap > 0 and not (igap <= 4 * 1024 * 1024 and sorted_tensors[i].byte_size > 0):
-                    padding_not_read += igap
-                if 0 < igap <= 4 * 1024 * 1024 and sorted_tensors[i].byte_size > 0:
-                    reader.seek(cur_end)
-                    ibytes = reader.read_exact(igap)
-                    nz = len(ibytes) - ibytes.count(0)
-                    if nz > 0:
-                        inter_nonzero_total += nz
+                if te.ggml_type not in GGML_BLOCK_INFO:
+                    # The size of a tensor of an unknown type is not known, so the bytes from its start to the next
+                    # tensor are not known to be padding and are not read.
+                    if nxt_start > data_end:
+                        padding_not_read += nxt_start - max(data_end, te.abs_offset)
+                        data_end = nxt_start
+                    continue
+                if te.abs_offset + te.byte_size >= data_end:
+                    data_end, end_name = te.abs_offset + te.byte_size, te.name
+                igap = nxt_start - data_end
+                if igap <= 0:
+                    continue
+                if region_in_file(nxt_start):
+                    sf_gap = inspect_slack_region(reader.stream, f"inter_tensor_slack:{end_name}", data_end, igap)
+                    if sf_gap.nonzero_bytes > 0:
+                        inter_nonzero_total += sf_gap.nonzero_bytes
                         if len(slack_findings) < 20:
-                            slack_findings.append(
-                                inspect_slack_bytes(
-                                    f"inter_tensor_slack:{sorted_tensors[i].name}",
-                                    cur_end,
-                                    ibytes,
-                                )
-                            )
+                            slack_findings.append(sf_gap)
+                else:
+                    padding_not_read += igap
+                data_end = nxt_start
             if inter_nonzero_total > 0:
                 anomalies.append(
                     f"Non-zero hidden bytes ({inter_nonzero_total} B) inside inter-tensor padding gaps"
@@ -825,22 +990,13 @@ def parse_gguf_stream(
 
             if expected_eof > 0 and total_file_size > expected_eof:
                 eof_extra = total_file_size - expected_eof
-                reader.seek(expected_eof)
-                head_len = min(eof_extra, 4 * 1024 * 1024)
-                sample_extra = reader.read_exact(head_len)
-                if eof_extra > head_len:
-                    tail_len = min(65536, eof_extra - head_len)
-                    reader.seek(total_file_size - tail_len)
-                    sample_extra += reader.read_exact(tail_len)
-                    eof_not_read = eof_extra - head_len - tail_len
-                sf_eof = inspect_slack_bytes("eof_overlay", expected_eof, sample_extra)
-                sf_eof.byte_length = eof_extra
+                sf_eof = inspect_slack_region(reader.stream, "eof_overlay", expected_eof, eof_extra)
                 if sf_eof.nonzero_bytes > 0 or eof_extra >= max(alignment, 4096):
                     slack_findings.append(sf_eof)
                 if sf_eof.nonzero_bytes > 0:
                     anomalies.append(
                         f"Trailing EOF overlay detected: {eof_extra} extra bytes past final tensor "
-                        f"({sf_eof.nonzero_bytes} non-zero sampled, entropy={sf_eof.entropy:.2f}, magic={sf_eof.magic_hits})"
+                        f"({sf_eof.nonzero_bytes} non-zero, entropy={sf_eof.entropy:.2f}, magic={sf_eof.magic_hits})"
                     )
 
     dead_report: DeadBlockStegoReport | None = None

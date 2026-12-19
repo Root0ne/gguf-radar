@@ -97,6 +97,26 @@ def test_a_file_with_a_large_tensor_section_scans_quickly(tmp_path: Path) -> Non
     assert elapsed < 10.0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a file of 512 MiB is slow to create on Windows")
+def test_512_mib_of_zero_padding_are_read_quickly(tmp_path: Path) -> None:
+    # Two tensors 512 MiB apart, with the padding left as a hole in the file. A local scan reads all of it.
+    # Measured: about 0.4 s.
+    path = tmp_path / "wide.gguf"
+    head = bytearray(GGUF_MAGIC + struct.pack("<IQQ", 3, 2, 0))
+    for name, rel in (("a", 0), ("b", 512 * 1024 * 1024)):
+        head += _pack_tensor_info(name, (32,), int(GGMLQuantType.F32), rel)
+    data = align_offset(len(head), GGUF_DEFAULT_ALIGNMENT)
+    with path.open("wb") as f:
+        f.write(head)
+        f.seek(data)
+        f.write(struct.pack("<32f", *[0.5] * 32))
+        f.seek(data + 512 * 1024 * 1024)
+        f.write(struct.pack("<32f", *[0.5] * 32))
+    res, elapsed = _timed(path)
+    assert res.verdict == "CLEAN" and res.not_checked == []
+    assert elapsed < 5.0
+
+
 def test_one_template_at_the_character_limit_scans_quickly(tmp_path: Path) -> None:
     piece = "{% if messages %}{{ messages[0].content }}{% endif %} plain text of a template. "
     template = piece * (MAX_TEMPLATE_CHARS // len(piece) - 1)
