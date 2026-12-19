@@ -12,6 +12,7 @@ Supports:
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -25,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from .parser import (
+    GGUF_MAGIC,
     IncompleteBufferError,
     inspect_slack_bytes,
     open_regular_file,
@@ -1119,6 +1121,97 @@ def load_target_list(list_path: str | Path) -> list[str]:
     return targets
 
 
+# A folder scan reads the first bytes of at most this many files whose names do not end in `.gguf`.
+MAX_FOLDER_FILES_PROBED = 100_000
+
+
+def _starts_with_gguf_magic(path: str) -> bool | None:
+    """Says whether a regular file starts with the GGUF magic. Returns None when it cannot be read."""
+    try:
+        f, _ = open_regular_file(path)
+    except (ValueError, FileNotFoundError):
+        return False  # a pipe, a device, a socket, or a link that points nowhere
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return False  # a link that points to itself
+        return None
+    with f:
+        try:
+            return f.read(len(GGUF_MAGIC)) == GGUF_MAGIC
+        except OSError:
+            return None
+
+
+def _file_key(path: str | Path) -> tuple[int, int] | str:
+    """Names the file that a path leads to, so that links and second names of one file compare equal."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return os.path.realpath(path)
+    return (st.st_dev, st.st_ino) if st.st_ino else os.path.realpath(path)
+
+
+def _gguf_files_by_content(root: Path, known: set[tuple[int, int] | str]) -> tuple[list[Path], int, bool]:
+    """Finds the files under `root` that start with the GGUF magic, whatever their names.
+
+    Model stores keep GGUF files under names without the extension: Ollama names each file
+    `sha256-<digest>`. `known` holds the keys of the files that are scanned as GGUF files already,
+    and a file is returned once, also when several names or links lead to it. A file with the name
+    of a chat template file is read like every other file. Linked folders are read, each folder
+    once. Returns the files, the number of files and folders that could not be opened, and whether
+    the limit `MAX_FOLDER_FILES_PROBED` stopped the search.
+    """
+    found: list[Path] = []
+    unreadable = 0
+    probed = 0
+    seen_folders: set[tuple[int, int] | str] = set()
+
+    def _count(_err: OSError) -> None:
+        nonlocal unreadable
+        unreadable += 1
+
+    for folder, subfolders, names in os.walk(root, onerror=_count, followlinks=True):
+        folder_key = _file_key(folder)
+        if folder_key in seen_folders:
+            subfolders[:] = []
+            continue
+        seen_folders.add(folder_key)
+        subfolders.sort()
+        for name in sorted(names):
+            path = os.path.join(folder, name)
+            key = _file_key(path)
+            if key in known:
+                continue
+            if probed >= MAX_FOLDER_FILES_PROBED:
+                return found, unreadable, True
+            probed += 1
+            hit = _starts_with_gguf_magic(path)
+            if hit is None:
+                unreadable += 1
+            elif hit:
+                known.add(key)
+                found.append(Path(path))
+    return found, unreadable, False
+
+
+def _folder_note(unreadable: int, cut: bool, scanned: bool) -> str | None:
+    """Says what a folder scan could not read, or that it scanned nothing. None when neither holds."""
+    parts = []
+    if cut:
+        parts.append(
+            f"the folder holds more than {MAX_FOLDER_FILES_PROBED:,} files without the extension .gguf, "
+            "and the files after this number were not examined"
+        )
+    if unreadable:
+        parts.append(f"{unreadable} file(s) or folder(s) could not be opened, so it is not known whether they hold GGUF files")
+    if not scanned:
+        parts.insert(0, "no GGUF file and no chat template file was found in the folder, so nothing was scanned")
+    if not parts:
+        return None
+    text = "; ".join(parts)
+    return text[0].upper() + text[1:]
+
+
 def scan_targets(
     targets: list[str],
     token: str | None = None,
@@ -1131,13 +1224,23 @@ def scan_targets(
     """Scans a mixed list of local `.gguf` files, directories, and Hugging Face links."""
     expanded: list[tuple[str, str]] = []  # (kind, value)
     cut_folders: dict[str, tuple[int, int]] = {}
+    folder_notes: dict[str, str] = {}
     for t in targets:
         p = Path(t).expanduser()
         if p.exists():
             if p.is_dir():
-                found = sorted(p.rglob("*.gguf")) + sorted(
-                    f for n in TEMPLATE_FILES for f in p.rglob(n)
-                )
+                templates = sorted(f for n in TEMPLATE_FILES for f in p.rglob(n))
+                # A GGUF file is scanned once, under the first of its names, also when links lead to it.
+                known: set[tuple[int, int] | str] = set()
+                ggufs = []
+                for g in sorted(p.rglob("*.gguf")):
+                    key = _file_key(g)
+                    if key not in known:
+                        known.add(key)
+                        ggufs.append(g)
+                by_content, unreadable, probe_cut = _gguf_files_by_content(p, known)
+                ggufs += by_content
+                found = templates
                 for folder in sorted(d for d in p.rglob(ADDITIONAL_TEMPLATES_DIR) if d.is_dir()):
                     names = [f"{ADDITIONAL_TEMPLATES_DIR}/{f.name}" for f in folder.glob("*.jinja") if f.is_file()]
                     files, cut = additional_template_files(names)
@@ -1145,14 +1248,17 @@ def scan_targets(
                     if cut:
                         cut_folders[str(folder)] = (len(files) + cut, cut)
                 found = list(dict.fromkeys(found))
-                if not found:
-                    expanded.append(("local_empty", str(p)))
-                else:
-                    for g in found:
-                        expanded.append(("local", str(g)))
-                    for folder_name in cut_folders:
-                        expanded.append(("local_cut", folder_name))
-                    cut_folders = {}
+                for g in ggufs:
+                    expanded.append(("local_gguf", str(g)))
+                for g in found:
+                    expanded.append(("local", str(g)))
+                for folder_name in cut_folders:
+                    expanded.append(("local_cut", folder_name))
+                cut_folders = {}
+                note = _folder_note(unreadable, probe_cut, scanned=bool(ggufs or found))
+                if note:
+                    folder_notes[str(p)] = note
+                    expanded.append(("local_note", str(p)))
             else:
                 expanded.append(("local", str(p)))
         else:
@@ -1179,8 +1285,14 @@ def scan_targets(
             files, cut = additional_template_files(names)
             f_res = _too_many_additional_templates(val, "local_template", len(files) + cut, cut)
             return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res])
-        if kind == "local_empty":
-            return RemoteTargetResult(target=val, verdict="CLEAN", error="No .gguf or chat template files found in directory")
+        if kind == "local_gguf":
+            # Found in a folder by its extension or by its first bytes, so it is read as a GGUF file
+            # also when it has the name of a chat template file.
+            f_res = scan_local_gguf(val, inspect_dead_blocks=inspect_dead_blocks)
+            return RemoteTargetResult(target=val, verdict=f_res.verdict, files=[f_res], error=f_res.error)
+        if kind == "local_note":
+            # Nothing was found in the folder itself, but it was not read completely, or nothing in it was scanned.
+            return RemoteTargetResult(target=val, verdict=INCOMPLETE, note=folder_notes[val])
         if kind == "missing":
             return RemoteTargetResult(
                 target=val,

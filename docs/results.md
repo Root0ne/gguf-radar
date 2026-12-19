@@ -49,6 +49,9 @@ A scan is incomplete in these cases:
 | More than 4 MiB plus 64 KiB of zero bytes after the last tensor | The middle of these bytes. |
 | A gap between two tensors that is longer than 4 MiB | The bytes of this gap. |
 | A tensor of a type that GGUF Radar does not know | The size of such a tensor is not known, so its data and the bytes after the last tensor are not checked. |
+| A folder in which no GGUF file and no chat template file is found | Nothing. No file was scanned. |
+| A folder with a file or a subfolder that cannot be opened | These files. It is not known whether they are GGUF files. |
+| A folder with more than 100,000 files whose names do not end in `.gguf` | The files after this number. Their first bytes were not read. |
 
 To check a Hugging Face model completely, download the file and scan it on your disk.
 
