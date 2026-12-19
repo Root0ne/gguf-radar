@@ -16,6 +16,19 @@ Scan every GGUF file in a folder and in its subfolders:
 gguf-radar scan ./models/
 ```
 
+A GGUF file is found by its first four bytes, `GGUF`, and not by its name. Model stores keep GGUF files under names without the extension: Ollama names every file in `~/.ollama/models/blobs` `sha256-<digest>`. So you can scan such a folder directly:
+
+```bash
+gguf-radar scan ~/.ollama/models/blobs
+```
+
+Three rules apply to a folder scan:
+
+- A file that several names or links lead to is scanned once as a GGUF file, under its name that ends in `.gguf` if it has one. Linked folders are read, each folder once.
+- A file with the name of a chat template file that starts with `GGUF` is read as a GGUF file and as a template.
+- A file whose name ends in `.gguf` is always scanned. If it is not a GGUF file, it is reported as `ERROR`.
+- A folder in which no GGUF file and no chat template file is found gets the verdict `INCOMPLETE` and not `CLEAN`, because nothing was scanned. A folder is also `INCOMPLETE` when a file or a subfolder in it cannot be opened, or when it holds more than 100,000 files without the extension, because the scan reads the first bytes of at most this many files. The output names the reason on a line of the folder.
+
 GGUF Radar also reads the chat template files that Safetensors and PyTorch models keep next to their weights. These files are `tokenizer_config.json`, `chat_template.json` and `chat_template.jinja`, and the files `additional_chat_templates/<name>.jinja`, which version 5 of the Transformers library loads as named templates. The files `default.jinja` and `file.jinja` set the default template in that library, and llama.cpp asks for `tool_use`, so these three files are always read. Of the other files, at most 16 are read, and a folder with more files gets the finding `too_many_chat_templates`. The findings of such a file name the key `chat_template.<name>`, and the key `chat_template` for `default.jinja` and `file.jinja`. A template file is read only if it is a regular file. A device or a pipe gives `ERROR`. A `.jinja` file is read up to 4 MiB, and a `tokenizer_config.json` or `chat_template.json` file is read completely up to 16 MiB, because the Transformers library reads it without a limit. A longer file is not given `CLEAN` and not `ERROR`. It gets the finding `chat_template_too_large` and the verdict `SUSPICIOUS`, and the part that was not read is not checked. A longer `.jinja` file is still analyzed up to its limit. A local scan and a scan of a repository use the same code for this. A JSON file of 16 MiB that holds many small objects needs about 500 MB of memory while it is parsed, and the memory grows with the number of workers. You can scan one of them directly, and a folder scan picks them up automatically. A file can hold several templates, and they are checked within the limits that [How the checks work](how-it-works.md#named-templates) describes.
 
 ## Models on Hugging Face

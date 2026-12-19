@@ -305,3 +305,20 @@ def test_a_vocabulary_at_the_limits_is_checked_in_full_within_the_memory_bound(t
     assert len(conflicts) == 1, anomalies
     assert repr(_unused_text(MAX_TOKENIZER_TOKENS - 1)) in conflicts[0]
     assert not [a for a in anomalies if a.startswith("Tokenizer arrays not checked completely")]
+
+
+def test_a_folder_with_many_files_without_the_extension_scans_quickly(tmp_path: Path) -> None:
+    # A folder scan reads the first four bytes of every file. Measured: about 0.3 s for 20,000 files.
+    for d in range(20):
+        sub = tmp_path / f"d{d:02d}"
+        sub.mkdir()
+        for i in range(1000):
+            (sub / f"sha256-{i:04d}").write_bytes(b"{}")
+    build_test_gguf(tmp_path / "d19" / "sha256-model")
+    start = time.perf_counter()
+    results = hf_scanner.scan_targets([str(tmp_path)])
+    elapsed = time.perf_counter() - start
+    assert [(Path(r.target).name, r.verdict) for r in results] == [("sha256-model", "CLEAN")]
+    # Opening a file is much slower on Windows, and the bound was measured on Linux.
+    if sys.platform != "win32":
+        assert elapsed < 5.0, f"folder scan took {elapsed:.2f} s"

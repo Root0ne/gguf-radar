@@ -4,6 +4,18 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-19
+
+### Fixed
+
+- A folder scan found GGUF files only by the extension `.gguf`. A GGUF file under another name was not opened, and a folder with no other file to scan was reported as `CLEAN`. This held for the model store of Ollama, which names every file `sha256-<digest>`. A folder scan now reads the first four bytes of every file and scans each file that starts with `GGUF`, whatever its name. Thanks to @PyThonicsML for the report.
+
+### Changed
+
+- A folder in which no GGUF file and no chat template file is found is now `INCOMPLETE` with exit code `3`, with a note that nothing was scanned. Before, it was `CLEAN` with exit code `0`. A CI job that scans a folder which may hold no model must add `--accept-incomplete`.
+- A folder is also `INCOMPLETE` when a file or a subfolder in it cannot be opened, or when it holds more than 100,000 files whose names do not end in `.gguf`. The output names the reason on a line of the folder.
+- In a folder scan, a file that several names or links lead to is scanned once as a GGUF file. Before, it was scanned once for each name that ends in `.gguf`. A file with the name of a chat template file that starts with `GGUF` is read as a GGUF file and as a template. Linked folders are read on every supported Python version, each folder once.
+
 ## [0.2.3] - 2026-12-19
 
 ### Added
@@ -43,7 +55,7 @@ This release changes verdicts and exit codes. Read this part before you update a
 - A scan of a GGUF file on Hugging Face does not download the weights. When nothing is found, its verdict is now `INCOMPLETE` and no longer `CLEAN`. To check a model completely, download the file and scan it on your disk.
 - New exit code `3`: no target was flagged and every target could be read, but at least one target is `INCOMPLETE`. A CI job that scans Hugging Face models and expects exit code `0` must add `--accept-incomplete`, or scan the downloaded files.
 - A repository in which `--max-files` left GGUF files out is now `INCOMPLETE` with exit code `3`. Before, it was `ERROR` with exit code `1`. `ERROR` now means only that a target could not be read.
-- A local file is also `INCOMPLETE` when a part of its padding or of the bytes after the last tensor is longer than the check reads. It is also `INCOMPLETE` when it has a tensor of an unknown type, because the size of such a tensor is not known. Before, such a file could be `CLEAN`.
+- A local file is also `INCOMPLETE` when a part of its padding or of the bytes after the last tensor is longer than the check reads. It is also `INCOMPLETE` when it has a tensor of an unknown type, because the size of such a tensor is not known. Before, such a file could be `CLEAN`. Thanks to @Quaerendir for the report on tensors of an unknown type, and to @paisu-supai for the report on padding that the check does not read.
 - [When a scan is incomplete](docs/results.md#when-a-scan-is-incomplete) lists all cases.
 
 ### Fixed
@@ -243,7 +255,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Root0ne/gguf-radar/compare/v0.2.0...v0.2.1
