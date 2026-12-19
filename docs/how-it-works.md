@@ -65,7 +65,7 @@ The tensor table tells GGUF Radar where the last tensor ends. The file should en
 
 Machine code has no file signature, but a program can reach the kernel only in the way its platform defines: it loads the number of the system call into one register and then executes one instruction. GGUF Radar knows four of these conventions: x86-64 with `syscall`, 32-bit x86 with `int 0x80`, AArch64 on Linux with `svc #0` and AArch64 on macOS with `svc #0x80`. A load of a small constant into the number register that is followed closely by the kernel instruction is one stub. Padding or extra bytes with two or more stubs of the same convention are reported, for example as `x86-64 syscall stubs`, and count like a file signature. One stub alone is not reported, because random bytes and weights hold one now and then: about one region of 128 KiB in 1,800 in 23 public model files, and none of them held two. Code for other processors, Windows code, which calls library functions and not the kernel, code that computes the number or hides the instruction, and code with a single call are not recognised.
 
-On Hugging Face, GGUF Radar reads only the beginning and the end of the file to do this, so it does not need to download the weights.
+In a file on your disk, GGUF Radar reads all of these bytes. On Hugging Face, it reads only the beginning and the end of the file to do this, so it does not need to download the weights.
 
 This kind of hiding works only in GGUF files. The Safetensors loader rejects a file that has extra bytes, so it is not a concern for Safetensors models.
 
@@ -76,6 +76,8 @@ The tensor table gives the position and the size of every tensor. A tensor whose
 ## Padding
 
 The padding before the weights should contain only zeros. Some files use a large alignment value, which makes the padding large. That is allowed, so GGUF Radar does not reject large values. It reports the padding only when it contains bytes that are not zero.
+
+In a file on your disk, GGUF Radar reads all padding: the padding before the first tensor, the gaps between tensors and the bytes after the last tensor. It also does so with `--skip-weights`, because padding is not part of the weights. It reads the padding in pieces of 1 MiB, so a large alignment does not need more memory. A file signature, a system call stub or a run of text that crosses the border of two pieces is still found, and the result does not depend on the size of the pieces. Zero bytes are read quickly: 512 MiB of zero padding took about 0.4 seconds in a test. Bytes that are not zero take longer, about 0.3 seconds for 16 MiB. The scan time therefore grows with the size of the padding, also where the padding is a hole in a sparse file: a gap of 8 GiB of zeros took 6.4 seconds. The gap after a tensor of an unknown type is not read, because the size of that tensor is not known.
 
 ## Zero-scale blocks
 

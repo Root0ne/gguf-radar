@@ -7,6 +7,15 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ### Added
 
 - New high finding `prefilled_response`: the template writes fixed prose where the model starts its reply, after the assistant role header, for example a sentence inside an opened thinking block. The model reads it as the start of its own answer and continues it. The check reads the generation prompt and, in formats such as Mistral's that end the user turn with `[/INST]`, the text after that marker. Role headers, thinking blocks, channel names and other markup are not prose, and the words of a role header are read from the template itself. The chat templates of ByteDance Seed-OSS and ServiceNow Apriel 1.6 write such a sentence of their own. They are added to the list of known templates, and their prefill is shown as the note `known_template_prefill`. Thanks to Nina Mir (@nina-mir) for the report.
+## [0.2.5] - 2026-12-19
+
+### Fixed
+
+- A local scan read padding only in part. It read a gap between two tensors only when the gap was at most 4 MiB, the padding after the header only up to 16 MiB, and the bytes after the last tensor only in their first 4 MiB and last 64 KiB. With a large `general.alignment`, such as 8 MiB or 32 MiB, data in the unread part was not found, and the file was `INCOMPLETE`. A local scan now reads all padding and all bytes after the last tensor, in pieces of 1 MiB, with the same checks as before. A file signature or a system call stub that crosses the border of two pieces is still found. The memory of the check does not grow with the size of the padding. The reason `partly checked` for padding and for the bytes after the last tensor now appears only where a region cannot be read, such as the gap after a tensor of an unknown type. The gap after a tensor without elements is now read too. The anomaly for bytes after the last tensor now says `non-zero` instead of `non-zero sampled`, because all of these bytes are read. Hugging Face scans are unchanged. Thanks to @paisu-supai for the report and the proposed patch.
+
+### Changed
+
+- The check of the merges of a tokenizer tests the other readings of the merges in batches of 65,536 merges. Before, it held the readings of all merges at once, which added up to 24 MiB of arrays and a list of a million integers for a vocabulary at the limits. The findings do not change.
 
 ## [0.2.4] - 2026-12-19
 
@@ -259,7 +268,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2

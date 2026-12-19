@@ -46,14 +46,12 @@ A scan is incomplete in these cases:
 | A scan of a GGUF file on Hugging Face | The weights, and the padding between tensors. Only the beginning and the end of the file are fetched. |
 | A scan with `--skip-weights` | The weights. |
 | A repository scan in which `--max-files` left GGUF files out | The files that were left out. The output lists them. |
-| More than 4 MiB plus 64 KiB of zero bytes after the last tensor | The middle of these bytes. |
-| A gap between two tensors that is longer than 4 MiB | The bytes of this gap. |
-| A tensor of a type that GGUF Radar does not know | The size of such a tensor is not known, so its data and the bytes after the last tensor are not checked. |
+| A tensor of a type that GGUF Radar does not know | The size of such a tensor is not known, so its data, the padding after it and the bytes after the last tensor are not checked. |
 | A folder in which no GGUF file and no chat template file is found | Nothing. No file was scanned. |
 | A folder with a file or a subfolder that cannot be opened | These files. It is not known whether they are GGUF files. |
 | A folder with more than 100,000 files whose names do not end in `.gguf` | The files after this number. Their first bytes were not read. |
 
-To check a Hugging Face model completely, download the file and scan it on your disk.
+A scan of a file on your disk reads all padding and all bytes after the last tensor, however large the alignment is. To check a Hugging Face model completely, download the file and scan it on your disk.
 
 In a script or a CI job, `INCOMPLETE` gives exit code `3`. If you accept such results, for example because you scan Hugging Face models only for their chat templates, add `--accept-incomplete`. The verdict and the warning stay in the output, and the exit code is `0`.
 

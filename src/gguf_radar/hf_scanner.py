@@ -40,7 +40,7 @@ from .vocab_check import vocabulary_anomalies, vocabulary_findings
 
 HF_HOST = "huggingface.co"
 HF_API_BASE = f"https://{HF_HOST}/api/models"
-USER_AGENT = "gguf-radar/0.2.4"
+USER_AGENT = "gguf-radar/0.2.5"
 MAX_ZERO_SCALE_TENSORS_REPORTED = 20
 
 
@@ -414,8 +414,8 @@ def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) ->
             res,
             "padding",
             "partly_checked",
-            f"{rep.padding_bytes_not_read:,} padding bytes were not read, because a gap is longer than the limit "
-            "or lies next to a tensor without data",
+            f"{rep.padding_bytes_not_read:,} padding bytes were not read, because a gap lies after a tensor of "
+            "an unknown type or would end past the end of the file",
         )
     if rep.eof_bytes_not_read is None:
         _not_checked(res, "end_of_file", "not_checked", unknown if rep.unknown_quant_types else no_table)
@@ -424,8 +424,7 @@ def _local_coverage(res: FileScanResult, rep: Any, inspect_dead_blocks: bool) ->
             res,
             "end_of_file",
             "partly_checked",
-            f"{rep.eof_bytes_not_read:,} bytes after the last tensor were not read; "
-            "only the first 4 MiB and the last 64 KiB of them are read",
+            f"{rep.eof_bytes_not_read:,} bytes after the last tensor were not read",
         )
     dead = rep.dead_block_report
     if rep.n_tensors == 0:
