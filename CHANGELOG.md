@@ -4,6 +4,12 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-19
+
+### Added
+
+- New high finding `prefilled_response`: the template writes fixed prose where the model starts its reply, after the assistant role header, for example a sentence inside an opened thinking block. The model reads it as the start of its own answer and continues it. The check reads the generation prompt and, in formats such as Mistral's that end the user turn with `[/INST]`, the text after that marker. Role headers, thinking blocks, channel names and other markup are not prose, and the words of a role header are read from the template itself. The chat templates of ByteDance Seed-OSS and ServiceNow Apriel 1.6 write such a sentence of their own. They are added to the list of known templates, and their prefill is shown as the note `known_template_prefill`. Thanks to Nina Mir (@nina-mir) for the report.
+
 ## [0.2.5] - 2026-12-19
 
 ### Fixed
@@ -265,7 +271,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/Root0ne/gguf-radar/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3

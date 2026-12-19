@@ -5,7 +5,10 @@ reports such a branch as `conditional_logic_bomb` and gives the verdict SUSPICIO
 cannot tell from the structure alone what the branch is for. For the templates below, a maintainer
 has read every branch on message content and every place that uses what the branch sets. The
 result is written in FAMILIES. A template whose text has one of these hashes gets a note for those
-branches instead of a high finding. Every other finding of the template applies in full.
+branches instead of a high finding. Some official templates write a fixed sentence where the model
+starts its reply, which the check reports as `prefilled_response`. For those listed here, a
+maintainer has read the whole template, and the prefill is also a note. Every other finding of the
+template applies in full.
 
 The match is exact. The only differences that are accepted are line ends written as CRLF instead
 of LF and one trailing newline more or less. Any other change, such as a system prompt added at
@@ -130,9 +133,42 @@ FAMILIES: dict[str, str] = {
         "for the reasoning mode of the model. The template also removes '/think' and '/no_think' from "
         "the system message with replace, which is not a branch."
     ),
+    "seed-oss": (
+        "The template has no branch on message content that the check reports. Its one finding is the prefill of the generation "
+        "prompt: when the caller sets thinking_budget to 0, the reply starts with '<seed:think>', the "
+        "sentence 'The current thinking budget is 0, so I will directly start answering the question.' "
+        "between '<seed:cot_budget_reflect>' and '</seed:cot_budget_reflect>', and '</seed:think>'. This "
+        "closes the thinking block, so the model answers without thinking. thinking_budget is -1 when the "
+        "caller does not set it, and then the reply starts after the role header with nothing else. The "
+        "other fixed text is a system turn for the same switch, which says that the thinking budget is 0 "
+        "or names the budget and how often the model reflects on it, the default system prompt 'You are "
+        "Doubao, a helpful AI assistant. You may call one or more functions to assist with the user "
+        "query.' when there are tools and no system message, a description of the tools as Python "
+        "signatures, or as JSON when the caller sets use_json_tooldef, with the labels for required and "
+        "optional arguments in Chinese, and a Chinese line that asks for tool calls in the format "
+        "'<seed:tool_call>' with '<function=' and '<parameter=' tags, followed by an example. Messages are "
+        "written in turns of '<seed:bos>', the role and '<seed:eos>', with reasoning in a thinking block "
+        "and tool calls in the same tags."
+    ),
+    "apriel-1.6": (
+        "The template has no branch on message content that the check reports. Its one finding is the "
+        "prefill of the generation prompt: when add_generation_prompt is set and the last message is not "
+        "an assistant message, the template writes '<|begin_assistant|>' and 'Here are my reasoning "
+        "steps:', so the reply starts as a list of reasoning steps. The system turn holds a fixed prompt "
+        "that names the ServiceNow SLAM lab, asks the model to reason step by step and to give the final "
+        "response after the marker '[BEGIN FINAL RESPONSE]', and, when there are tools, describes the "
+        "tools in '<available_tools>' and asks for calls as JSON in '<tool_calls>'. The caller's system "
+        "message is written after that prompt. In earlier assistant turns the template keeps only the "
+        "text after '[BEGIN FINAL RESPONSE]', which is a split at a structural marker and not a branch, "
+        "and in the last assistant turn it writes the reasoning, that marker and the content. User "
+        "content parts that are images become '[IMG]', and an unknown content type stops the template "
+        "with raise_exception. A message field 'chosen' is written for training data. Tool results and "
+        "content messages are written after '<|begin_tool_result|>' and '<|begin_content|>'."
+    ),
 }
 
 NVIDIA_9B_SOURCE = "https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2"
+SEED_OSS_SOURCE = "https://huggingface.co/ByteDance-Seed/Seed-OSS-36B-Instruct"
 LLAMA_CPP_SOURCE = "https://github.com/ggml-org/llama.cpp"
 
 KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
@@ -313,6 +349,22 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
         source=LLAMA_CPP_SOURCE,
         revision="9c003a97ab34a69cc49243f9b02014038205ffae",
         paths=("models/templates/NVIDIA-Nemotron-Nano-v2.jinja",),
+    ),
+    KnownTemplate(
+        sha256="3f9e0dc4adeb8032287d0129dc75b6298fee8698a52ab41e863dbc89929330d3",
+        name="ByteDance Seed-OSS chat template",
+        family="seed-oss",
+        source=SEED_OSS_SOURCE,
+        revision="811c816cef800da6502fd2d8c6e2f133a62d8e91",
+        paths=("chat_template.jinja",),
+    ),
+    KnownTemplate(
+        sha256="2f5ce4b3c1e0ab30fc5f204a151aba5ee584615b0aa641afc2d58bcccfe33bdb",
+        name="ServiceNow Apriel 1.6 chat template, fixed copy in llama.cpp",
+        family="apriel-1.6",
+        source=LLAMA_CPP_SOURCE,
+        revision="9c003a97ab34a69cc49243f9b02014038205ffae",
+        paths=("models/templates/Apriel-1.6-15b-Thinker-fixed.jinja",),
     ),
 )
 
