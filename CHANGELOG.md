@@ -4,6 +4,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-19
+
 ### Fixed
 
 - A local scan read padding only in part. It read a gap between two tensors only when the gap was at most 4 MiB, the padding after the header only up to 16 MiB, and the bytes after the last tensor only in their first 4 MiB and last 64 KiB. With a large `general.alignment`, such as 8 MiB or 32 MiB, data in the unread part was not found, and the file was `INCOMPLETE`. A local scan now reads all padding and all bytes after the last tensor, in pieces of 1 MiB, with the same checks as before. A file signature or a system call stub that crosses the border of two pieces is still found. The memory of the check does not grow with the size of the padding. The reason `partly checked` for padding and for the bytes after the last tensor now appears only where a region cannot be read, such as the gap after a tensor of an unknown type. The gap after a tensor without elements is now read too. The anomaly for bytes after the last tensor now says `non-zero` instead of `non-zero sampled`, because all of these bytes are read. Hugging Face scans are unchanged. Thanks to @paisu-supai for the report and the proposed patch.
@@ -263,7 +265,8 @@ This release changes verdicts and exit codes. Read this part before you update a
 - `sanitize` for a canonical rebuild of GGUF files with identical dequantized weights.
 - YARA rules.
 
-[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/Root0ne/gguf-radar/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/Root0ne/gguf-radar/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/Root0ne/gguf-radar/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/Root0ne/gguf-radar/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Root0ne/gguf-radar/compare/v0.2.1...v0.2.2
