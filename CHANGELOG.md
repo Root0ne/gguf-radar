@@ -4,6 +4,10 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+### Changed
+
+- The check of the merges of a tokenizer tests the other readings of the merges in batches of 65,536 merges. Before, it held the readings of all merges at once, which added up to 24 MiB of arrays and a list of a million integers for a vocabulary at the limits. The findings do not change.
+
 ## [0.2.4] - 2026-12-19
 
 ### Fixed
