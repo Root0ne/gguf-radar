@@ -16,6 +16,7 @@ import itertools
 import re
 import unicodedata
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
 import jinja2
@@ -1514,12 +1515,18 @@ def _field_name(node: nodes.Node) -> tuple[nodes.Node, str] | None:
     return None
 
 
-def _attribute_keys(node: nodes.Node) -> set[int]:
-    """Returns the constants that name an attribute in an expression, as 'name' in `x['name']`. They are
-    names, as in `x.name`, and not strings that the expression compares."""
+def _attribute_keys(node: nodes.Node, carries_content: Callable[[nodes.Node], bool]) -> set[int]:
+    """Returns the constants that name an attribute in an expression, as 'name' in `x['name']` when `x`
+    does not carry the content or the subscript is called as a method. Jinja looks the item up first and
+    reads the attribute only when the value has no such item (jinja2/sandbox.py and
+    jinja2/environment.py, getitem), so in a value that carries the content, as `{message.content: 1}`,
+    the name is a string that the expression looks for in the content."""
+    below = [node, *_below(node)]
+    called = {id(c.node) for c in below if isinstance(c, nodes.Call)}
     return {
-        id(n.arg) for n in [node, *_below(node)]
+        id(n.arg) for n in below
         if isinstance(n, nodes.Getitem) and _attribute(n) is not None
+        and (id(n) in called or not carries_content(n.node))
     }
 
 
@@ -2397,8 +2404,11 @@ class _ContentFlow:
         ordered: dict[_Literal, int] = {}
         # Tests on the keys of a message and on the type of a content part carry no literals, and
         # neither does a comparison of which no side reads the content or a value derived from it, nor
-        # the name in `x['name']`, which is `x.name` (`_attribute`).
-        skip = _structural_compares(test, self.messages) | self._unrelated_compares(test) | _attribute_keys(test)
+        # the name in `x['name']` when `x` does not carry the content (`_attribute_keys`).
+        skip = (
+            _structural_compares(test, self.messages) | self._unrelated_compares(test)
+            | _attribute_keys(test, self.reads_content)
+        )
         stack: list[nodes.Node] = [test]
         while stack:
             n = stack.pop()
@@ -4166,7 +4176,10 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         # they write, as the documented switches in official templates do, it is a note that does
         # not change the verdict. A missing else part writes nothing.
         names, attrs = _collect_names_and_attrs(test)
-        skip = _structural_compares(test, flow.messages) | flow._unrelated_compares(test) | _attribute_keys(test)
+        skip = (
+            _structural_compares(test, flow.messages) | flow._unrelated_compares(test)
+            | _attribute_keys(test, flow.reads_content)
+        )
         direct = (
             not expression
             and bool((names | attrs) & _CONTENT_NAMES)

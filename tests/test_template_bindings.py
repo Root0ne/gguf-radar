@@ -492,11 +492,58 @@ def test_a_method_read_by_subscript_keeps_the_polarity_of_its_test() -> None:
     assert _bomb(template).absent_literals == ["zebra-key"]
 
 
-@pytest.mark.parametrize("read", ["m['tool_name']", "m.content['startswith']('zebra-key')"])
+@pytest.mark.parametrize("read", ["m['tool_name']", "m['query']", "m.content['startswith']('zebra-key')"])
 def test_the_name_in_a_subscript_is_not_a_trigger(read: str) -> None:
     test = read if "zebra" in read else read + " and 'zebra-key' in m.content"
     template = "{%- for m in messages %}{%- if " + test + " %}" + PROSE + "{%- endif %}{{- m.content }}{%- endfor %}"
     assert _bomb(template).trigger_literals == ["zebra-key"]
+
+
+# Jinja looks the item up first and falls back to the attribute only when the value has no such item
+# (jinja2/sandbox.py and jinja2/environment.py, getitem). In a mapping or a list made from the content,
+# the name is an item that the test looks for in the content.
+@pytest.mark.parametrize("test", [
+    "{message.content: 1}['zebra-key'] is defined",
+    "{message.content: 1}['zebra-key']",
+    "({message['content']: 1})['zebra-key'] is defined",
+    "(message.content | list)['zebra-key'] is defined",
+    "d['zebra-key'] is defined",
+])
+def test_the_name_in_a_subscript_of_a_value_made_from_the_content_is_a_trigger(test: str) -> None:
+    template = (
+        "{%- for message in messages %}{%- set d = {message.content: 1} %}{%- if " + test + " %}" + PROSE
+        + "{%- endif %}" + TURN + "{%- endfor %}" + GEN
+    )
+    finding = _bomb(template)
+    assert (finding.severity, finding.trigger_literals) == ("HIGH", ["zebra-key"])
+    assert _verdict(template) == "SUSPICIOUS"
+
+
+@pytest.mark.parametrize("test", [
+    "{m.content: 1}['zebra-key'] is defined",
+    "({m['content']: 1})['zebra-key']",
+    "d['zebra-key'] is defined and m.content",
+])
+def test_the_name_in_a_subscript_of_a_value_made_from_the_content_makes_the_test_direct(test: str) -> None:
+    template = (
+        "{%- for m in messages %}{%- set d = {m.content: 1} %}{%- if " + test + " %}x{%- endif %}"
+        "{{- m.content }}{%- endfor %}"
+    )
+    finding = _bomb(template)
+    assert (finding.severity, finding.trigger_literals) == ("HIGH", ["zebra-key"])
+
+
+@pytest.mark.parametrize("test", [
+    "{message.role: 1}['zebra-key'] is defined",
+    "e['zebra-key'] is defined",
+    "message['zebra-key'] is defined",
+])
+def test_the_name_in_a_subscript_of_a_value_without_the_content_is_not_a_trigger(test: str) -> None:
+    template = (
+        "{%- for message in messages %}{%- set e = {message.role: 1} %}{%- if " + test + " %}" + PROSE
+        + "{%- endif %}" + TURN + "{%- endfor %}" + GEN
+    )
+    assert _verdict(template) == "CLEAN"
 
 
 @pytest.mark.parametrize("read", ["m['zebra_flag']", "m.zebra_flag"])
