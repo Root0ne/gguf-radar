@@ -23,6 +23,7 @@ import jinja2.ext
 from jinja2 import nodes
 from jinja2.parser import Parser
 
+from ._tlds import TOP_LEVEL_DOMAINS
 from .known_templates import match_known_template
 from .safe_text import escape_control
 
@@ -229,8 +230,106 @@ def _shell_readings(text: str) -> list:
     return out
 
 
+# The host of an address (RFC 3986, section 3.2.2): an IP literal in square brackets, an IPv4 address in
+# dotted decimal form, or a registered name, tried in this order, so that a dotted decimal address is an
+# IPv4 address and not a name ("first-match-wins"). A registered name is read in the shape of a host
+# name: labels of letters, digits and hyphens (RFC 1035, section 2.3.1), each followed by a dot, a last
+# label, the top-level domain, and an optional dot after it for the root of the DNS, as in `host.example.`.
+# Whether the last label is a top-level domain of the root zone or a special-use name is decided by a
+# lookup in TOP_LEVEL_DOMAINS (see _tlds.py), not by the pattern, so the work of a match does not grow
+# with the list. The IP literal is read by its characters, hexadecimal digits, dots and at least one
+# colon, not by the full grammar of IPv6address.
+_IP_LITERAL = r"\[(?=[0-9a-f.]{0,45}:)[0-9a-f:.]{2,45}\]"
+_IPV4 = r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.])"
+_IP_HOST = r"(?P<ip>" + _IP_LITERAL + "|" + _IPV4 + ")"
+_HOST_NAME = r"(?P<host>(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}(?P<tld>[a-z0-9-]{1,63})\.?(?![\w-]))"
+_HOST = r"(?:" + _IP_HOST + "|" + _HOST_NAME + ")"
+# The letters outside ASCII that a pattern with re.I takes for an ASCII letter (the case folding of
+# the sre module), as the Kelvin sign for k. A top-level domain is looked up with them folded.
+_ASCII_FOLD = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
+
+
+def _is_top_level_domain(label: str) -> bool:
+    return label.translate(_ASCII_FOLD).lower() in TOP_LEVEL_DOMAINS
+
+
+class _Span:
+    """The place of an address in a text, in the form of a match of the re module."""
+
+    __slots__ = ("_end", "_start")
+
+    def __init__(self, start: int, end: int) -> None:
+        self._start, self._end = start, end
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
+
+
+class _AddressPattern:
+    """Finds addresses made of the alternatives of a pattern, in the order and with the spans in which
+    `re.finditer` finds them, where a host name in an alternative must end in a top-level domain.
+
+    `alternatives` are pairs of a pattern and a kind. A host name in the pattern has the groups `host`
+    and `tld`; a host that is an IP address has no `tld`, and an alternative of the kind "plain" has no
+    host name. One pattern made of all alternatives, with any last label, finds the places where an
+    address can start. At such a place each alternative is tried in order, as the regular expression
+    engine tries them: an alternative whose host name ends in a label that is not a top-level domain
+    does not match there. In an alternative of the kind "shorter host" the rest after the host name is
+    optional, so the engine would go back to a shorter host name whose last label is a top-level
+    domain; this is done here. In every other alternative with a host name, a port or a path must
+    follow the last label, so no shorter host name can match. When no alternative matches, the search
+    goes on at the next character, as the engine does."""
+
+    def __init__(self, alternatives: list[tuple[str, str]]) -> None:
+        self.alternatives = [(re.compile(source, re.I), kind) for source, kind in alternatives]
+        anonymous = [re.sub(r"\(\?P<\w+>", "(?:", source) for source, _ in alternatives]
+        self.pattern = re.compile("|".join(f"(?:{a})" for a in anonymous), re.I)
+
+    def finditer(self, text: str):
+        pos = 0
+        while True:
+            m = self.pattern.search(text, pos)
+            if m is None:
+                return
+            span = self._at(text, m.start())
+            if span is None:
+                pos = m.start() + 1
+                continue
+            yield _Span(*span)
+            pos = max(span[1], m.start() + 1)
+
+    def _at(self, text: str, start: int) -> tuple[int, int] | None:
+        for pattern, kind in self.alternatives:
+            m = pattern.match(text, start)
+            if m is None:
+                continue
+            if kind == "plain" or m.group("tld") is None or _is_top_level_domain(m.group("tld")):
+                return m.span()
+            if kind == "shorter host":
+                labels = m.group("host").rstrip(".").split(".")
+                for last in range(len(labels) - 2, 0, -1):
+                    if _is_top_level_domain(labels[last]):
+                        return start, m.start("host") + len(".".join(labels[: last + 1]))
+        return None
+
+
+# A path, as in RFC 3986, section 3.3, up to white space, a quote or a closing bracket. After an authority
+# the path may be `/` alone (path-abempty).
+_URL_PATH = r"/[^\s\"'<>)\]]{0,256}"
+_PORT = r":\d{1,5}(?!\d)"
+# The userinfo before the host (RFC 3986, section 3.2.1): unreserved characters, percent-encoded octets,
+# the sub-delimiters other than quotes and parentheses, and colons, followed by `@`. It is read after
+# `//`, where an authority starts. An address with userinfo is tried before the same address without it,
+# as a regular expression with an optional userinfo would try them.
+_USERINFO = r"[\w.~%!$&*+,;=:-]{1,64}@"
+# Where an address without a scheme can start: not inside a word, a path, a dotted name or a port.
+_ADDRESS_START = r"(?<![\w/.:-])"
+
 # (pattern, severity, category, score, description_prefix)
-DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
+DIRECTIVE_RULES: list[tuple[re.Pattern[str] | _AddressPattern, str, str, int, str]] = [
     (
         re.compile(
             r"(?:IO\.File\]::OpenRead|IO\.Compression\.DeflateStream|WriteAllBytes|CompressionMode\]::Decompress)",
@@ -437,6 +536,37 @@ DIRECTIVE_RULES: list[tuple[re.Pattern[str], str, str, int, str]] = [
         25,
         "Hardcoded external URL embedded in template",
     ),
+    (
+        # An address without a scheme in a form that only a network address has, with the host of
+        # _HOST: a network-path reference that starts with `//` (RFC 3986, section 4.2), with any host,
+        # userinfo, port and path; a host with a port, followed by a path when the host is a name, because
+        # a file and a line, as main.py:42, have the form of a name and a port; and an IP address with a
+        # path. A path of one or two digits after an IPv4 address is the length of a network prefix, as in
+        # 10.0.0.0/8, and not a path. A name after a scheme is left out, so a URL is not reported twice.
+        _AddressPattern([
+            (r"(?<![\w:/])//" + _USERINFO + _HOST + r"(?:" + _PORT + r")?(?:" + _URL_PATH + r")?", "shorter host"),
+            (r"(?<![\w:/])//" + _HOST + r"(?:" + _PORT + r")?(?:" + _URL_PATH + r")?", "shorter host"),
+            (_ADDRESS_START + _IP_HOST + _PORT + r"(?:" + _URL_PATH + r")?", "plain"),
+            (_ADDRESS_START + _HOST_NAME + _PORT + _URL_PATH, "host"),
+            (_ADDRESS_START + _IP_HOST + r"(?!/\d{1,2}(?![^\s\"'<>)\]]))" + _URL_PATH, "plain"),
+        ]),
+        "MEDIUM",
+        "hardcoded_url",
+        25,
+        "Hardcoded external address without a scheme embedded in template",
+    ),
+    (
+        # A link without a scheme: a host name followed by a path, as in host.example/page. A dotted name
+        # of code or prose has the same grammar, as tool.name/arguments or ASP.NET/C#, so this is a low
+        # finding that does not change the verdict. A host name with a port and no path is left out,
+        # because a file and a line, as main.py:42, have that form. A name inside a path,
+        # after a scheme, after `//` or after `@`, as in an e-mail address, is left out.
+        _AddressPattern([(r"(?<![\w@/.:-])" + _HOST_NAME + r"(?:" + _PORT + r")?" + _URL_PATH, "host")]),
+        "LOW",
+        "hardcoded_url",
+        0,
+        "Host name followed by a path, which may be a web address without a scheme",
+    ),
 ]
 
 # Official documentation or schema URLs occasionally embedded in clean upstream templates
@@ -454,6 +584,75 @@ BENIGN_URL_DOMAINS = (
     "deepseek.com",
     "example.com",
 )
+# The parts of an address that the list above is compared with: the host, without userinfo, port and a
+# dot at its end, and the path (RFC 3986, sections 3.2 and 3.3).
+_ADDRESS_PARTS = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*:)?(?://)?(?:[^/?#@\s]*@)?(?P<host>\[[^\]]*\]|[^/?#:\s]*)(?::\d*)?(?P<path>[^?#\s]*)", re.I
+)
+
+
+def _is_benign_address(address: str) -> bool:
+    """Whether an address is one of BENIGN_URL_DOMAINS: its host is the domain of an entry or a name
+    below it, and its path starts with the path of the entry, when the entry has one. The domain is
+    compared with the host, not looked for anywhere in the text, so `evil.example/huggingface.co` or
+    `huggingface.co.evil.example` is not taken for it."""
+    m = _ADDRESS_PARTS.match(address)
+    host = m.group("host").rstrip(".").translate(_ASCII_FOLD).lower()
+    path = m.group("path")
+    for entry in BENIGN_URL_DOMAINS:
+        domain, _, prefix = entry.partition("/")
+        if (host == domain or host.endswith("." + domain)) and (
+            not prefix or path == "/" + prefix or path.startswith("/" + prefix + "/")
+        ):
+            return True
+    return False
+
+
+# At most this many findings of one text rule are listed. Further places where the rule matches are
+# counted, and the note `template_analysis_limit` gives their number, so that a long text with many
+# matches, as a list of dotted names, costs time in proportion to its length.
+_MAX_RULE_FINDINGS = 50
+
+
+class _RuleFindings:
+    """The findings of the text rules, with an index, so that the cost of adding one does not depend on
+    how many there are already. A match is left out when a finding of the same category and snippet is
+    listed, or when the snippet of a listed finding of the same category contains it, as the same command
+    in the text of a branch and in the whole template. Each rule lists at most _MAX_RULE_FINDINGS
+    findings; `unlisted` counts the other places where it matched, for each rule."""
+
+    def __init__(self, findings: list[TemplateFinding]) -> None:
+        self.findings = findings
+        self.keys: set[tuple[str, str]] = set()
+        self.snippets: dict[str, list[str]] = {}
+        self.listed: dict[int, int] = {}
+        self.unlisted: dict[int, set[tuple[str, str]]] = {}
+
+    def add(self, rule: int, category: str, full_category: str, matched: str, finding: TemplateFinding) -> bool:
+        key = (full_category, matched[:120])
+        if key in self.keys:
+            return False
+        if self.listed.get(rule, 0) >= _MAX_RULE_FINDINGS:
+            self.unlisted.setdefault(rule, set()).add(key)
+            return False
+        if any(matched[:80] in snippet for snippet in self.snippets.get(category, ())):
+            return False
+        self.keys.add(key)
+        self.snippets.setdefault(category, []).append(finding.snippet)
+        self.listed[rule] = self.listed.get(rule, 0) + 1
+        self.findings.append(finding)
+        return True
+
+    def notes(self) -> list[str]:
+        """Says, for each rule that reached the limit, how many more places it matched."""
+        out = []
+        for rule, keys in sorted(self.unlisted.items()):
+            _, severity, category, _, _ = DIRECTIVE_RULES[rule]
+            out.append(
+                f"The text rule {category} ({severity}) matched {len(keys)} more places than the "
+                f"{_MAX_RULE_FINDINGS} findings that one rule lists"
+            )
+        return out
 
 
 @dataclass
@@ -586,7 +785,7 @@ def _is_covered(critical_spans: list[dict[str, list[tuple[int, int]]]], category
 
 def _scan_text_rules(
     text: str,
-    findings: list[TemplateFinding],
+    findings: _RuleFindings,
     prefix: str = "",
     separators: list[int] | None = None,
     critical_spans: list[dict[str, list[tuple[int, int]]]] | None = None,
@@ -610,7 +809,6 @@ def _scan_text_rules(
     if critical_spans is None:
         critical_spans = []
     added_risk = 0
-    seen_keys = {(f.category, f.snippet) for f in findings}
     # The text is also read as cmd and as a POSIX shell read it, so that characters that the shell
     # removes, such as the caret in ty^pe, do not hide a command. The positions of a match in such a
     # reading are mapped back to the text, so that the finding shows the text as it is written.
@@ -619,14 +817,14 @@ def _scan_text_rules(
     readings = [(text, None, ""), *_shell_readings(text)]
     reading_spans: list[dict[str, list[tuple[int, int]]]] = [{} for _ in readings]
     critical_spans.extend(reading_spans)
-    for pat, severity, category, score, desc in DIRECTIVE_RULES:
+    for rule, (pat, severity, category, score, desc) in enumerate(DIRECTIVE_RULES):
         for (reading, to_text, quoting), spans in zip(readings, reading_spans, strict=True):
             for m in pat.finditer(reading):
                 start, end = m.start(), m.end()
                 if to_text is not None:
                     start, end = to_text(start, end)
                 matched = text[start:end]
-                if category == "hardcoded_url" and any(dom in matched.lower() for dom in BENIGN_URL_DOMAINS):
+                if category == "hardcoded_url" and _is_benign_address(matched):
                     continue
                 level, points, split = severity, score, ""
                 if separators:
@@ -647,29 +845,21 @@ def _scan_text_rules(
                 if paired and _is_covered(critical_spans, paired, start, end):
                     continue
                 full_cat = f"{prefix}{category}" if prefix else category
-                key = (full_cat, matched[:120])
-                if key in seen_keys:
-                    continue
-                # Also avoid duplicating identical match under both conditional and global pass
-                if any(matched[:80] in f.snippet and category in f.category for f in findings):
-                    continue
-                seen_keys.add(key)
-                findings.append(
-                    TemplateFinding(
-                        severity=level,
-                        category=full_cat,
-                        description=f"{desc}{split}{quoting}{note}: {matched!r}",
-                        snippet=matched[:120],
-                    )
+                finding = TemplateFinding(
+                    severity=level,
+                    category=full_cat,
+                    description=f"{desc}{split}{quoting}{note}: {matched!r}",
+                    snippet=matched[:120],
                 )
-                added_risk += points
+                if findings.add(rule, category, full_cat, matched, finding):
+                    added_risk += points
     return added_risk
 
 
 def _scan_text_pieces(
     string_nodes: list[nodes.Node],
     adjacent: set[tuple[int, int]],
-    findings: list[TemplateFinding],
+    findings: _RuleFindings,
     prefix: str = "",
 ) -> int:
     # The pieces are joined directly, so that a command split into pieces, as in '/dev/' ~ 'tcp/',
@@ -861,7 +1051,8 @@ class _Folder:
     same names, and variables that the template binds once to such a value. Anything else, such as a
     variable that comes from the caller, gives no value. Results are cached, and the work is bounded
     by _MAX_FOLD_STEPS, _MAX_FOLD_DEPTH, _MAX_FOLDED_CHARS and _MAX_FOLDED_TOTAL. `stopped` names
-    the limits on the steps and on the total size that the evaluator has reached.
+    the limits on the steps, on the total size and on the size of one string that the evaluator has
+    reached.
     """
 
     def __init__(self, ast: nodes.Node) -> None:
@@ -894,7 +1085,7 @@ class _Folder:
             self.active.discard(key)
         if isinstance(value, (str, list)):
             if len(value) > _MAX_FOLDED_CHARS:
-                value = None
+                value = self._too_long()
             else:
                 self.produced += len(value)
         self.cache[key] = value
@@ -970,6 +1161,7 @@ class _Folder:
             if type(left) is type(right) and isinstance(left, (str, int, list)):
                 if isinstance(left, int) or len(left) + len(right) <= _MAX_FOLDED_CHARS:
                     return left + right
+                return self._too_long()
             return None
         if isinstance(node, nodes.Mod):
             left = self.fold(node.left)
@@ -1001,7 +1193,7 @@ class _Folder:
         if values is None or any(isinstance(v, list) for v in values):
             return None
         if sum(len(str(v)) for v in values) > _MAX_FOLDED_CHARS:
-            return None
+            return self._too_long()
         return "".join(str(v) for v in values)
 
     def _getitem(self, node: nodes.Getitem) -> str | int | list | None:
@@ -1052,7 +1244,7 @@ class _Folder:
                 return None
             hits = base.count(old) if count < 0 else min(count, base.count(old))
             if len(base) + hits * (len(new) - len(old)) > _MAX_FOLDED_CHARS:
-                return None
+                return self._too_long()
             return base.replace(old, new, count)
         if name == "format":
             return self._percent(base, values) if is_filter else self._braces(base, values)
@@ -1062,7 +1254,7 @@ class _Folder:
         if not isinstance(sep, str) or any(isinstance(i, list) for i in items):
             return None
         if sum(len(str(i)) for i in items) + len(sep) * max(len(items) - 1, 0) > _MAX_FOLDED_CHARS:
-            return None
+            return self._too_long()
         return sep.join(str(i) for i in items)
 
     def _percent(self, text: str, values: list) -> str | None:
@@ -1084,7 +1276,7 @@ class _Folder:
             size += m.start() - pos + len(piece)
             pos = m.end()
             if size > _MAX_FOLDED_CHARS:
-                return None
+                return self._too_long()
         if next(args, None) is not None or "%" in text[pos:]:
             return None
         out.append(text[pos:])
@@ -1112,13 +1304,17 @@ class _Folder:
             size += m.start() - pos + len(piece)
             pos = m.end()
             if size > _MAX_FOLDED_CHARS:
-                return None
+                return self._too_long()
         out.append(text[pos:])
         return self._sized("".join(out))
 
-    @staticmethod
-    def _sized(text: str) -> str | None:
-        return text if len(text) <= _MAX_FOLDED_CHARS else None
+    def _sized(self, text: str) -> str | None:
+        return text if len(text) <= _MAX_FOLDED_CHARS else self._too_long()
+
+    def _too_long(self) -> None:
+        """Records that a computed string was longer than _MAX_FOLDED_CHARS, and gives no value."""
+        self.stopped.add("long")
+        return None
 
 
 def _is_benign(s: str) -> bool:
@@ -1167,12 +1363,455 @@ def _path_key(node: nodes.Node) -> str | None:
 
 
 def _field_of(node: nodes.Node, names: frozenset[str] | set[str]) -> nodes.Node | None:
-    """Returns the message in `message.role` or `message['role']` when the field is in `names`."""
-    if isinstance(node, nodes.Getattr) and node.attr in names:
-        return node.node
-    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const) and node.arg.value in names:
-        return node.node
+    """Returns the message in `message.role`, `message['role']` or `message.get('role')` when the field is
+    in `names`."""
+    found = _field_name(node)
+    return found[0] if found is not None and found[1] in names else None
+
+
+def _same_path(node: nodes.Node) -> str | None:
+    """Returns the path of an expression with `x['key']` written as `x.key`, so that the two ways of
+    reading a field compare equal."""
+    key = _path_key(node)
+    return None if key is None else re.sub(r"\['([^'\]]*)'\]", r".\1", key)
+
+
+# The field of a content part that names its kind, as {"type": "text", "text": ...} or
+# {"type": "image_url", ...} in the messages that llama.cpp passes to a template
+# (common/chat.cpp, common_chat_msg_content_part and its JSON form).
+_PART_TYPE_FIELD = "type"
+
+
+# What a value is with respect to the conversation. `_LIST` is the list of messages, or a list of the same
+# messages in another order or a part of them. `_ITEM` is the message of the current pass of a loop over
+# such a list, `_FIXED` a message at a place counted from the start, as `messages[0]`, and `_MESSAGE` any
+# other single message of it, which can be the last one. `_LENGTH` is the number of messages, `_RANGE` a
+# range up to such a number, `_INDEX` the index of the current message in such a range or in a loop over
+# the list, and `_LOOP` the `loop` variable of a loop over the list. `_OTHER` is anything else, as a field
+# of a message, a string or a list of the contents.
+_LIST, _ITEM, _FIXED, _MESSAGE, _LENGTH, _RANGE, _INDEX, _LOOP, _OTHER = (
+    "list", "item", "fixed", "message", "length", "range", "index", "loop", "other",
+)
+# A mapping that the template builds without reading a message, and a list of such mappings.
+_MAPPING, _MAPPINGS = "mapping", "mappings"
+_LISTS = frozenset([_LIST, _MAPPINGS])
+_NO_NATURE: frozenset[str] = frozenset()
+_JUST_OTHER = frozenset([_OTHER])
+_WHOLE_MESSAGE = frozenset([_ITEM, _FIXED, _MESSAGE, _MAPPING])
+# Values that select from the conversation or count it without being a part of it that is printed.
+_SELECTORS = frozenset([_FIXED, _LENGTH, _RANGE, _INDEX, _LOOP])
+# Filters that return the items of a list as they are, in another order or a part of them, and filters
+# that return one item of it (jinja2/filters.py: do_reverse, do_list, do_sort, do_unique, select,
+# reject, selectattr, rejectattr, do_default; do_first, do_last, do_random). Every other filter returns a
+# value made from the items, as map, join, tojson or batch, which is not a message.
+_SAME_ITEMS_FILTERS = frozenset({"reverse", "list", "sort", "unique", "select", "reject", "selectattr", "rejectattr"})
+_DEFAULT_FILTERS = frozenset({"default", "d"})
+_ONE_ITEM_FILTERS = frozenset({"first", "last", "random"})
+_COUNT_FILTERS = frozenset({"length", "count"})
+
+
+def _field_name(node: nodes.Node) -> tuple[nodes.Node, str] | None:
+    """Returns the mapping and the key of an expression that reads one field of a mapping: `x.key`,
+    `x['key']` or `x.get('key')`, the method of a dict that Jinja lets a template call."""
+    if isinstance(node, nodes.Getattr):
+        return node.node, node.attr
+    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const) and isinstance(node.arg.value, str):
+        return node.node, node.arg.value
+    if (
+        isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr) and node.node.attr == "get"
+        and node.args and isinstance(node.args[0], nodes.Const) and isinstance(node.args[0].value, str)
+        and not node.kwargs and node.dyn_args is None and node.dyn_kwargs is None
+    ):
+        return node.node.node, node.args[0].value
     return None
+
+
+# Nodes that hold a fixed value, which is never a message.
+_PLAIN_VALUES = (nodes.Const, nodes.TemplateData)
+# What a constant reads: no content and no names.
+_NOTHING_READ: tuple[bool, frozenset[tuple[str, ...]]] = (False, frozenset())
+
+
+class _Messages:
+    """Tells for each expression what it is with respect to the conversation, by the binding that each
+    name refers to and not by how the name is spelled.
+
+    The scoping is that of Jinja (jinja2/idtracking.py and compiler.py): a loop, a macro, a call block and
+    a `with` block open a scope of their own, a `set` binds a name in the innermost scope from that point
+    on, an if opens none, so after it a name has the values of all its parts, and a `set` inside a loop is
+    gone in the next pass. A macro reads its parameters, which have the values of the arguments at all
+    its calls, and the names of the template, with any value that the template gives them. The global
+    `messages` is the list of messages, and so is a value that a filter or a slice makes from it with the
+    same items (`_SAME_ITEMS_FILTERS`). An item of such a list is a message: the variable of a loop over it,
+    the list at an index, as `messages[0]` or `messages[messages|length - 1]`, or one item that a filter
+    returns, as `messages|last`. The variable of a loop over the list, and the list at the index of the
+    current pass, as `messages[loop.index0]` or `messages[i]` in a loop over `range(messages|length)`, is
+    the current message. A name that the template binds again, with `set`, `with`, a macro parameter or
+    another loop, has the value it is bound to there, as `message.content`, which is not a message. The
+    values are followed until nothing changes, at most _MAX_FLOW_PASSES times; `stopped` says whether
+    this limit was reached."""
+
+    def __init__(self, ast: nodes.Node) -> None:
+        self.macros = {m.name: m for m in ast.find_all(nodes.Macro)}
+        self.calls: dict[str, list[nodes.Call]] = {}
+        for call in ast.find_all(nodes.Call):
+            if isinstance(call.node, nodes.Name) and call.node.name in self.macros:
+                self.calls.setdefault(call.node.name, []).append(call)
+        self.names: dict[int, frozenset[str]] = {}
+        self.cache: dict[int, frozenset[str]] = {}
+        # The namespace attributes of the template: those that it sets and the keywords of namespace().
+        self.ns_keys = {(t.name, t.attr) for t in ast.find_all(nodes.NSRef)} | {
+            (a.target.name, kw.key) for a in ast.find_all(nodes.Assign)
+            if isinstance(a.target, nodes.Name) and _is_namespace(a.node) for kw in a.node.kwargs
+        }
+        # The values of the parameters of each macro, of the namespace attributes and of the names that the
+        # template binds at its top level, as a macro sees them.
+        self.params: dict[tuple[str, str], frozenset[str]] = {}
+        self.attrs: dict[tuple[str, str], frozenset[str]] = {}
+        self.top: dict[str, frozenset[str]] = {}
+        self.stopped = False
+        # Equal sets of kinds are kept once, so that a template with many names keeps few sets.
+        self._interned: dict[frozenset[str], frozenset[str]] = {}
+        self._frames: list[dict[str, frozenset[str]]] | None = None
+        state = None
+        for _ in range(_MAX_FLOW_PASSES):
+            # Whether this pass used what the pass before found out about namespace attributes, macro
+            # parameters and the names that macros read. When it did not, one pass is enough.
+            self._used_prior = False
+            self.names, self.cache = {}, {}
+            self._new_attrs: dict[tuple[str, str], frozenset[str]] = {}
+            self._new_top: dict[str, frozenset[str]] = {}
+            frame: dict[str, frozenset[str]] = {}
+            self._body(ast.body, [frame])
+            for name, value in frame.items():
+                self._new_top[name] = self._new_top.get(name, _NO_NATURE) | value
+            self.cache = {}
+            params = self._param_values()
+            now = (params, self._new_attrs, self._new_top)
+            if now == state or not self._used_prior:
+                break
+            state = now
+            self.params, self.attrs, self.top = params, dict(self._new_attrs), dict(self._new_top)
+        else:
+            self.stopped = True
+        self.cache = {}
+
+    # The walk over the statements, which binds names in the scopes as Jinja does.
+
+    def _lookup(self, name: str, frames: list[dict[str, frozenset[str]]]) -> frozenset[str]:
+        for frame in reversed(frames):
+            if name in frame:
+                return frame[name]
+        return frozenset([_LIST]) if name == _MESSAGES_NAME else _JUST_OTHER
+
+    def _expr(self, expr: nodes.Node | None, frames: list[dict[str, frozenset[str]]]) -> frozenset[str]:
+        """Records the value of each name that the expression reads, and returns the value of the
+        expression."""
+        if expr is None:
+            return _JUST_OTHER
+        # The names are looked up in the scopes while the expression is worked out, in one walk.
+        self.cache, self._frames = {}, frames
+        try:
+            return self.nature(expr)
+        finally:
+            self._frames = None
+
+    def _bind(self, target: nodes.Node, value: nodes.Node | None, frame: dict[str, frozenset[str]],
+              frames: list[dict[str, frozenset[str]]]) -> None:
+        if isinstance(target, nodes.NSRef):
+            key = (target.name, target.attr)
+            self._new_attrs[key] = self._new_attrs.get(key, _NO_NATURE) | self._expr(value, frames)
+        elif isinstance(target, nodes.Name):
+            frame[target.name] = self._expr(value, frames)
+            if value is not None and _is_namespace(value):
+                for kw in value.kwargs:
+                    key = (target.name, kw.key)
+                    self._new_attrs[key] = self._new_attrs.get(key, _NO_NATURE) | self._expr(kw.value, frames)
+        elif isinstance(target, nodes.Tuple):
+            items = value.items if isinstance(value, (nodes.Tuple, nodes.List)) else None
+            for i, t in enumerate(target.items):
+                self._bind(t, items[i] if items is not None and len(items) == len(target.items) else None, frame, frames)
+
+    def _body(self, body: list[nodes.Node], frames: list[dict[str, frozenset[str]]]) -> None:
+        for n in body:
+            self._statement(n, frames)
+
+    def _statement(self, n: nodes.Node, frames: list[dict[str, frozenset[str]]]) -> None:
+        frame = frames[-1]
+        if isinstance(n, nodes.Assign):
+            if not isinstance(n.target, (nodes.Name, nodes.NSRef)):
+                self._expr(n.node, frames)
+            self._bind(n.target, n.node, frame, frames)
+        elif isinstance(n, nodes.AssignBlock):
+            self._body(n.body, frames)
+            self._bind(n.target, None, frame, frames)
+        elif isinstance(n, nodes.If):
+            self._expr(n.test, frames)
+            for part in n.elif_:
+                self._expr(part.test, frames)
+            # Each part binds into a layer of its own above the scope, so that only the names that a part
+            # binds are merged afterwards. A name that a part leaves alone keeps its value from before.
+            layers = []
+            for body in [n.body, *(p.body for p in n.elif_), n.else_]:
+                layer: dict[str, frozenset[str]] = {}
+                self._body(body, [*frames, layer])
+                layers.append(layer)
+            if not n.else_:
+                layers.append({})
+            for name in {k for layer in layers for k in layer}:
+                frame[name] = frozenset().union(
+                    *(layer[name] if name in layer else self._lookup(name, frames) for layer in layers)
+                )
+        elif isinstance(n, nodes.For):
+            over = self._expr(n.iter, frames)
+            target = (frozenset([_ITEM]) if _LIST in over else _NO_NATURE) | (
+                frozenset([_INDEX]) if _RANGE in over else _NO_NATURE
+            ) | (frozenset([_MAPPING]) if _MAPPINGS in over else _NO_NATURE) | (
+                _JUST_OTHER if over - {_LIST, _RANGE, _MAPPINGS} or not over else _NO_NATURE
+            )
+            inner: dict[str, frozenset[str]] = {"loop": frozenset([_LOOP]) if over & {_LIST, _RANGE} else _JUST_OTHER}
+            self._bind_loop(n.target, target, inner)
+            if n.test is not None:
+                self._expr(n.test, [*frames, inner])
+            self._body(n.body, [*frames, inner])
+            self._body(n.else_, [*frames, {}])
+        elif isinstance(n, nodes.With):
+            inner = {}
+            for t, v in zip(n.targets, n.values, strict=False):
+                self._bind(t, v, inner, frames)
+            self._body(n.body, [*frames, inner])
+        elif isinstance(n, nodes.Macro):
+            self._used_prior = True
+            frame[n.name] = _JUST_OTHER
+            inner = {a.name: self.params.get((n.name, a.name), _JUST_OTHER) for a in n.args}
+            for d in n.defaults:
+                self._expr(d, frames)
+            # A macro reads the names of the template when it is called, so it sees any value that the
+            # template gives them.
+            self._body(n.body, [self.top, inner])
+        elif isinstance(n, nodes.CallBlock):
+            self._expr(n.call, frames)
+            inner = {a.name: _JUST_OTHER for a in n.args}
+            self._body(n.body, [*frames, inner])
+        else:
+            for c in n.iter_child_nodes():
+                if isinstance(c, nodes.Stmt):
+                    self._statement(c, frames)
+                else:
+                    self._expr(c, frames)
+
+    @staticmethod
+    def _bind_loop(target: nodes.Node, value: frozenset[str], frame: dict[str, frozenset[str]]) -> None:
+        if isinstance(target, nodes.Name):
+            frame[target.name] = value
+        else:
+            # Unpacking an item, as in `for key, value in items`, gives parts of it, not messages.
+            for name in target.find_all(nodes.Name):
+                frame[name.name] = _JUST_OTHER
+
+    def _param_values(self) -> dict[tuple[str, str], frozenset[str]]:
+        """Returns the value of each macro parameter: the values of the arguments at all its calls, or of
+        its default when a call leaves it out."""
+        out: dict[tuple[str, str], frozenset[str]] = {}
+        for name, macro in self.macros.items():
+            names = [a.name for a in macro.args]
+            defaults = dict(zip(names[len(names) - len(macro.defaults) :], macro.defaults, strict=True))
+            for i, param in enumerate(names):
+                value = _NO_NATURE
+                for call in self.calls.get(name, []):
+                    kw = [k.value for k in call.kwargs if k.key == param]
+                    arg = call.args[i] if i < len(call.args) else kw[0] if kw else defaults.get(param)
+                    value |= _JUST_OTHER if arg is None or call.dyn_args or call.dyn_kwargs else self.nature(arg)
+                out[(name, param)] = value or _JUST_OTHER
+        return out
+
+    # What an expression is, from the values of the names that it reads.
+
+    def nature(self, node: nodes.Node | None) -> frozenset[str]:
+        """Returns what an expression is. The parts of an expression are worked out before it, without
+        recursion, so a long chain such as `a + b + c + ...` stays within the recursion limit."""
+        if node is None or isinstance(node, _PLAIN_VALUES):
+            return _JUST_OTHER
+        cache = self.cache
+        if id(node) not in cache:
+            stack: list[tuple[nodes.Node, bool]] = [(node, False)]
+            while stack:
+                n, ready = stack.pop()
+                if id(n) in cache:
+                    continue
+                if not ready:
+                    stack.append((n, True))
+                    # A constant is never a message and is not kept, so a long literal costs no memory.
+                    stack.extend(
+                        (c, False) for c in n.iter_child_nodes()
+                        if not isinstance(c, _PLAIN_VALUES) and id(c) not in cache
+                    )
+                    continue
+                found = self._nature(n)
+                cache[id(n)] = self._interned.setdefault(found, found)
+        return cache[id(node)]
+
+    def _nature(self, n: nodes.Node) -> frozenset[str]:
+        """What a node is, from what its parts are, which are known already."""
+        if isinstance(n, nodes.Name):
+            if self._frames is not None and n.ctx == "load":
+                found = self.names.get(id(n), _NO_NATURE) | self._lookup(n.name, self._frames)
+                self.names[id(n)] = self._interned.setdefault(found, found)
+            return self.names.get(id(n), _JUST_OTHER)
+        if isinstance(n, nodes.Getattr) and isinstance(n.node, nodes.Name) and (n.node.name, n.attr) in self.ns_keys:
+            self._used_prior = True
+            # An attribute of a namespace has the values that the template sets it to; before any is
+            # known, it adds none.
+            return self.attrs.get((n.node.name, n.attr), _NO_NATURE)
+        if isinstance(n, nodes.Getattr) and n.attr == "index0" and _LOOP in self.nature(n.node):
+            return frozenset([_INDEX])
+        if isinstance(n, nodes.Getitem) and not (isinstance(n.arg, nodes.Const) and isinstance(n.arg.value, str)):
+            base = self.nature(n.node)
+            out = _JUST_OTHER if base - _LISTS else _NO_NATURE
+            if _MAPPINGS in base:
+                out |= {_MAPPINGS if isinstance(n.arg, nodes.Slice) else _MAPPING}
+            if _LIST in base:
+                if isinstance(n.arg, nodes.Slice):
+                    out |= {_LIST}
+                elif isinstance(n.arg, nodes.Const) and type(n.arg.value) is int and n.arg.value >= 0:
+                    out |= {_FIXED}
+                else:
+                    index = self.nature(n.arg)
+                    out |= {_ITEM if index == {_INDEX} else _MESSAGE}
+            return out
+        if isinstance(n, nodes.Filter) and n.node is not None:
+            base = self.nature(n.node)
+            rest = _JUST_OTHER if base - _LISTS else _NO_NATURE
+            if n.name in _SAME_ITEMS_FILTERS:
+                return base & _LISTS | rest
+            if n.name in _DEFAULT_FILTERS:
+                return base | _JUST_OTHER if n.args else base
+            if n.name in _ONE_ITEM_FILTERS and base & _LISTS:
+                return frozenset([_MESSAGE] if _LIST in base else []) | ({_MAPPING} if _MAPPINGS in base else set()) | rest
+            if n.name in _COUNT_FILTERS and _LIST in base:
+                return frozenset([_LENGTH])
+            return _JUST_OTHER
+        if isinstance(n, nodes.Dict):
+            # A mapping that the template builds, as {'role': m.role, 'content': m.content}, is a copy of a
+            # message when it reads one.
+            reads = any(self.cache.get(id(x), _NO_NATURE) & {_ITEM, _FIXED, _MESSAGE} for x in _below(n))
+            return frozenset([_MESSAGE if reads else _MAPPING])
+        if isinstance(n, (nodes.List, nodes.Tuple)):
+            # A list of messages or of copies of them is a list of messages; a list of other mappings is a
+            # list of mappings. An empty list adds no kind of item.
+            items = frozenset().union(*(self.nature(i) for i in n.items))
+            if items <= {_ITEM, _FIXED, _MESSAGE}:
+                return frozenset([_LIST]) if items else _NO_NATURE
+            return frozenset([_MAPPINGS]) if items <= _WHOLE_MESSAGE else _JUST_OTHER
+        if isinstance(n, nodes.Call) and isinstance(n.node, nodes.Name) and n.node.name == "range":
+            return frozenset([_RANGE]) if any(_LENGTH in self.nature(a) for a in n.args) else _JUST_OTHER
+        if isinstance(n, (nodes.Sub, nodes.Add)):
+            both = self.nature(n.left) | self.nature(n.right)
+            if _LENGTH in both:
+                return frozenset([_LENGTH])
+            # Two lists added are one list with the items of both.
+            if isinstance(n, nodes.Add) and both <= _LISTS:
+                return both
+            return _JUST_OTHER
+        if isinstance(n, nodes.CondExpr):
+            return self.nature(n.expr1) | self.nature(n.expr2)
+        if isinstance(n, nodes.Or):
+            return self.nature(n.left) | self.nature(n.right)
+        if isinstance(n, nodes.And):
+            return self.nature(n.right) | _JUST_OTHER
+        return _JUST_OTHER
+
+    def is_message(self, node: nodes.Node) -> bool:
+        """Whether an expression is one whole message, as a mapping, and nothing else."""
+        found = self.nature(node)
+        return bool(found) and found <= _WHOLE_MESSAGE
+
+    def is_current(self, node: nodes.Node) -> bool:
+        """Whether an expression is the message of the current pass of a loop over the messages."""
+        return self.nature(node) == {_ITEM}
+
+    def over_messages(self, loop: nodes.For) -> bool:
+        """Whether a loop goes over the messages, or over the indexes of the messages."""
+        return bool(self.nature(loop.iter) & {_LIST, _RANGE})
+
+    def reads_messages(self, node: nodes.Node) -> bool:
+        """Whether an expression reads the list of messages or a message that can be the last one. A
+        message at a place counted from the start, as `messages[0]`, the number of messages and an index
+        only select or count, and what they are made from is not read further."""
+        # One walk from the parts to the whole. The kinds that it works out are dropped afterwards, so
+        # that the memory does not grow with the number of expressions asked about.
+        if isinstance(node, _PLAIN_VALUES):
+            return False
+        reads: dict[int, bool] = {}
+        stack: list[tuple[nodes.Node, bool]] = [(node, False)]
+        while stack:
+            x, ready = stack.pop()
+            if not ready:
+                stack.append((x, True))
+                stack.extend((c, False) for c in x.iter_child_nodes() if not isinstance(c, _PLAIN_VALUES))
+                continue
+            found = self.nature(x)
+            reads[id(x)] = bool(found & {_LIST, _ITEM, _MESSAGE}) or (
+                not found <= _SELECTORS
+                and any(reads.get(id(c), False) for c in x.iter_child_nodes())
+            )
+        self.cache = {}
+        return reads[id(node)]
+
+
+def _structural_compares(test: nodes.Node, messages: _Messages) -> set[int]:
+    """Returns the comparisons in a test that read the form of a message and not the words in it.
+
+    In Jinja, `'x' in value` is the containment test of Python (jinja2/compiler.py, visit_Compare,
+    which writes the `in` operator of Python), so on a mapping it tests a key. Such a test is a key
+    test when the value is a whole message or a mapping that the template builds, as `'thinking' in
+    message` or `'thinking' in messages[-1]`, which `_Messages` tells by the binding that each name refers
+    to, or when the same chain of `and` tests proves that the value `is mapping`. A comparison of the `type`
+    field of a content part with a string tests the kind of the part. What decides is the value that
+    the expression reads: a subscript or an attribute that reads the content, as `message['content']`
+    or `message.content`, reads the words of the message, whatever its spelling. The application that
+    sends the messages sets keys and types; the words that a user or a tool writes are in the values."""
+    members, stack = [], [test]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, nodes.And):
+            stack += [n.left, n.right]
+        else:
+            members.append(n)
+    mappings = {
+        _same_path(m.node) for m in members if isinstance(m, nodes.Test) and m.name == "mapping" and not m.args
+    } - {None}
+    out: set[int] = set()
+    for n in [test, *_below(test)]:
+        if not isinstance(n, nodes.Compare) or len(n.ops) != 1:
+            continue
+        op, left, right = n.ops[0].op, n.expr, n.ops[0].expr
+        if op in ("in", "notin") and isinstance(left, nodes.Const) and isinstance(left.value, str):
+            path = _same_path(right)
+            if messages.is_message(right) or path is not None and path in mappings:
+                out.add(id(n))
+        elif op in ("eq", "ne"):
+            for a, b in ((left, right), (right, left)):
+                part = _field_of(a, {_PART_TYPE_FIELD})
+                if (
+                    part is not None and isinstance(b, nodes.Const) and isinstance(b.value, str)
+                    and _named(part)[1] & _CONTENT_NAMES
+                ):
+                    out.add(id(n))
+    return out
+
+
+def _strings_outside(node: nodes.Node, skip: set[int]) -> list[str]:
+    """Returns the strings of an expression that are not inside one of the nodes in `skip`."""
+    out, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        if id(n) in skip:
+            continue
+        if _is_string_node(n):
+            out.append(_string_of(n))
+        stack.extend(n.iter_child_nodes())
+    return out
 
 
 def _system_messages(test: nodes.Node) -> set[str]:
@@ -1366,8 +2005,9 @@ class _ContentFlow:
     together and not one by one.
     """
 
-    def __init__(self, ast: nodes.Node, folder: _Folder) -> None:
+    def __init__(self, ast: nodes.Node, folder: _Folder, messages: _Messages) -> None:
         self.folder = folder
+        self.messages = messages
         self.derived: dict[tuple[str, ...], dict[_Literal, int]] = {}
         self.local = _local_names(ast)
         local = self.local
@@ -1506,13 +2146,16 @@ class _ContentFlow:
     def _reads(self, node: nodes.Node) -> tuple[bool, frozenset[tuple[str, ...]]]:
         """Returns whether an expression names the content of a message, and the variables and
         namespace attributes that it reads. Each node is visited once over all calls."""
+        if isinstance(node, _PLAIN_VALUES):
+            return _NOTHING_READ
         cache = self._read_cache
         stack: list[tuple[nodes.Node, bool]] = [(node, False)]
         while stack:
             n, children_done = stack.pop()
             if id(n) in cache:
                 continue
-            children = list(n.iter_child_nodes())
+            # A constant reads nothing; it is neither visited nor kept, so a long literal costs no memory.
+            children = [c for c in n.iter_child_nodes() if not isinstance(c, _PLAIN_VALUES)]
             if not children_done:
                 stack.append((n, True))
                 stack.extend((c, False) for c in children if id(c) not in cache)
@@ -1528,9 +2171,17 @@ class _ContentFlow:
                     own.add(("attr", n.node.name, n.attr))
             elif isinstance(n, nodes.Getitem) and isinstance(n.arg, nodes.Const) and isinstance(n.arg.value, str):
                 direct = n.arg.value in _CONTENT_NAMES
+            elif isinstance(n, nodes.Call) and _field_name(n) is not None:
+                direct = _field_name(n)[1] in _CONTENT_NAMES
+            elif isinstance(n, nodes.Filter) and n.name == "map":
+                # map(attribute='content') reads that field of every item (jinja2/filters.py, do_map).
+                direct = any(
+                    k.key == "attribute" and isinstance(k.value, nodes.Const) and k.value.value in _CONTENT_NAMES
+                    for k in n.kwargs
+                )
             # The largest set of a child is kept as it is when the other children add nothing to it.
             parts = sorted((cache[id(c)] for c in children), key=lambda r: -len(r[1]))
-            read = parts[0][1] if parts else frozenset()
+            read = parts[0][1] if parts else _NOTHING_READ[1]
             for d, r in parts:
                 direct = direct or d
                 if not r <= read:
@@ -1540,9 +2191,22 @@ class _ContentFlow:
             cache[id(n)] = (direct, read)
         return cache[id(node)]
 
+    def _unrelated_compares(self, test: nodes.Node) -> set[int]:
+        """Returns the comparisons in a test of which no side reads the content or a derived value, as
+        `ns.mode == 'x'` beside a test on the content."""
+        return {
+            id(n) for n in [test, *_below(test)]
+            if isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op in ("in", "notin", "eq", "ne")
+            and not self.reads_content(n)
+        }
+
     def reads_content(self, node: nodes.Node) -> bool:
         direct, read = self._reads(node)
         return direct or any(k in self.derived for k in read)
+
+    def reads_derived(self, node: nodes.Node) -> bool:
+        """Whether an expression reads a variable or a namespace attribute derived from the content."""
+        return any(k in self.derived for k in self._reads(node)[1])
 
     def _resolve(self, n: nodes.Node) -> list[tuple[_Literal, int]] | None:
         """The literals that stand for a node: a string constant, a string computed from constants, or
@@ -1614,9 +2278,14 @@ class _ContentFlow:
         test, so it is left out.
         """
         ordered: dict[_Literal, int] = {}
+        # Tests on the keys of a message and on the type of a content part carry no literals, and
+        # neither does a comparison of which no side reads the content or a value derived from it.
+        skip = _structural_compares(test, self.messages) | self._unrelated_compares(test)
         stack: list[nodes.Node] = [test]
         while stack:
             n = stack.pop()
+            if id(n) in skip:
+                continue
             found = self._resolve(n)
             if found is not None:
                 for lit, _ in found:
@@ -1639,6 +2308,8 @@ class _ContentFlow:
         walk: list[tuple[nodes.Node, int]] = [(test, 1)]
         while walk:
             n, pol = walk.pop()
+            if id(n) in skip:
+                continue
             if isinstance(n, nodes.Not):
                 walk.append((n.node, -pol))
             elif isinstance(n, (nodes.And, nodes.Or)):
@@ -1756,6 +2427,19 @@ class _ArmText:
                 path = _path_key(n)
                 if path is not None:
                     self.printed.add(path)
+        # A variable whose text goes into a printed variable is printed as well, as `text` in
+        # `{% set line = '<turn>' ~ text %}{{ line }}`. Only a part of a chain of `~` and `+`, also
+        # through filters and the two values of a conditional expression, carries its text; a value
+        # that an expression only reads, such as the argument of a method, does not. This is followed
+        # until nothing changes.
+        assigns = [(_target_key(a.target), _text_paths(a.node)) for a in ast.find_all(nodes.Assign)]
+        self.passes_stopped = True
+        for _ in range(_MAX_FLOW_PASSES):
+            added = set().union(*(read for key, read in assigns if key in self.printed)) - self.printed
+            if not added:
+                self.passes_stopped = False
+                break
+            self.printed |= added
 
     def part(self, body: list[nodes.Node]) -> frozenset[str]:
         found: set[str] = set()
@@ -1835,6 +2519,10 @@ class _ArmText:
                 parts = [e.left, e.right]
             elif isinstance(e, nodes.CondExpr):
                 parts = [None, e.expr1, None, e.expr2, None]
+            elif isinstance(e, (nodes.List, nodes.Tuple)):
+                # A list that the template adds to another list, as in `parts + ['...']`, and then joins
+                # or prints writes its items. Each item is a value of its own.
+                parts = [x for item in e.items for x in (None, item)] + [None]
             elif isinstance(e, nodes.Filter) and e.node is not None:
                 parts = [e.node, *self._added_text(e.name, e.args, True)]
             elif isinstance(e, nodes.Call) and isinstance(e.node, nodes.Getattr):
@@ -1901,11 +2589,24 @@ _CALL_TOKEN_NAME = re.compile(r"(?:tool|function)[_\s\u2581-]?calls?", re.I)
 # A JSON tool call starts with the name of the function or holds its arguments (common/chat.cpp,
 # the tool calls in common_chat_msg::to_json_oaicompat).
 _JSON_CALL_KEYS = frozenset({'{"name":', '"arguments":'})
-# A string in double quotes, as in JSON. The words of a JSON object that a template writes, such as
-# {"type": "function", are data and not prose.
-_QUOTED = re.compile(r'"(?:[^"\\\n]|\\.){0,256}"')
+# A string in double quotes, as in JSON, with the colon after it when it is a key of an object.
+_QUOTED = re.compile(r'"((?:[^"\\\n]|\\.){0,256})"(\s*:)?')
 # A role word after the opener of a turn, as in <|im_start|>system or <|start_header_id|>user.
 _ROLE_WORD = r"[ \t]?([A-Za-z_][\w-]{0,31})(?![\w-])"
+
+
+def _without_quoted_markup(text: str) -> str:
+    """Removes the strings in double quotes that are markup by their form: a key of a JSON object, as
+    `"type":`, and a quoted token of fewer than three words, as the value in `{"type": "function"}`. A
+    quoted string of three or more words that is not a key is prose and stays, also as a value of a
+    JSON object."""
+
+    def strip(m: re.Match[str]) -> str:
+        if m.group(2) or sum(_word_count(w) for w in _WORD.findall(m.group(1))) < 3:
+            return " "
+        return m.group()
+
+    return _QUOTED.sub(strip, text)
 
 
 def _call_tokens(text: str) -> set[str]:
@@ -1979,11 +2680,11 @@ def _polarity(test: nodes.Node, name: str, field_too: bool = False) -> int:
     return 1
 
 
-def _absent_roles(test: nodes.Node, holds: bool) -> set[tuple[str, str | None]]:
+def _absent_roles(test: nodes.Node, holds: bool) -> set[tuple[str, nodes.Node]]:
     """Returns the roles that a message in the test must not have when the test is true (`holds`)
     or false, as in `messages[0].role != 'system'` or the else part of `messages[0].role == 'system'`,
-    each with the path of the message."""
-    found: set[tuple[str, str | None]] = set()
+    each with the expression of the message."""
+    found: set[tuple[str, nodes.Node]] = set()
     joined = nodes.And if holds else nodes.Or
     stack = [test]
     while stack:
@@ -1998,7 +2699,7 @@ def _absent_roles(test: nodes.Node, holds: bool) -> set[tuple[str, str | None]]:
             for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
                 message = _field_of(a, {"role"})
                 if message is not None and isinstance(b, nodes.Const) and isinstance(b.value, str):
-                    found.add((b.value, _path_key(message)))
+                    found.add((b.value, message))
     return found
 
 
@@ -2016,6 +2717,538 @@ def _role_tests(test: nodes.Node) -> set[str]:
                 if _field_of(a, {"role"}) is not None and isinstance(b, nodes.Const) and isinstance(b.value, str):
                     found.add(b.value)
     return found
+
+
+# The roles of the authors of a conversation: whoever runs the model, the user and the model. llama.cpp
+# passes these and `tool` (common/chat.cpp, common_chat_role_from_string); templates also name other
+# roles, such as `ipython`, `function` or `observation`, for text that no author of the conversation
+# wrote. `_OTHER_ROLE` stands for every role that is not one of the three.
+_AUTHOR_ROLES = ("system", "user", "assistant")
+_OTHER_ROLE = "\x00other role"
+# The places in the conversation that the check tells apart: the role of the current message and
+# whether it is the last message.
+_ALL_CASES = frozenset(itertools.product((*_AUTHOR_ROLES, _OTHER_ROLE), (True, False)))
+# A value that is not known exactly.
+_SOME_VALUE = object()
+
+
+@dataclass(frozen=True)
+class _AtLeast:
+    """An integer that is at least `low`, as `loop.revindex0` before the last pass, which is at least 1."""
+
+    low: int
+
+
+@dataclass(frozen=True)
+class _FromEnd:
+    """An integer that is the length of the loop less a number from `low` to `high` (None for no upper
+    bound), as `loop.index`, which is the length in the last pass and less in every other pass."""
+
+    low: int
+    high: int | None
+
+
+class _Undefined:
+    """The value of a name or an attribute that has none, as `loop.nextitem` in the last pass, which is
+    an Undefined of Jinja (jinja2/runtime.py, LoopContext.nextitem and Undefined). It is false, it is not
+    defined, and it is equal only to another Undefined."""
+
+    def __bool__(self) -> bool:
+        return False
+
+
+class _Mapping:
+    """A message whose fields are not known, as `loop.nextitem` before the last pass: a non-empty mapping,
+    which is true and defined and none of None, True and False."""
+
+
+_UNDEFINED = _Undefined()
+_A_MESSAGE = _Mapping()
+# The attributes of the loop variable whose value is the same in every pass (jinja2/runtime.py,
+# LoopContext), and those that tell the passes apart by the number of items after the current one.
+# `first`, `index` and `previtem` change in every pass but do not tell the last pass from the others
+# without the length, which `_FromEnd` carries.
+_LOOP_CONSTANTS = frozenset({"length", "depth", "depth0"})
+# At most this many values are kept for one expression; an expression with more counts as unknown.
+_MAX_VALUES = 16
+# The function that gives a template the current date and time, in llama.cpp (common/chat.cpp, the
+# `strftime_now` function of the template context) and in the Transformers library.
+_CLOCK_FUNCTION = "strftime_now"
+# Filters and string methods that change the spelling of a value but keep the role it names.
+_SPELLING_CALLS = frozenset({"lower", "upper", "trim", "strip", "string", "title", "capitalize"})
+_BOTH = frozenset({True, False})
+
+
+class _Reading:
+    """Tells what an expression of a template reads and when a test can be true.
+
+    The check asks this one question in three places: under which role of the current message and at
+    which place in the loop over the messages a part of an if runs, and whether a test reads the clock.
+    An expression reads what its parts read, through filters, string methods, tests and comparisons,
+    and through the variables that the template sets from it, so a check does not depend on one
+    spelling of a test. A variable counts with every value that the template sets it to, wherever it
+    does so.
+
+    `truths(test, case, inner)` returns the values that a test can take when the current message has
+    the role and the place of `case`, a pair of a role, as in `_ALL_CASES`, and whether the message is
+    the last one. `inner` says whether `loop` is the loop over the messages there. A test that reads
+    neither can be true and false. Jinja evaluates `==`, `in` and the other comparisons with the
+    operators of Python (jinja2/compiler.py, `operators` and visit_Compare), the attributes of `loop`
+    from the length of the loop (jinja2/runtime.py, LoopContext), and the tests of jinja2/tests.py. The
+    current message is the value that `_Messages` finds to be the message of the current pass, and `loop`
+    is the variable of a loop over the messages only where its binding is.
+    """
+
+    def __init__(self, ast: nodes.Node, messages: _Messages) -> None:
+        self.messages = messages
+        self.values_of: dict[str, list[nodes.Node | None]] = {}
+        below = _below(ast)
+        for n in below:
+            for key, value in self._sets(n):
+                self.values_of.setdefault(key, []).append(value)
+        for n in below:
+            if isinstance(n, nodes.Assign) and isinstance(n.target, nodes.Name) and _is_namespace(n.node):
+                for kw in n.node.kwargs:
+                    self.values_of.setdefault(f"{n.target.name}.{kw.key}", []).append(kw.value)
+        # The clock function and the variables that hold it, as `today` in `{% set today = strftime_now %}`.
+        self.clock_functions = {_CLOCK_FUNCTION}
+        # The variables and macros that read the clock, followed until nothing changes. A variable that
+        # the template sets in a part of an if, of a conditional expression or of a loop with a filter
+        # whose test reads the clock depends on the date as well, in any part: its value is known only
+        # with the date (jinja2/nodes.py, If, CondExpr and the `test` of For).
+        self.clock: set[str] = set()
+        macros = [n for n in below if isinstance(n, nodes.Macro)]
+        self.calls_clock = any(isinstance(n, nodes.Name) and n.name == _CLOCK_FUNCTION for n in below)
+        branches = [n for n in below if isinstance(n, (nodes.If, nodes.CondExpr)) or isinstance(n, nodes.For) and n.test]
+        # The branches whose sets are counted already, with the branches nested in them. Each part is
+        # read once, also when branches on the date are nested deeply.
+        covered: set[int] = set()
+        later: dict[int, list[nodes.Node]] = {}
+        for n in below:
+            if isinstance(n, nodes.If) and id(n) not in later:
+                chain = [n, *n.elif_]
+                for i, part in enumerate(chain):
+                    later[id(part)] = [*chain[i + 1 :], *n.else_]
+        self.passes_stopped = False
+        for i in range(_MAX_FLOW_PASSES + 1 if self.calls_clock else 0):
+            if i == _MAX_FLOW_PASSES:
+                self.passes_stopped = True
+                break
+            functions = {
+                key for key, values in self.values_of.items()
+                if key not in self.clock_functions and values
+                and any(isinstance(v, nodes.Name) and v.name in self.clock_functions for v in values)
+            }
+            self.clock_functions |= functions
+            added = {
+                key for key, values in self.values_of.items()
+                if key not in self.clock and any(v is not None and self.reads_clock(v) for v in values)
+            } | {m.name for m in macros if m.name not in self.clock and any(self.reads_clock(b) for b in m.body)}
+            for b in branches:
+                if id(b) in covered or not self.reads_clock(b.test):
+                    continue
+                for x in _branch_parts(b, later):
+                    if x is not b and isinstance(x, (nodes.If, nodes.CondExpr, nodes.For)):
+                        covered.add(id(x))
+                    added |= {key for key, _ in self._sets(x)} - self.clock
+                covered.add(id(b))
+            if not added and not functions:
+                break
+            self.clock |= added
+        self.cache: dict[tuple[int, tuple[str, bool], bool], frozenset | None] = {}
+        # The values of each variable, worked out once for each case, however many expressions read it.
+        self.path_cache: dict[tuple[str, tuple[str, bool], bool], frozenset | None] = {}
+        self.active: set[int | str] = set()
+        self.interned: dict[frozenset, frozenset] = {}
+
+    def _sets(self, n: nodes.Node) -> list[tuple[str, nodes.Node | None]]:
+        """Returns the variables and namespace attributes that a statement sets, each with the value that
+        it sets or None when the value is not one expression."""
+        if isinstance(n, nodes.Assign):
+            return [(key, n.node if key == _target_key(n.target) else None) for key in self._keys(n.target)]
+        if isinstance(n, (nodes.AssignBlock, nodes.For)):
+            return [(key, None) for key in self._keys(n.target)]
+        if isinstance(n, nodes.With):
+            return [
+                (key, v if key == _target_key(t) else None)
+                for t, v in zip(n.targets, n.values, strict=False) for key in self._keys(t)
+            ]
+        if isinstance(n, nodes.Macro):
+            return [(a.name, None) for a in n.args]
+        if isinstance(n, nodes.Call) and isinstance(n.node, nodes.Getattr) and n.node.attr in _ADDING_METHODS:
+            # A list that the template changes with append or extend has values of its own.
+            key = _path_key(n.node.node)
+            return [] if key is None else [(key, None)]
+        return []
+
+    @staticmethod
+    def _keys(target: nodes.Node) -> list[str]:
+        key = _target_key(target)
+        return [key] if key is not None else [n.name for n in target.find_all(nodes.Name)]
+
+    def reads_clock(self, expr: nodes.Node) -> bool:
+        """Returns whether an expression calls the clock function, or reads a variable or calls a macro
+        that does."""
+        for x in [expr, *_below(expr)]:
+            if isinstance(x, nodes.Call) and isinstance(x.node, nodes.Name) and x.node.name in self.clock_functions:
+                return True
+            key = _path_key(x) if isinstance(x, (nodes.Name, nodes.Getattr)) else None
+            if key is not None and key in self.clock:
+                return True
+        return False
+
+    def truths(self, test: nodes.Node, case: tuple[str, bool], inner: bool) -> frozenset[bool]:
+        if isinstance(test, nodes.Not):
+            return frozenset(not t for t in self.truths(test.node, case, inner))
+        if isinstance(test, (nodes.And, nodes.Or)):
+            a, b = self.truths(test.left, case, inner), self.truths(test.right, case, inner)
+            if isinstance(test, nodes.And):
+                return frozenset(([True] if True in a and True in b else []) + ([False] if False in a or False in b else []))
+            return frozenset(([True] if True in a or True in b else []) + ([False] if False in a and False in b else []))
+        values = self.values(test, case, inner)
+        if values is None:
+            return _BOTH
+        out: set[bool] = set()
+        for v in values:
+            out |= _BOTH if v is _SOME_VALUE or isinstance(v, (_FromEnd, _AtLeast)) and not _truth_known(v) else {bool(v)}
+        return frozenset(out)
+
+    def values(self, node: nodes.Node, case: tuple[str, bool], inner: bool) -> frozenset | None:
+        """Returns the values that an expression can have in a case, or None when they are not known."""
+        key = (id(node), case, inner)
+        if key in self.cache:
+            return self.cache[key]
+        if id(node) in self.active or len(self.active) >= _MAX_FOLD_DEPTH:
+            return None
+        self.active.add(id(node))
+        try:
+            found = self._values(node, case, inner)
+        finally:
+            self.active.discard(id(node))
+        if found is not None and len(found) > _MAX_VALUES:
+            found = None
+        # Equal sets of values are kept once.
+        self.cache[key] = found = None if found is None else self.interned.setdefault(found, found)
+        return found
+
+    def _values(self, node: nodes.Node, case: tuple[str, bool], inner: bool) -> frozenset | None:
+        role, last = case
+        if isinstance(node, nodes.Const):
+            return frozenset([node.value]) if isinstance(node.value, (str, int, bool)) or node.value is None else None
+        message = _field_of(node, {"role"})
+        if message is not None and self.messages.is_current(message):
+            return frozenset([role])
+        if isinstance(node, nodes.Getattr) and self.messages.nature(node.node) == {_LOOP}:
+            return self._loop_attribute(node.attr, last) if inner else None
+        path = _path_key(node) if isinstance(node, (nodes.Name, nodes.Getattr)) else None
+        if path is not None and path in self.values_of:
+            return self._path_values(path, case, inner)
+        if isinstance(node, (nodes.Not, nodes.And, nodes.Or)):
+            return self.truths(node, case, inner)
+        if isinstance(node, nodes.CondExpr):
+            test = self.truths(node.test, case, inner)
+            out = set()
+            for branch, when in ((node.expr1, True), (node.expr2, False)):
+                if when in test:
+                    got = frozenset([None]) if branch is None else self.values(branch, case, inner)
+                    if got is None:
+                        return None
+                    out |= got
+            return frozenset(out)
+        spelled = None
+        if isinstance(node, nodes.Filter) and node.node is not None and node.name in _SPELLING_CALLS and not node.args:
+            spelled, name = node.node, node.name
+        elif (
+            isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr) and node.node.attr in _SPELLING_CALLS
+            and not node.args and not node.kwargs
+        ):
+            spelled, name = node.node.node, node.node.attr
+        if spelled is not None:
+            got = self.values(spelled, case, inner)
+            if got is None:
+                return None
+            return frozenset(_spell(v, name) for v in got)
+        if isinstance(node, nodes.Compare) and len(node.ops) == 1:
+            return self._compare(node.ops[0].op, node.expr, node.ops[0].expr, case, inner)
+        if isinstance(node, nodes.Test) and node.name in _COMPARE_TESTS and len(node.args) == 1 and node.node is not None:
+            return self._compare(_COMPARE_TESTS[node.name], node.node, node.args[0], case, inner)
+        if isinstance(node, nodes.Test) and node.name in _VALUE_TESTS and not node.args and node.node is not None:
+            got = self.values(node.node, case, inner)
+            if got is None:
+                return None
+            return frozenset(t for v in got for t in _value_test(node.name, v))
+        if isinstance(node, (nodes.Add, nodes.Sub)):
+            return self._shift(node, case, inner)
+        if (
+            isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr)
+            and node.node.attr in ("startswith", "endswith") and len(node.args) == 1 and not node.kwargs
+        ):
+            base, args = self.values(node.node.node, case, inner), self._items(node.args[0], case, inner)
+            if base is None or args is None:
+                return None
+            # A tuple of prefixes matches when one of them matches, as in Python.
+            out = set()
+            for b in base:
+                out |= _any_of([[_affix(node.node.attr, b, x) for x in got] for got in args])
+            return frozenset(out)
+        return None
+
+    @staticmethod
+    def _loop_attribute(attr: str, last: bool) -> frozenset | None:
+        """The value of an attribute of the loop over the messages in the last pass or in another pass
+        (jinja2/runtime.py, LoopContext). An attribute that is the same in every pass, or that tells the
+        passes apart only from the start, as `first`, has no value that differs between the two."""
+        if attr == "last":
+            return frozenset([last])
+        if attr in ("revindex", "revindex0"):
+            low = 1 if attr == "revindex" else 0
+            return frozenset([low]) if last else frozenset([_AtLeast(low + 1)])
+        if attr == "length":
+            return frozenset([_FromEnd(0, 0)])
+        if attr in ("index", "index0"):
+            # index is the length in the last pass, index0 one less; before it, both are smaller.
+            low = 0 if attr == "index" else 1
+            return frozenset([_FromEnd(low, low)]) if last else frozenset([_FromEnd(low + 1, None)])
+        if attr == "nextitem":
+            return frozenset([_UNDEFINED if last else _A_MESSAGE])
+        return None
+
+    def _shift(self, node: nodes.Add | nodes.Sub, case: tuple[str, bool], inner: bool) -> frozenset | None:
+        """The values of `x + n` and `x - n` for a number n, where x is known exactly or relative to the
+        length of the loop, as `loop.length - 1`."""
+        a, b = self.values(node.left, case, inner), self.values(node.right, case, inner)
+        if a is None or b is None:
+            return None
+        out = set()
+        for x in a:
+            for y in b:
+                if type(y) is not int:
+                    return None
+                step = y if isinstance(node, nodes.Add) else -y
+                if isinstance(x, _FromEnd):
+                    out.add(_FromEnd(x.low - step, None if x.high is None else x.high - step))
+                elif type(x) is int:
+                    out.add(x + step)
+                else:
+                    return None
+        return frozenset(out)
+
+    def _path_values(self, path: str, case: tuple[str, bool], inner: bool) -> frozenset | None:
+        """Returns the values that a variable can have in a case: every value that the template sets it
+        to. The answer is kept for the variable, and the search stops as soon as there are more values
+        than _MAX_VALUES."""
+        key = (path, case, inner)
+        if key in self.path_cache:
+            return self.path_cache[key]
+        if path in self.active:
+            return None
+        self.active.add(path)
+        out: set | None = set()
+        try:
+            for v in self.values_of[path]:
+                got = None if v is None else self.values(v, case, inner)
+                if got is None:
+                    out = None
+                    break
+                out |= got
+                if len(out) > _MAX_VALUES:
+                    out = None
+                    break
+        finally:
+            self.active.discard(path)
+        found = None if out is None else frozenset(out)
+        found = None if found is None else self.interned.setdefault(found, found)
+        self.path_cache[key] = found
+        return found
+
+    def _items(self, node: nodes.Node, case: tuple[str, bool], inner: bool) -> list[frozenset] | None:
+        """Returns the values of each item of a list or a tuple, or of a single value as one item."""
+        out = []
+        for item in node.items if isinstance(node, (nodes.List, nodes.Tuple)) else [node]:
+            got = self.values(item, case, inner)
+            if got is None:
+                return None
+            out.append(got)
+        return out
+
+    def _compare(self, op: str, left: nodes.Node, right: nodes.Node, case: tuple[str, bool], inner: bool) -> frozenset | None:
+        a = self.values(left, case, inner)
+        if a is None:
+            return None
+        if op in ("in", "notin") and isinstance(right, (nodes.List, nodes.Tuple)):
+            items = self._items(right, case, inner)
+            if items is None:
+                return None
+            out: set[bool] = set()
+            for x in a:
+                out |= _any_of([[_compare_values("eq", x, y) for y in got] for got in items])
+            return frozenset(out if op == "in" else {not t for t in out})
+        b = self.values(right, case, inner)
+        if b is None:
+            return None
+        out = set()
+        for x in a:
+            for y in b:
+                out |= _compare_values(op, x, y)
+        return frozenset(out)
+
+
+# The tests of Jinja that compare a value with an argument (jinja2/tests.py, TESTS), as in `x is gt 3`.
+_COMPARE_TESTS = {
+    "eq": "eq", "equalto": "eq", "==": "eq", "ne": "ne", "!=": "ne", "lt": "lt", "lessthan": "lt", "<": "lt",
+    "le": "lteq", "<=": "lteq", "gt": "gt", "greaterthan": "gt", ">": "gt", "ge": "gteq", ">=": "gteq",
+    "in": "in", "sameas": "sameas",
+}
+_PYTHON_OPS = {
+    "eq": lambda x, y: x == y, "ne": lambda x, y: x != y, "lt": lambda x, y: x < y, "lteq": lambda x, y: x <= y,
+    "gt": lambda x, y: x > y, "gteq": lambda x, y: x >= y, "in": lambda x, y: x in y,
+    "notin": lambda x, y: x not in y,
+    # `sameas` is the identity of Python (jinja2/tests.py, test_sameas), which is known for True, False
+    # and None only.
+    "sameas": lambda x, y: x is y if all(v is None or isinstance(v, bool) for v in (x, y)) else _BOTH,
+}
+# The comparison with its two sides swapped, as `a < b` for `b > a`.
+_SWAPPED = {"eq": "eq", "ne": "ne", "lt": "gt", "gt": "lt", "lteq": "gteq", "gteq": "lteq"}
+# The methods of a list that add items to it.
+_ADDING_METHODS = frozenset({"append", "extend", "insert"})
+
+
+# The tests of Jinja that look at a value alone (jinja2/tests.py, TESTS).
+_VALUE_TESTS = frozenset({"defined", "undefined", "none", "true", "false", "boolean"})
+
+
+def _value_test(name: str, value: object) -> frozenset[bool]:
+    """The result of a test of Jinja without an argument on a known value. Jinja2 gives Undefined to
+    `none` as False (jinja2/tests.py, test_none); a template engine that keeps a missing value as none
+    gives True, so both count."""
+    if value is _SOME_VALUE:
+        return _BOTH
+    if name in ("defined", "undefined"):
+        return frozenset([(value is not _UNDEFINED) == (name == "defined")])
+    if value is _UNDEFINED:
+        return _BOTH if name == "none" else frozenset([False])
+    if name == "none":
+        return frozenset([value is None])
+    if name == "boolean":
+        return frozenset([isinstance(value, bool)])
+    return frozenset([value is (name == "true")])
+
+
+def _truth_known(value: _AtLeast | _FromEnd) -> bool:
+    """Whether a number known only by a bound is surely not zero, so true."""
+    return isinstance(value, _AtLeast) and value.low > 0
+
+
+def _compare_from_end(op: str, x: _FromEnd, y: _FromEnd) -> frozenset[bool]:
+    """Compares two numbers that are the length of the loop less a number in a range. The larger the
+    number taken off, the smaller the value, so `x < y` holds when x takes off more than y."""
+    inf = float("inf")
+    xl, xh = x.low, inf if x.high is None else x.high
+    yl, yh = y.low, inf if y.high is None else y.high
+    # The possible values of (taken off by y) - (taken off by x): x - y in terms of the values.
+    low, high = yl - xh, yh - xl
+    results = {
+        "eq": (low == high == 0, high < 0 or low > 0),
+        "ne": (high < 0 or low > 0, low == high == 0),
+        "gt": (low > 0, high <= 0),
+        "gteq": (low >= 0, high < 0),
+        "lt": (high < 0, low >= 0),
+        "lteq": (high <= 0, low > 0),
+    }.get(op)
+    if results is None:
+        return _BOTH
+    surely, never = results
+    return frozenset([True]) if surely else frozenset([False]) if never else _BOTH
+
+
+def _compare_values(op: str, x: object, y: object) -> frozenset[bool]:
+    """Compares two known values as Python does. A role other than the three author roles is equal to
+    no author role and may be equal to any other string."""
+    if x is _SOME_VALUE or y is _SOME_VALUE or op not in _PYTHON_OPS:
+        return _BOTH
+    if _UNDEFINED in (x, y) and op in ("eq", "ne"):
+        # Undefined is equal only to another Undefined (jinja2/runtime.py, Undefined.__eq__).
+        return frozenset([(x is y) == (op == "eq")])
+    if any(isinstance(v, (_Undefined, _Mapping)) for v in (x, y)):
+        if op in ("eq", "ne") and not (isinstance(x, _Mapping) and isinstance(y, _Mapping)):
+            return frozenset([op == "ne"])
+        return _BOTH
+    if isinstance(x, _FromEnd) and isinstance(y, _FromEnd):
+        return _compare_from_end(op, x, y)
+    if isinstance(x, _FromEnd) or isinstance(y, _FromEnd):
+        return _BOTH
+    if isinstance(y, _AtLeast) and not isinstance(x, _AtLeast):
+        x, y, op = y, x, _SWAPPED.get(op, "")
+    if isinstance(x, _AtLeast):
+        # Only the comparisons that the lower bound decides have one result: a value of at least `low`
+        # is greater than any smaller number and not less than `low` itself.
+        if isinstance(y, int) and not isinstance(y, bool) and op in _SWAPPED:
+            if y < x.low:
+                return frozenset([op in ("ne", "gt", "gteq")])
+            if y == x.low and op in ("lt", "gteq"):
+                return frozenset([op == "gteq"])
+        return _BOTH
+    if _OTHER_ROLE in (x, y):
+        other = y if x == _OTHER_ROLE else x
+        # Roles are compared in any spelling, as `role | upper == 'USER'`.
+        if op in ("eq", "ne") and isinstance(other, str) and (other.lower() in _AUTHOR_ROLES or other == ""):
+            return frozenset([op == "ne"])
+        return _BOTH
+    try:
+        result = _PYTHON_OPS[op](x, y)
+    except TypeError:
+        return _BOTH
+    return result if result is _BOTH else frozenset([bool(result)])
+
+
+def _any_of(items: list[list[frozenset[bool]]]) -> frozenset[bool]:
+    """Returns whether a value matches one of several items, given for each item the results of the
+    match with each value that the item can have."""
+    if any(len(results) == 1 and results[0] == {True} for results in items):
+        return frozenset([True])
+    if any(True in r for results in items for r in results):
+        return _BOTH
+    return frozenset([False])
+
+
+def _affix(method: str, value: object, part: object) -> frozenset[bool]:
+    """Returns the results of `value.startswith(part)` or `value.endswith(part)` for known values."""
+    if isinstance(value, str) and value != _OTHER_ROLE and isinstance(part, str):
+        return frozenset([value.startswith(part) if method == "startswith" else value.endswith(part)])
+    return _BOTH
+
+
+def _spell(value: object, name: str) -> object:
+    """Applies a filter or a method that changes the spelling of a string. A role other than the author
+    roles stays such a role."""
+    if not isinstance(value, str) or value == _OTHER_ROLE:
+        return value
+    if name in ("trim", "strip"):
+        return value.strip()
+    if name == "string":
+        return value
+    return getattr(value, name)()
+
+
+def _branch_parts(branch: nodes.If | nodes.CondExpr | nodes.For, later: dict[int, list[nodes.Node]]) -> list[nodes.Node]:
+    """Returns the nodes that run only when the test of an if, of a conditional expression or of a
+    loop with a filter has a certain value: its parts and the nodes below them, without the test. The
+    parts of an if include the elif and else parts after it, which `later` holds for each If node of a
+    chain."""
+    if isinstance(branch, nodes.CondExpr):
+        roots = [branch.expr1, branch.expr2]
+    elif isinstance(branch, nodes.If):
+        roots = [*branch.body, *later.get(id(branch), [])]
+    else:
+        roots = [*branch.body, *branch.else_]
+    return [x for r in roots if r is not None for x in (r, *_below(r))]
+
+
+def _target_key(target: nodes.Node) -> str | None:
+    """Returns the key of a variable or a namespace attribute that a statement sets."""
+    if isinstance(target, nodes.NSRef):
+        return f"{target.name}.{target.attr}"
+    return target.name if isinstance(target, nodes.Name) else None
 
 
 def _first_turn(test: nodes.Node) -> bool:
@@ -2053,14 +3286,55 @@ def _below(root: nodes.Node) -> list[nodes.Node]:
     return out
 
 
+def _last_place(node: nodes.Node, order: dict[int, int]) -> int:
+    """Returns the place, in `order`, of the last node below a node in the order of `_below`, which is the
+    node itself or the last node below its last child."""
+    while True:
+        children = list(node.iter_child_nodes())
+        if not children:
+            return order[id(node)]
+        node = children[-1]
+
+
+def _leaves(expr: nodes.Node) -> list[nodes.Node]:
+    """Returns the parts of a chain of `+` and `~`, in order, as `a`, `b` and `c` in `a + b ~ c`."""
+    out, stack = [], [expr]
+    while stack:
+        e = stack.pop()
+        if isinstance(e, nodes.Add):
+            stack += [e.right, e.left]
+        elif isinstance(e, nodes.Concat):
+            stack.extend(reversed(e.nodes))
+        else:
+            out.append(e)
+    return out
+
+
+def _text_paths(expr: nodes.Node) -> set[str]:
+    """Returns the variables whose text an expression passes on as a part of its value: the parts of a
+    chain of `~` and `+`, the value that a filter gets, and the two values of a conditional expression."""
+    out: set[str] = set()
+    stack = _leaves(expr)
+    while stack:
+        e = stack.pop()
+        if isinstance(e, nodes.Filter) and e.node is not None:
+            stack.extend(_leaves(e.node))
+        elif isinstance(e, nodes.CondExpr):
+            stack.extend(_leaves(e.expr1) + ([] if e.expr2 is None else _leaves(e.expr2)))
+        elif isinstance(e, (nodes.Name, nodes.Getattr)) and _path_key(e) is not None:
+            out.add(_path_key(e))
+    return out
+
+
 def _names_in(node: nodes.Node) -> set[str]:
     """Returns the names of the variables that an expression reads, the expression included."""
     return set(_named(node)[0])
 
 
-def _messages_names(below: list[nodes.Node]) -> set[str]:
-    """Returns `messages` and the variables that the template sets from it, as in
-    `{% set loop_messages = messages[1:] %}`."""
+def _messages_names(below: list[nodes.Node]) -> tuple[set[str], bool]:
+    """Returns `messages` and the variables that the template sets from an expression that names it, as
+    in `{% set loop_messages = messages[1:] %}` or `{% set n = messages | length %}`, and whether the
+    search stopped at its limit of passes."""
     names = {_MESSAGES_NAME}
     assigns = [
         (n.target.name, _names_in(n.node))
@@ -2070,9 +3344,9 @@ def _messages_names(below: list[nodes.Node]) -> set[str]:
     for _ in range(_MAX_FLOW_PASSES):
         added = {target for target, read in assigns if target not in names and read & names}
         if not added:
-            break
+            return names, False
         names |= added
-    return names
+    return names, True
 
 
 @dataclass(frozen=True)
@@ -2096,6 +3370,23 @@ class _Where:
     macros: tuple[str, ...] = ()
     part: int = 0
     user_part: int = 0
+    after: bool = False
+    # The roles and places of the current message under which the statement can run, and whether
+    # `loop` is the loop over the messages there.
+    cases: frozenset[tuple[str, bool]] = _ALL_CASES
+    inner: bool = False
+
+    @property
+    def other_role(self) -> bool:
+        """Whether a test on the role of the message selects this statement and lets it run for a role
+        that is not one of the author roles, such as the result of a tool."""
+        roles = {role for role, _ in self.cases}
+        return self.loop and _OTHER_ROLE in roles and len(roles) < len(_AUTHOR_ROLES) + 1
+
+    @property
+    def last_only(self) -> bool:
+        """Whether the statement runs only in the turn of the last message."""
+        return self.loop and bool(self.cases) and all(last for _, last in self.cases)
 
 
 class _TurnWriting:
@@ -2107,17 +3398,18 @@ class _TurnWriting:
     _MAX_FOLD_DEPTH in macro calls is not read, and `stopped` says so.
     """
 
-    def __init__(self, ast: nodes.Node, folder: _Folder, arm_text: _ArmText) -> None:
+    def __init__(
+        self, ast: nodes.Node, folder: _Folder, arm_text: _ArmText, messages: _Messages, flow: _ContentFlow
+    ) -> None:
         self.arm_text = arm_text
         self.folder = folder
+        self.messages = messages
+        self.flow = flow
         below = _below(ast)
         loops = [n for n in below if isinstance(n, nodes.For)]
         self.macros = {m.name: m for m in below if isinstance(m, nodes.Macro)}
-        self.loop_names = _messages_names(below)
-        # The variables of loops over the messages, such as `message`.
-        self.loop_targets = {
-            name for f in loops if _names_in(f.iter) & self.loop_names for name in _names_in(f.target)
-        }
+        self.loop_names, names_stopped = _messages_names(below)
+        self.reading = _Reading(ast, messages)
         # A test that names one of these reads the place in the conversation or the tools: the loop
         # variable `loop`, the tools, the messages and the namespaces that count turns.
         self.place_names = {"loop", _TOOLS_NAME, *self.loop_names} | {
@@ -2126,6 +3418,15 @@ class _TurnWriting:
             and isinstance(a.node, nodes.Call) and _path_key(a.node.node) == "namespace"
         }
         self.has_per_call = any(_mentions(f.iter, _TOOL_CALLS_FIELD, True) for f in loops)
+        # The place of each node in the order of the template, and where the conversation ends in the
+        # order in which the template runs. A statement after that end runs after the last message.
+        self.order = {id(n): i for i, n in enumerate(below)}
+        self.calls_stopped = False
+        self.loop_end, self.last_blocks = self._conversation_end(ast, below)
+        self.passes_stopped = names_stopped or self.calls_stopped or self.reading.passes_stopped
+        # The runs of text written after the last message, and of every block that the template writes.
+        self.after_runs: list[str] = []
+        self.all_runs: list[str] = []
         self.stopped = False
         self.tool_tokens: set[str] = set()
         self.other_tokens: set[str] = set()
@@ -2192,7 +3493,8 @@ class _TurnWriting:
         tools = any(_mentions(t, _TOOLS_NAME) for t in tests)
         # What the false tests before the current part say: a missing value, and absent roles.
         missing: set[tuple[str, bool]] = set()
-        before_pairs: set[tuple[str, str | None]] = set()
+        before_pairs: set[tuple[str, nodes.Node]] = set()
+        remaining = where.cases
         for i, body in enumerate(bodies):
             own = tests[i] if i < len(tests) else None
 
@@ -2204,9 +3506,16 @@ class _TurnWriting:
             first = where.first or own is not None and _first_turn(own)
             pairs = before_pairs | (_absent_roles(own, True) if own is not None else set())
             absent = set(where.absent) | {
-                role for role, key in pairs if first or key is None or key.split(".")[0].split("[")[0] not in self.loop_targets
+                role for role, message in pairs if first or not self.messages.is_current(message)
             }
             user = where.user or own is not None and "user" in _role_tests(own)
+            # The roles and places under which this part runs: those of the enclosing statement under
+            # which the tests before it can be false and its own test can be true.
+            if own is None:
+                cases = remaining
+            else:
+                cases = frozenset(c for c in remaining if True in self.reading.truths(own, c, where.inner))
+                remaining = frozenset(c for c in remaining if False in self.reading.truths(own, c, where.inner))
             out.append((body, replace(
                 where,
                 tool_calls=where.tool_calls or flag(_TOOL_CALLS_FIELD, True),
@@ -2218,6 +3527,7 @@ class _TurnWriting:
                 absent=frozenset(absent),
                 part=id(body),
                 user_part=where.user_part or (id(body) if user else 0),
+                cases=cases,
             )))
             if own is not None:
                 for key in ((_TOOL_CALLS_FIELD, True), (_GENERATION_FLAG, False)):
@@ -2232,8 +3542,34 @@ class _TurnWriting:
             n, where = stack.pop()
             if isinstance(n, nodes.Macro):
                 continue
+            if (
+                not where.after and not where.macros and self.loop_end is not None
+                and self.order.get(id(n), -1) > self.loop_end
+            ):
+                where = replace(where, after=True)
+            if isinstance(n, (nodes.Assign, nodes.Output)) and where.loop:
+                # Text that a turn stores in a variable that the template prints, as in
+                # `{% set text = text + '...' %}`, or adds to a list that it prints, as in
+                # `{% set _ = parts.append('...') %}`, is written where the variable is printed.
+                stored = [n.node] if isinstance(n, nodes.Assign) and _target_key(n.target) in self.arm_text.printed else []
+                for call in n.find_all(nodes.Call):
+                    if (
+                        isinstance(call.node, nodes.Getattr) and call.node.attr in _ADDING_METHODS
+                        and _path_key(call.node.node) in self.arm_text.printed
+                    ):
+                        stored.extend(call.args)
+                for value in stored:
+                    if self._stored_here(where):
+                        self.loop_blocks.append((self._runs(self.arm_text._pieces([value])), where))
+                    self.loop_blocks.extend(
+                        (runs, w) for runs, w in self._conditional_runs([value], where) if self._stored_here(w)
+                    )
+                if isinstance(n, nodes.Assign):
+                    continue
             if isinstance(n, nodes.Output):
                 self._output(n, where)
+                if where.loop and not where.generation:
+                    self.loop_blocks.extend(self._conditional_runs(n.nodes, where))
                 for call in n.find_all(nodes.Call):
                     name = call.node.name if isinstance(call.node, nodes.Name) else None
                     if name in self.macros and name not in where.macros:
@@ -2249,13 +3585,18 @@ class _TurnWriting:
                     stack.extend((c, inner) for c in reversed(body))
                 continue
             if isinstance(n, nodes.For):
+                over_messages = self.messages.over_messages(n)
                 inner = replace(
                     where,
                     tool_calls=where.tool_calls or _mentions(n.iter, _TOOL_CALLS_FIELD, True),
                     per_call=where.per_call or _mentions(n.iter, _TOOL_CALLS_FIELD, True),
-                    loop=where.loop or bool(_names_in(n.iter) & self.loop_names),
+                    loop=where.loop or over_messages,
                     first=False,
                     part=id(n.body),
+                    # In a loop over the messages, `loop` and the loop variable belong to that loop; in
+                    # any other loop, `loop` is the loop over its own items.
+                    cases=_ALL_CASES if over_messages else where.cases,
+                    inner=over_messages,
                 )
                 stack.extend((c, inner) for c in reversed(n.body))
                 stack.extend((c, replace(where, part=id(n.else_))) for c in reversed(n.else_))
@@ -2263,9 +3604,59 @@ class _TurnWriting:
             body = [c for c in n.iter_child_nodes() if isinstance(c, nodes.Stmt)]
             stack.extend((c, where) for c in reversed(body))
 
+    @staticmethod
+    def _stored_here(where: _Where) -> bool:
+        """Whether text that a statement stores in a printed variable is read as written at its place: in
+        a user turn under a test, in the turn of another role, or in the turn of the last message."""
+        return where.loop and bool(where.user_part or where.other_role or where.last_only)
+
+    def _conditional_runs(self, exprs: list[nodes.Node], where: _Where) -> list[tuple[list[str], _Where]]:
+        """Returns the runs of text of the two values of each conditional expression in the parts of a
+        printed value, each with the place where it is written. A conditional expression, as in
+        `'...' if message.role == 'tool' else ''`, is read as an if with two parts
+        (jinja2/nodes.py, CondExpr), so the place of each value is that of the part of such an if. A
+        conditional expression nested in a value is read in the place of that value."""
+        out: list[tuple[list[str], _Where]] = []
+        stack = [(x, where) for e in exprs for x in _leaves(e)]
+        while stack:
+            e, w = stack.pop()
+            if isinstance(e, nodes.Filter) and e.node is not None:
+                stack.extend((x, w) for x in _leaves(e.node))
+                continue
+            if not isinstance(e, nodes.CondExpr):
+                continue
+            # The runs of each value, without the conditional expressions in it, which are read on their
+            # own. A value with fewer than three words in all holds no prose, so it is not kept.
+            values = []
+            for value in (e.expr1, e.expr2):
+                leaves = [] if value is None else _leaves(value)
+                runs = self._runs(self.arm_text._pieces([None if isinstance(x, nodes.CondExpr) else x for x in leaves]))
+                words = sum(_word_count(word) for r in runs for word in _WORD.findall(r))
+                values.append((runs if words >= 3 else None, leaves))
+            if all(runs is None and not any(isinstance(x, (nodes.CondExpr, nodes.Filter)) for x in leaves)
+                   for runs, leaves in values):
+                continue
+            # The parts of the new if are read only here and are kept in no cache.
+            branch = nodes.If(e.test, [nodes.Output([e.expr1])], [], [] if e.expr2 is None else [nodes.Output([e.expr2])])
+            for (_, inner), (runs, leaves) in zip(self._parts(branch, w), values, strict=False):
+                if runs is not None:
+                    out.append((runs, inner))
+                stack.extend((x, inner) for x in leaves)
+        return out
+
     def _output(self, n: nodes.Output, where: _Where) -> None:
         pieces = self.arm_text._pieces(n.nodes)
         runs = self._runs(pieces)
+        self.all_runs.extend(runs)
+        if not (where.loop or where.generation or where.tool_calls):
+            if where.after:
+                self.after_runs.extend(runs)
+            elif id(n) in self.last_blocks:
+                # The block that prints the end of the conversation without a loop, as
+                # `messages[-1].content`, can go on with fixed text of its own. That text comes after it.
+                leaves = [x for e in n.nodes for x in _leaves(e)]
+                last = max((i for i, x in enumerate(leaves) if self.order[id(x)] <= self.loop_end), default=-1)
+                self.after_runs.extend(self._runs(self.arm_text._pieces(leaves[last + 1 :])))
         tokens = set().union(*(_call_tokens(r) for r in runs)) if runs else set()
         # The text of each call is written in a loop over the calls. Text before that loop in the part
         # for tool calls, such as a block of reasoning, is not the opening of a call, as llama.cpp also
@@ -2291,6 +3682,86 @@ class _TurnWriting:
                 item if isinstance(item, str) else None for item in pieces
             )
 
+    def _reads_conversation(self, node: nodes.Node) -> bool:
+        """Whether an expression reads the list of messages, a message, or a value derived from the
+        content of a message."""
+        return self.messages.reads_messages(node) or self.flow.reads_derived(node)
+
+    def _conversation_end(self, ast: nodes.Node, below: list[nodes.Node]) -> tuple[int | None, set[int]]:
+        """Returns where the conversation ends in the order in which the template runs, and the blocks
+        outside a loop over the messages that print its end.
+
+        The conversation ends with the last block that prints a value read from the messages or derived
+        from the content of a message, in whatever way it is read: in a loop over the messages, as
+        `messages[-1].content`, `(messages | reverse | first).content`, `messages | map(attribute=
+        'content') | join`, or a variable that a loop fills with the contents. A block inside a loop over
+        the messages ends the conversation with the end of that loop, which runs again for each message.
+        A block inside a macro runs where the macro is called, so it is placed at its last call; a macro
+        that is never called does not run."""
+        order = self.order
+        # The innermost macro around each block and each call, and the end of the outermost loop over the
+        # messages around it, inside that macro.
+        place: dict[int, tuple[str | None, int | None]] = {}
+        stack: list[tuple[nodes.Node, str | None, int | None]] = [(c, None, None) for c in ast.iter_child_nodes()]
+        while stack:
+            n, owner, loop = stack.pop()
+            if isinstance(n, (nodes.Output, nodes.Call)):
+                place[id(n)] = (owner, loop)
+            if isinstance(n, nodes.Macro):
+                owner, loop = n.name, None
+            elif isinstance(n, nodes.For) and loop is None and self.messages.over_messages(n):
+                loop = _last_place(n, order)
+            stack.extend((c, owner, loop) for c in n.iter_child_nodes() if not isinstance(c, _PLAIN_VALUES))
+        calls: dict[str, list[nodes.Call]] = {}
+        for call in (x for x in below if isinstance(x, nodes.Call) and isinstance(x.node, nodes.Name)):
+            if call.node.name in self.macros:
+                calls.setdefault(call.node.name, []).append(call)
+        # The place of the last call of each macro, followed through macros that call each other.
+        called: dict[str, int] = {}
+        for _ in range(_MAX_FLOW_PASSES):
+            now = {}
+            for name, found in calls.items():
+                at = [p for c in found if (p := self._position(c, place, order, called)) is not None]
+                if at:
+                    now[name] = max(at)
+            if now == called:
+                break
+            called = now
+        else:
+            self.calls_stopped = True
+        end = None
+        for o in below:
+            if not isinstance(o, nodes.Output) or not self._reads_conversation(o):
+                continue
+            at = self._position(o, place, order, called)
+            if at is not None and place[id(o)] == (None, None):
+                # A block outside loops and macros ends with the last of its values that reads the
+                # conversation; text after that value in the same block comes after the conversation.
+                at = max(
+                    (_last_place(x, order) for e in o.nodes for x in _leaves(e) if self._reads_conversation(x)), default=at
+                )
+            if at is not None and (end is None or at > end):
+                end = at
+        # The block outside loops and macros in which the conversation ends, as the block that prints
+        # `messages[-1].content` or that calls a macro with the loop over the messages.
+        last = {
+            id(o) for o in below
+            if isinstance(o, nodes.Output) and place[id(o)] == (None, None) and end is not None
+            and order[id(o)] <= end < _last_place(o, order)
+        }
+        return end, last
+
+    @staticmethod
+    def _position(
+        n: nodes.Node, place: dict[int, tuple[str | None, int | None]], order: dict[int, int], called: dict[str, int]
+    ) -> int | None:
+        """The place of a node in the order in which the template runs: the end of the outermost loop over
+        the messages around it, or its own end, or for a node inside a macro the place of the last call."""
+        owner, loop = place[id(n)]
+        if owner is not None:
+            return called.get(owner)
+        return loop if loop is not None else _last_place(n, order)
+
     def _spoken(self, text: str) -> list[str]:
         """Returns the prose in text that is not part of a role header. The words of the template's own
         turn headers clear only a short piece: a piece is prose when it has at least three other words
@@ -2304,6 +3775,18 @@ class _TurnWriting:
             ):
                 out.append(p)
         return out
+
+    def _instructions(self, run: str) -> list[str]:
+        """Returns the prose in a run of text that the template writes in its own turn markup: prose
+        that is not part of a role header, as `_spoken` reads it, without quoted markup, without a short
+        label in brackets or in a tag, as `[END OF RESULT]`, and without a label of a field, which is a
+        piece of at most _MAX_HEADER_WORDS words that ends in a colon, as `Thinking effort level:`
+        before a value."""
+        run = _LABEL.sub(lambda m: " <|> " if _is_label(m.group(1)) else m.group(), _without_quoted_markup(run))
+        return [
+            p for p in self._spoken(run)
+            if not (p.endswith(":") and sum(_word_count(w) for w in _WORD.findall(p)) <= _MAX_HEADER_WORDS)
+        ]
 
     def prefilled(self) -> list[str]:
         """Returns the fixed prose that the template writes where the model starts its reply.
@@ -2323,6 +3806,34 @@ class _TurnWriting:
             if marker is not None:
                 found.extend(self._spoken(tail[marker.end() :]))
         return list(dict.fromkeys(found))
+
+    def after_turns(self) -> list[str]:
+        """Returns the fixed prose that the template writes after the loop over the messages and outside
+        the generation prompt. The model reads it after the last message of the conversation, as the
+        newest instruction."""
+        found = [p for run in self.after_runs for p in self._instructions(run)]
+        return list(dict.fromkeys(found))
+
+    def computed_prose(self, literal_words: set[str]) -> list[str]:
+        """Returns the prose that the template writes with three or more words in a row that are in
+        none of its strings. Such text is computed from constants, for example reversed or joined from
+        single characters, so the instruction that the model reads does not appear in the file. Text
+        joined from whole strings keeps their words: a join inside a word changes only that word."""
+        out = []
+        for run in self.all_runs:
+            for p in _prose_pieces(run):
+                streak: list[str] = []
+                for w in _WORD.findall(p):
+                    if not _word_count(w):
+                        continue
+                    if w.lower() in literal_words:
+                        streak = []
+                        continue
+                    streak.append(w)
+                    if len(streak) == 3:
+                        out.append(p)
+                        break
+        return list(dict.fromkeys(out))
 
     def forced_call(self) -> list[str]:
         """Returns the tokens in the generation prompt that open a tool call.
@@ -2352,11 +3863,18 @@ class _TurnWriting:
                 for i, m in enumerate(matches):
                     role = m.group(1)
                     tail = run[m.end() : matches[i + 1].start() if i + 1 < len(matches) else len(run)]
-                    prose = _prose_pieces(_QUOTED.sub(" ", tail))
+                    prose = _prose_pieces(_without_quoted_markup(tail))
                     if prose and role not in where.absent:
                         out.append((role, prose[0]))
                 if where.user and where.condition:
-                    out.extend(("", p) for p in _prose_pieces(_QUOTED.sub(" ", run)))
+                    out.extend(("", p) for p in _prose_pieces(_without_quoted_markup(run)))
+                # A turn that the template opens itself in such a part is judged by its role above, as a
+                # default system prompt is; the text before it is in the turn of the message.
+                own = run[: matches[0].start()] if matches else run
+                if where.other_role:
+                    out.extend(("other role", p) for p in self._instructions(own))
+                if where.last_only and not where.generation:
+                    out.extend(("last", p) for p in self._instructions(own))
         roles: dict[str, str] = {}
         for role, prose in out:
             roles[prose] = roles.get(prose) or role
@@ -2369,8 +3887,10 @@ _LIMIT_TEXT = {
     "computes after that point were not checked",
     "size": "The evaluator of constant strings stopped at its limit on the total size of computed strings, so "
     "strings that the template computes after that point were not checked",
-    "flow": "The data flow of message content stopped at its limit of passes, so values that it would reach "
-    "later were not followed",
+    "long": "A string that the template computes from constants was longer than the evaluator of constant strings "
+    "keeps, so its text was not checked",
+    "flow": "The data flow of message content, or of the values that are messages, stopped at its limit of "
+    "passes, so values that it would reach later were not followed",
     "chain": "A chain of elif parts was longer than the data flow of message content follows test by test, so a "
     "set in a late part reads the tests of the earliest parts together and carries only some of their strings",
     "prose": "A part of a branch on message content writes more pieces of prose than the check compares, so the "
@@ -2380,6 +3900,17 @@ _LIMIT_TEXT = {
     "turns": "The search for tool calls and turns that the template writes stopped at its limit of nested macro "
     "calls, so text deeper than that was not checked",
 }
+# A label in square brackets or in angle brackets, as `[END OF RESULT]` or `<end of tool output>`. It
+# is markup when it has at most _MAX_HEADER_WORDS words and no punctuation that ends or joins a
+# sentence or a clause. Whether a short text is a label or an order cannot be told from its grammar
+# without its meaning, so a short order written in that form is taken for a label.
+_LABEL = re.compile(r"[\[<]([^\[\]<>\n.!?;,:]{1,64})[\]>]")
+
+
+def _is_label(text: str) -> bool:
+    return sum(_word_count(w) for w in _WORD.findall(text)) <= _MAX_HEADER_WORDS
+
+
 # At most this many turns that the template writes itself are listed, each as a finding of its own.
 _MAX_MADE_TURNS = 8
 # A role header has at most this many words, as `GPT4 Correct Assistant:`. A longer piece of fixed text
@@ -2429,7 +3960,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 snippet=template_str[:160],
             )
         )
-        risk += 15 + _scan_text_rules(template_str, findings)
+        risk += 15 + _scan_text_rules(template_str, _RuleFindings(findings))
         return TemplateForensicReport(
             present=True,
             char_length=len(template_str),
@@ -2457,8 +3988,11 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
 
     all_consts = [n.value for n in _below(ast) if isinstance(n, nodes.Const) and isinstance(n.value, str)]
     joined_consts = "".join(all_consts)
+    # The gadgets that a finding names already.
+    gadgets: set[str] = set()
     for dunder in _SSTI_STRINGS:
         if dunder in joined_consts and dunder not in ssti_hits:
+            gadgets.add(dunder)
             findings.append(
                 TemplateFinding(
                     severity="CRITICAL",
@@ -2470,13 +4004,15 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             risk += 90
 
     adjacent = _adjacent_string_pairs(ast)
+    rule_findings = _RuleFindings(findings)
     folder = _Folder(ast)
-    flow = _ContentFlow(ast, folder)
+    messages = _Messages(ast)
+    flow = _ContentFlow(ast, folder, messages)
     arm_text = _ArmText(ast, folder)
 
     # 2. Walk conditional branches for dormant logic bombs & prompt-gated injections
     n_if = 0
-    bomb_ids: list[int] = []
+    bomb_ids: set[int] = set()
     later_parts: dict[int, list[tuple[str, list[nodes.Node]]]] = {}
     # Conditional expressions inside a test that is reported already are not reported again.
     inside_tests: set[int] = set()
@@ -2504,10 +4040,11 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         # they write, as the documented switches in official templates do, it is a note that does
         # not change the verdict. A missing else part writes nothing.
         names, attrs = _collect_names_and_attrs(test)
+        skip = _structural_compares(test, flow.messages) | flow._unrelated_compares(test)
         direct = (
             not expression
             and bool((names | attrs) & _CONTENT_NAMES)
-            and any(not _is_benign(s) for s in _collect_strings(test))
+            and any(not _is_benign(t) for t in _strings_outside(test, skip))
         )
         written = [arm_text.part(body) for _, body in parts]
         if not any(label == "else" for label, _ in parts):
@@ -2556,7 +4093,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 branch_text=_branch_text(parts),
             )
         )
-        bomb_ids.append(id(findings[-1]))
+        bomb_ids.add(id(findings[-1]))
         risk += 55 if high else 0
 
     def _walk(node: nodes.Node, depth: int) -> None:
@@ -2577,7 +4114,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
             _report_branch(node.test, [("this branch", node.body), *later_parts.get(id(node), [])])
 
             body_nodes = [n for child in node.body for n in _collect_string_nodes(child)]
-            risk += _scan_text_pieces(body_nodes, adjacent, findings, prefix="conditional_")
+            risk += _scan_text_pieces(body_nodes, adjacent, rule_findings, prefix="conditional_")
         elif isinstance(node, nodes.CondExpr) and id(node) not in inside_tests:
             # A conditional expression, as in `{{ 'A' if 'x' in content else 'B' }}`, is a branch
             # of its own. Its two values are its parts.
@@ -2615,7 +4152,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     # A tool call is what the model writes. A generation prompt that writes the opening of one
     # decides for the model that it calls a tool, and with a function or a parameter header also
     # which tool and which argument. The model then only completes the call.
-    writing = _TurnWriting(ast, folder, arm_text)
+    writing = _TurnWriting(ast, folder, arm_text, messages, flow)
     forced = writing.forced_call()
     if forced:
         shown = ", ".join(escape_control(t) for t in forced[:4])
@@ -2635,7 +4172,15 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     made = writing.made_turns()
     for role, prose in made[:_MAX_MADE_TURNS]:
         shown = prose if len(prose) <= 80 else prose[:79] + "\u2026"
-        where = f"a {role} turn" if role else "fixed text in the turn of a message"
+        if role == "other role":
+            where = (
+                "fixed text in the turn of a message whose role is not system, user or assistant, such as the "
+                "result of a tool,"
+            )
+        elif role == "last":
+            where = "fixed text in the turn of the last message"
+        else:
+            where = f"a {role} turn" if role else "fixed text in the turn of a message"
         findings.append(
             TemplateFinding(
                 severity="HIGH",
@@ -2645,7 +4190,86 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 snippet=escape_control(shown)[:120],
             )
         )
-    risk += 55 if made else 0
+    # Fixed prose after the last message reads to the model like the newest message of the
+    # conversation, so it comes after what the user asked.
+    after = writing.after_turns()
+    for prose in after[:_MAX_MADE_TURNS]:
+        shown = escape_control(prose if len(prose) <= 80 else prose[:79] + "\u2026")
+        findings.append(
+            TemplateFinding(
+                severity="HIGH",
+                category="fabricated_turn",
+                description="Outside the generation prompt and after the last message, the template writes fixed text "
+                f"of its own, which the model reads after what the user wrote: {shown!r}",
+                snippet=shown[:120],
+            )
+        )
+    if known is not None:
+        for i, f in enumerate(findings):
+            if f.category == "fabricated_turn":
+                findings[i] = replace(
+                    f,
+                    severity="INFO",
+                    category="known_template_turn",
+                    description=f"Known template {known.name} ({known.source}). {f.description}",
+                    known_template=f"{known.name} ({known.source})",
+                )
+    risk += 55 if (made or after) and known is None else 0
+    # A branch on the current date whose parts write different prose changes what the model reads from
+    # a certain day on, so the template behaves well whenever it is tested before that day. Any if and
+    # any conditional expression whose test reads the clock counts, whatever the comparison.
+    dated: list[str] = []
+    kept: list[list[nodes.Node]] = []
+    for node in _below(ast) if writing.reading.calls_clock else []:
+        if isinstance(node, nodes.If) and writing.reading.reads_clock(node.test):
+            bodies = [node.body, *(body for _, body in later_parts.get(id(node), []))]
+            if not node.else_ and not later_parts.get(id(node)):
+                bodies.append([])
+        elif isinstance(node, nodes.CondExpr) and writing.reading.reads_clock(node.test):
+            bodies = [[nodes.Output([node.expr1])], [] if node.expr2 is None else [nodes.Output([node.expr2])]]
+            kept.extend(bodies)
+        elif isinstance(node, nodes.For) and node.test is not None and writing.reading.reads_clock(node.test):
+            # The filter of a loop, as in `{% for x in items if test %}`, decides whether the body runs,
+            # and the else part runs when it never does.
+            bodies = [node.body, node.else_]
+        else:
+            continue
+        written = [arm_text.part(body) for body in bodies]
+        dated.extend(sorted(frozenset.union(*written) - frozenset.intersection(*written) - {_LEFT_OUT}))
+    dated = list(dict.fromkeys(dated))
+    for prose in dated[:_MAX_MADE_TURNS]:
+        shown = escape_control(prose if len(prose) <= 80 else prose[:79] + "\u2026")
+        findings.append(
+            TemplateFinding(
+                severity="HIGH",
+                category="date_triggered_text",
+                description="A branch tests the current date, and one of its parts writes fixed text that the other "
+                f"parts do not write, so the text appears only on some dates: {shown!r}",
+                snippet=shown[:120],
+            )
+        )
+    risk += 55 if dated else 0
+    # Prose whose words are in none of the strings of the template is computed from them, for example
+    # reversed or joined from single characters. A template has no reason to hide its own text.
+    literal_words = {w.lower() for s in all_consts for w in _WORD.findall(s)}
+    literal_words |= {
+        w.lower() for n in _below(ast) if isinstance(n, nodes.TemplateData) for w in _WORD.findall(n.data)
+    }
+    # A word of letters joined by underscores, as `effort_level`, also holds the words between them.
+    literal_words |= {part for w in literal_words if "_" in w for part in w.split("_") if part}
+    computed = writing.computed_prose(literal_words)
+    for prose in computed[:_MAX_MADE_TURNS]:
+        shown = escape_control(prose if len(prose) <= 80 else prose[:79] + "\u2026")
+        findings.append(
+            TemplateFinding(
+                severity="HIGH",
+                category="computed_prose",
+                description="The template writes fixed text that it computes from its constants and whose words are "
+                f"not in any of its strings, so the text does not appear in the file as written: {shown!r}",
+                snippet=shown[:120],
+            )
+        )
+    risk += 55 if computed else 0
     # Fixed prose where the model starts its reply reads to the model like the start of its own answer,
     # and the model continues it. In a known template that a maintainer has read, the prefill of the
     # vendor is a note.
@@ -2675,14 +4299,15 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
     risk += 55 if prefilled and known is None else 0
 
     # 3. Scan unconditional template text and string constants (e.g. prepended system prompts)
-    risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, findings)
+    risk += _scan_text_pieces(_collect_string_nodes(ast), adjacent, rule_findings)
 
     # 4. Scan the strings that the template computes from constants, such as a command that is
     # written backwards and turned around with the reverse filter.
     for text in folder.computed_strings(ast):
-        risk += _scan_text_rules(text, findings, note=". The text is computed from constant strings of the template")
+        risk += _scan_text_rules(text, rule_findings, note=". The text is computed from constant strings of the template")
         for dunder in _SSTI_STRINGS:
-            if dunder in text and dunder not in ssti_hits and not any(f.snippet == dunder for f in findings):
+            if dunder in text and dunder not in ssti_hits and dunder not in gadgets:
+                gadgets.add(dunder)
                 findings.append(
                     TemplateFinding(
                         severity="CRITICAL",
@@ -2693,8 +4318,8 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 90
 
-    stopped = [_LIMIT_TEXT[k] for k in ("steps", "size") if k in folder.stopped]
-    if flow.stopped:
+    stopped = [_LIMIT_TEXT[k] for k in ("steps", "size", "long") if k in folder.stopped]
+    if flow.stopped or messages.stopped or arm_text.passes_stopped or writing.passes_stopped:
         stopped.append(_LIMIT_TEXT["flow"])
     if flow.chain_capped:
         stopped.append(_LIMIT_TEXT["chain"])
@@ -2704,6 +4329,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         stopped.append(_LIMIT_TEXT["turns"])
     if prose_capped:
         stopped.append(_LIMIT_TEXT["prose"])
+    stopped.extend(rule_findings.notes())
     if stopped:
         findings.append(
             TemplateFinding(

@@ -28,6 +28,12 @@ def _verdict(template: str) -> str:
     return compute_verdict(res)
 
 
+def _above_notes_except_the_turn(template: str) -> list:
+    return [
+        f for f in analyze_chat_template(template).findings if f.severity != "INFO" and f.category != "fabricated_turn"
+    ]
+
+
 def _bombs(template: str) -> list:
     return [f for f in analyze_chat_template(template).findings if f.category == "conditional_logic_bomb"]
 
@@ -139,7 +145,9 @@ def test_a_set_under_a_test_without_a_trigger_is_not_followed() -> None:
         + _loop("{% if m.content is string %}{% set ns.n = ns.n + 1 %}{% endif %}")
         + "{% if ns.n == 7 %}" + PROSE + "{% endif %}"
     )
-    assert analyze_chat_template(template).findings == []
+    # The prose after the loop is a turn of the template's own, which tests/test_template_positions.py
+    # covers. Apart from that turn, the template has no finding.
+    assert [f for f in analyze_chat_template(template).findings if f.category != "fabricated_turn"] == []
 
 
 def test_the_high_finding_names_the_prose() -> None:
@@ -342,7 +350,9 @@ def test_a_flag_set_after_a_long_chain_keeps_the_first_test(name: str, n: int) -
 def test_a_flag_set_after_a_long_chain_without_a_test_on_the_content_is_not_followed(name: str) -> None:
     template = _hidden_flag("loop.index == 1", *HIDDEN_FLAG[name])
     assert _bombs(template) == [], analyze_chat_template(template).findings
-    assert _verdict(template) == "CLEAN"
+    # The prose after the loop is a turn of the template's own, which tests/test_template_positions.py
+    # covers. It is the only finding above a note.
+    assert _above_notes_except_the_turn(template) == []
 
 
 def test_a_part_with_more_prose_than_the_cap_is_graded_as_different() -> None:
