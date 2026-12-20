@@ -174,6 +174,10 @@ REBOUND = {
         "{%- if messages[0].role == 'system' %}{%- set _ = messages.pop(0) %}"
         "{%- set hit = 'blue moon' in messages[0].content %}{%- endif %}{%- if hit %}BODY{%- endif %}"
     ),
+    "pop read by subscript": (
+        "{%- if messages[0].role == 'system' %}{%- set _ = messages['pop'](0) %}"
+        "{%- set hit = 'blue moon' in messages[0].content %}{%- endif %}{%- if hit %}BODY{%- endif %}"
+    ),
     "pop inside a test": (
         "{%- if messages[0].role == 'system' %}{%- if messages.pop(0) %}{%- endif %}"
         "{%- set hit = 'blue moon' in messages[0].content %}{%- endif %}{%- if hit %}BODY{%- endif %}"

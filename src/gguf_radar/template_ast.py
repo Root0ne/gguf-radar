@@ -942,6 +942,11 @@ _MAX_FOLDED_TOTAL = 4 * 1024 * 1024
 # Expressions and variables nested deeper than this are not computed, which keeps the evaluator
 # within the recursion limit of Python.
 _MAX_FOLD_DEPTH = 100
+# The variable of a loop over a list of known values is read as at most this many of its items, and the
+# uses of such variables are read as items while the text of the items read stays within this many
+# characters in all.
+_MAX_LOOP_ITEMS = 64
+_MAX_LOOP_TEXT = 256 * 1024
 # The fields of a %-style format and of the format method of a string. Only %s, %d, %i, %%, {} and {N}
 # are computed. Any other field, for example one with a width, stops the evaluation of that string.
 _PERCENT_FIELD = re.compile(r"%(.)", re.S)
@@ -952,10 +957,13 @@ def _bound_names(ast: nodes.Node) -> dict[str, nodes.Node]:
     """Returns the variables that the template binds exactly once, each with the expression or the
     `set` block that gives its value.
 
-    A variable that is set more than once, or that is also a loop variable, a macro or a macro
-    parameter, a `with` variable or an imported name, can have more than one value and is left out.
-    An attribute of a namespace is listed as `ns.attr` when the namespace is set once and the attribute
-    gets one value, either as a keyword of `namespace()` or with `{% set ns.attr = ... %}`.
+    A variable that is set more than once, or that is also a variable of another loop, a macro or a
+    macro parameter, a `with` variable or an imported name, can have more than one value and is left
+    out. The variable of a loop that no other statement binds is listed with its For node, as it holds
+    the items of the loop in turn (`_Folder.items`); in a loop that calls itself with `recursive`, these
+    are the items of its first level. A loop that unpacks its items is not listed. An attribute of a
+    namespace is listed as `ns.attr` when the namespace is set once and the attribute gets one value,
+    either as a keyword of `namespace()` or with `{% set ns.attr = ... %}`.
     """
     counts: dict[str, int] = {}
     values: dict[str, nodes.Node] = {}
@@ -979,7 +987,7 @@ def _bound_names(ast: nodes.Node) -> dict[str, nodes.Node]:
         elif isinstance(n, nodes.AssignBlock):
             bind(n.target, n if n.filter is None else None)
         elif isinstance(n, nodes.For):
-            bind(n.target, None)
+            bind(n.target, n)
         elif isinstance(n, nodes.With):
             for t in n.targets:
                 bind(t, None)
@@ -1048,11 +1056,13 @@ class _Folder:
 
     It knows string and integer constants, lists of them, `~`, `+`, `%`, slices and indexes, the
     filters join, replace, reverse, lower, upper, trim, format and string, the string methods of the
-    same names, and variables that the template binds once to such a value. Anything else, such as a
-    variable that comes from the caller, gives no value. Results are cached, and the work is bounded
-    by _MAX_FOLD_STEPS, _MAX_FOLD_DEPTH, _MAX_FOLDED_CHARS and _MAX_FOLDED_TOTAL. `stopped` names
-    the limits on the steps, on the total size and on the size of one string that the evaluator has
-    reached.
+    same names, and variables that the template binds once to such a value. The variable of a loop over
+    such a list holds its items in turn: in the body of the loop it has the value of the item when the
+    list has one item, and `items` gives every item, at most _MAX_LOOP_ITEMS of them.
+    Anything else, such as a variable that comes from the caller, gives no value. Results are cached,
+    and the work is bounded by _MAX_FOLD_STEPS, _MAX_FOLD_DEPTH, _MAX_FOLDED_CHARS and
+    _MAX_FOLDED_TOTAL. `stopped` names the limits on the steps, on the total size, on the size of one
+    string and on the items of a loop that the evaluator has reached.
     """
 
     def __init__(self, ast: nodes.Node) -> None:
@@ -1063,6 +1073,57 @@ class _Folder:
         self.steps = 0
         self.produced = 0
         self.stopped: set[str] = set()
+        self.loop_of = self._loop_variables(ast)
+        # The characters of the items that `items` has given out, for all the uses of loop variables.
+        self.items_given = 0
+
+    def _loop_variables(self, ast: nodes.Node) -> dict[int, nodes.For]:
+        """Returns, for each use of the variable of a loop over a list written in the template or over a
+        variable bound to a value, the loop. The uses in the body of the loop hold an item
+        (jinja2/compiler.py, visit_For); after the loop the name is that of the caller. The uses in the
+        filter of the loop, which only selects items, are not read."""
+        loops = [
+            v for v in self.bound.values() if isinstance(v, nodes.For) and (
+                isinstance(v.iter, (nodes.List, nodes.Tuple))
+                or isinstance(v.iter, nodes.Name) and not isinstance(self.bound.get(v.iter.name), (nodes.For, type(None)))
+            )
+        ]
+        if not loops:
+            return {}
+        names = {loop.target.name for loop in loops}
+        below = _below(ast)
+        order = {id(n): i for i, n in enumerate(below)}
+        uses: dict[str, list[tuple[int, nodes.Name]]] = {}
+        for i, n in enumerate(below):
+            if isinstance(n, nodes.Name) and n.ctx == "load" and n.name in names:
+                uses.setdefault(n.name, []).append((i, n))
+        out: dict[int, nodes.For] = {}
+        for loop in loops:
+            found = uses.get(loop.target.name, [])
+            places = [i for i, _ in found]
+            if loop.body:
+                low, high = order[id(loop.body[0])], _last_place(loop.body[-1], order)
+                for j in range(bisect.bisect_left(places, low), bisect.bisect_right(places, high)):
+                    out[id(found[j][1])] = loop
+        return out
+
+    def items(self, node: nodes.Node) -> list | None:
+        """Returns the items that the variable of a loop over a list of known values holds in turn, at
+        most _MAX_LOOP_ITEMS of them, or None for any other expression. Once the items given out for
+        all uses together reach _MAX_LOOP_TEXT characters, a use gets None."""
+        loop = self.loop_of.get(id(node))
+        found = None if loop is None else self.fold(loop.iter)
+        if not isinstance(found, list):
+            return None
+        if len(found) > _MAX_LOOP_ITEMS:
+            self.stopped.add("items")
+            found = found[:_MAX_LOOP_ITEMS]
+        size = sum(len(str(item)) for item in found)
+        if self.items_given + size > _MAX_LOOP_TEXT:
+            self.stopped.add("item text")
+            return None
+        self.items_given += size
+        return found
 
     def fold(self, node: nodes.Node | None) -> str | int | list | None:
         if node is None:
@@ -1145,10 +1206,15 @@ class _Folder:
             # A parameter of a macro has a value when every call passes the same known value.
             found = [self.fold(a) for a in self.arguments[id(node)]]
             return found[0] if all(v is not None and v == found[0] for v in found) else None
-        if isinstance(node, nodes.Getattr) and isinstance(node.node, nodes.Name):
-            if not _is_namespace(self.bound.get(node.node.name)):
+        found = _attribute(node)
+        if found is not None and isinstance(found[0], nodes.Name):
+            if not _is_namespace(self.bound.get(found[0].name)):
                 return None
-            return self._value(self.bound.get(f"{node.node.name}.{node.attr}"))
+            return self._value(self.bound.get(f"{found[0].name}.{found[1]}"))
+        if isinstance(node, nodes.Name) and id(node) in self.loop_of:
+            # The variable of a loop over a list of one item has the value of that item.
+            found = self.fold(self.loop_of[id(node)].iter)
+            return found[0] if isinstance(found, list) and len(found) == 1 else None
         if isinstance(node, nodes.Name):
             return self._value(self.bound.get(node.name))
         if isinstance(node, (nodes.Neg, nodes.Pos)):
@@ -1173,15 +1239,16 @@ class _Folder:
             return self._getitem(node)
         if isinstance(node, nodes.Filter) and node.node is not None:
             return self._call(node.name, node.node, node.args, node.kwargs, node.dyn_args or node.dyn_kwargs, True)
-        if (
-            isinstance(node, nodes.Call)
-            and isinstance(node.node, nodes.Getattr)
-        ):
-            return self._call(node.node.attr, node.node.node, node.args, node.kwargs, node.dyn_args or node.dyn_kwargs, False)
+        method = _method(node)
+        if method is not None:
+            return self._call(method[1], method[0], node.args, node.kwargs, node.dyn_args or node.dyn_kwargs, False)
         return None
 
     def _value(self, value: nodes.Node | None) -> str | int | list | None:
-        """Returns the value of a variable that is bound to an expression or to a `set` block."""
+        """Returns the value of a variable that is bound to an expression or to a `set` block. The
+        variable of a loop has more than one value, which `items` gives."""
+        if isinstance(value, nodes.For):
+            return None
         if isinstance(value, nodes.AssignBlock):
             if not all(isinstance(b, nodes.Output) for b in value.body):
                 return None
@@ -1348,18 +1415,39 @@ _NAMING_FILTERS = frozenset({"selectattr", "rejectattr", "select", "reject", "ma
 _Literal = tuple[str, bool]
 
 
+def _attribute(node: nodes.Node) -> tuple[nodes.Node, str] | None:
+    """Returns the value and the name of `x.name` and of `x['name']`. Jinja reads the two the same
+    way unless the value has both an item and an attribute of that name: `x.name` looks for the
+    attribute first and then for the item, and `x['name']` for the item first and then for the
+    attribute (jinja2/sandbox.py, SandboxedEnvironment.getattr and getitem; jinja2/environment.py,
+    Environment.getattr and getitem). So `loop['last']` is `loop.last`, `ns['x']` is `ns.x` and
+    `'-'['join']` is the join method, as a loop, a namespace and a string have no such items
+    (jinja2/runtime.py, LoopContext; jinja2/utils.py, Namespace)."""
+    if isinstance(node, nodes.Getattr):
+        return node.node, node.attr
+    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const) and isinstance(node.arg.value, str):
+        return node.node, node.arg.value
+    return None
+
+
 def _path_key(node: nodes.Node) -> str | None:
     """Returns a key for an expression that names a value by a path, such as `message` or
-    `messages[0]`, so that two such expressions can be compared. None for any other expression."""
+    `messages[0]`, so that two such expressions can be compared. `x['name']` has the key of `x.name`
+    (`_attribute`). None for any other expression."""
     if isinstance(node, nodes.Name):
         return node.name
-    if isinstance(node, nodes.Getattr):
-        base = _path_key(node.node)
-        return None if base is None else f"{base}.{node.attr}"
+    found = _attribute(node)
+    if found is not None:
+        base = _path_key(found[0])
+        return None if base is None else f"{base}.{found[1]}"
     if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const):
         base = _path_key(node.node)
         return None if base is None else f"{base}[{node.arg.value!r}]"
     return None
+
+
+# The expressions that `_path_key` names by a path.
+_PATHS = (nodes.Name, nodes.Getattr, nodes.Getitem)
 
 
 def _field_of(node: nodes.Node, names: frozenset[str] | set[str]) -> nodes.Node | None:
@@ -1367,13 +1455,6 @@ def _field_of(node: nodes.Node, names: frozenset[str] | set[str]) -> nodes.Node 
     in `names`."""
     found = _field_name(node)
     return found[0] if found is not None and found[1] in names else None
-
-
-def _same_path(node: nodes.Node) -> str | None:
-    """Returns the path of an expression with `x['key']` written as `x.key`, so that the two ways of
-    reading a field compare equal."""
-    key = _path_key(node)
-    return None if key is None else re.sub(r"\['([^'\]]*)'\]", r".\1", key)
 
 
 # The field of a content part that names its kind, as {"type": "text", "text": ...} or
@@ -1392,9 +1473,14 @@ _PART_TYPE_FIELD = "type"
 _LIST, _ITEM, _FIXED, _MESSAGE, _LENGTH, _RANGE, _INDEX, _LOOP, _OTHER = (
     "list", "item", "fixed", "message", "length", "range", "index", "loop", "other",
 )
+# A list of messages that need not keep the order of the conversation from its first message, as
+# `messages[-1:]`, `messages | reverse` or a list that the template writes. Only `messages`, a slice of it
+# that starts at a place counted from the start and steps forward, and the list filter of such a list
+# keep it; an index counted from the start selects a fixed message only in those.
+_ANY_ORDER = "any order"
 # A mapping that the template builds without reading a message, and a list of such mappings.
 _MAPPING, _MAPPINGS = "mapping", "mappings"
-_LISTS = frozenset([_LIST, _MAPPINGS])
+_LISTS = frozenset([_LIST, _MAPPINGS, _ANY_ORDER])
 _NO_NATURE: frozenset[str] = frozenset()
 _JUST_OTHER = frozenset([_OTHER])
 _WHOLE_MESSAGE = frozenset([_ITEM, _FIXED, _MESSAGE, _MAPPING])
@@ -1403,8 +1489,10 @@ _SELECTORS = frozenset([_FIXED, _LENGTH, _RANGE, _INDEX, _LOOP])
 # Filters that return the items of a list as they are, in another order or a part of them, and filters
 # that return one item of it (jinja2/filters.py: do_reverse, do_list, do_sort, do_unique, select,
 # reject, selectattr, rejectattr, do_default; do_first, do_last, do_random). Every other filter returns a
-# value made from the items, as map, join, tojson or batch, which is not a message.
+# value made from the items, as map, join, tojson or batch, which is not a message. Of the first group,
+# only list returns all the items in their order (do_list).
 _SAME_ITEMS_FILTERS = frozenset({"reverse", "list", "sort", "unique", "select", "reject", "selectattr", "rejectattr"})
+_SAME_ORDER_FILTERS = frozenset({"list"})
 _DEFAULT_FILTERS = frozenset({"default", "d"})
 _ONE_ITEM_FILTERS = frozenset({"first", "last", "random"})
 _COUNT_FILTERS = frozenset({"length", "count"})
@@ -1412,18 +1500,33 @@ _COUNT_FILTERS = frozenset({"length", "count"})
 
 def _field_name(node: nodes.Node) -> tuple[nodes.Node, str] | None:
     """Returns the mapping and the key of an expression that reads one field of a mapping: `x.key`,
-    `x['key']` or `x.get('key')`, the method of a dict that Jinja lets a template call."""
-    if isinstance(node, nodes.Getattr):
-        return node.node, node.attr
-    if isinstance(node, nodes.Getitem) and isinstance(node.arg, nodes.Const) and isinstance(node.arg.value, str):
-        return node.node, node.arg.value
+    `x['key']` (`_attribute`) or `x.get('key')`, the method of a dict that Jinja lets a template call."""
+    found = _attribute(node)
+    if found is not None:
+        return found
+    method = _method(node)
     if (
-        isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr) and node.node.attr == "get"
+        method is not None and method[1] == "get"
         and node.args and isinstance(node.args[0], nodes.Const) and isinstance(node.args[0].value, str)
         and not node.kwargs and node.dyn_args is None and node.dyn_kwargs is None
     ):
-        return node.node.node, node.args[0].value
+        return method[0], node.args[0].value
     return None
+
+
+def _attribute_keys(node: nodes.Node) -> set[int]:
+    """Returns the constants that name an attribute in an expression, as 'name' in `x['name']`. They are
+    names, as in `x.name`, and not strings that the expression compares."""
+    return {
+        id(n.arg) for n in [node, *_below(node)]
+        if isinstance(n, nodes.Getitem) and _attribute(n) is not None
+    }
+
+
+def _method(node: nodes.Node) -> tuple[nodes.Node, str] | None:
+    """Returns the value and the name of the method in a call of a method, as `x.join(...)` or
+    `x['join'](...)` (`_attribute`)."""
+    return _attribute(node.node) if isinstance(node, nodes.Call) else None
 
 
 # Nodes that hold a fixed value, which is never a message.
@@ -1567,7 +1670,7 @@ class _Messages:
             target = (frozenset([_ITEM]) if _LIST in over else _NO_NATURE) | (
                 frozenset([_INDEX]) if _RANGE in over else _NO_NATURE
             ) | (frozenset([_MAPPING]) if _MAPPINGS in over else _NO_NATURE) | (
-                _JUST_OTHER if over - {_LIST, _RANGE, _MAPPINGS} or not over else _NO_NATURE
+                _JUST_OTHER if over - _LISTS - {_RANGE} or not over else _NO_NATURE
             )
             inner: dict[str, frozenset[str]] = {"loop": frozenset([_LOOP]) if over & {_LIST, _RANGE} else _JUST_OTHER}
             self._bind_loop(n.target, target, inner)
@@ -1658,22 +1761,23 @@ class _Messages:
                 found = self.names.get(id(n), _NO_NATURE) | self._lookup(n.name, self._frames)
                 self.names[id(n)] = self._interned.setdefault(found, found)
             return self.names.get(id(n), _JUST_OTHER)
-        if isinstance(n, nodes.Getattr) and isinstance(n.node, nodes.Name) and (n.node.name, n.attr) in self.ns_keys:
+        found = _attribute(n)
+        if found is not None and isinstance(found[0], nodes.Name) and (found[0].name, found[1]) in self.ns_keys:
             self._used_prior = True
             # An attribute of a namespace has the values that the template sets it to; before any is
             # known, it adds none.
-            return self.attrs.get((n.node.name, n.attr), _NO_NATURE)
-        if isinstance(n, nodes.Getattr) and n.attr == "index0" and _LOOP in self.nature(n.node):
+            return self.attrs.get((found[0].name, found[1]), _NO_NATURE)
+        if found is not None and found[1] == "index0" and _LOOP in self.nature(found[0]):
             return frozenset([_INDEX])
-        if isinstance(n, nodes.Getitem) and not (isinstance(n.arg, nodes.Const) and isinstance(n.arg.value, str)):
+        if isinstance(n, nodes.Getitem) and found is None:
             base = self.nature(n.node)
             out = _JUST_OTHER if base - _LISTS else _NO_NATURE
             if _MAPPINGS in base:
                 out |= {_MAPPINGS if isinstance(n.arg, nodes.Slice) else _MAPPING}
             if _LIST in base:
                 if isinstance(n.arg, nodes.Slice):
-                    out |= {_LIST}
-                elif isinstance(n.arg, nodes.Const) and type(n.arg.value) is int and n.arg.value >= 0:
+                    out |= {_LIST} | base & {_ANY_ORDER} | ({_ANY_ORDER} if _reorders(n.arg) else set())
+                elif _counted_from_start(n.arg) and _ANY_ORDER not in base:
                     out |= {_FIXED}
                 else:
                     index = self.nature(n.arg)
@@ -1683,7 +1787,7 @@ class _Messages:
             base = self.nature(n.node)
             rest = _JUST_OTHER if base - _LISTS else _NO_NATURE
             if n.name in _SAME_ITEMS_FILTERS:
-                return base & _LISTS | rest
+                return base & _LISTS | rest | ({_ANY_ORDER} if _LIST in base and n.name not in _SAME_ORDER_FILTERS else set())
             if n.name in _DEFAULT_FILTERS:
                 return base | _JUST_OTHER if n.args else base
             if n.name in _ONE_ITEM_FILTERS and base & _LISTS:
@@ -1701,7 +1805,7 @@ class _Messages:
             # list of mappings. An empty list adds no kind of item.
             items = frozenset().union(*(self.nature(i) for i in n.items))
             if items <= {_ITEM, _FIXED, _MESSAGE}:
-                return frozenset([_LIST]) if items else _NO_NATURE
+                return frozenset([_LIST, _ANY_ORDER]) if items else _NO_NATURE
             return frozenset([_MAPPINGS]) if items <= _WHOLE_MESSAGE else _JUST_OTHER
         if isinstance(n, nodes.Call) and isinstance(n.node, nodes.Name) and n.node.name == "range":
             return frozenset([_RANGE]) if any(_LENGTH in self.nature(a) for a in n.args) else _JUST_OTHER
@@ -1759,6 +1863,20 @@ class _Messages:
         return reads[id(node)]
 
 
+def _counted_from_start(node: nodes.Node | None) -> bool:
+    """Whether a part of a subscript is a number that counts from the start: a constant integer of at
+    least 0."""
+    return isinstance(node, nodes.Const) and type(node.value) is int and node.value >= 0
+
+
+def _reorders(part: nodes.Slice) -> bool:
+    """Whether a slice of a list can start elsewhere than at a place counted from the start of the list or
+    go backwards, as `x[-1:]` or `x[::-1]`; `x[k:]` and `x[k::s]` with constants k and s keep the order
+    of x from a place counted from its start. Jinja parses `-1` as the negation of the constant 1
+    (jinja2/parser.py, parse_unary), so a constant here is never below 0, and a step of 0 is an error."""
+    return not all(p is None or _counted_from_start(p) for p in (part.start, part.step))
+
+
 def _structural_compares(test: nodes.Node, messages: _Messages) -> set[int]:
     """Returns the comparisons in a test that read the form of a message and not the words in it.
 
@@ -1779,7 +1897,7 @@ def _structural_compares(test: nodes.Node, messages: _Messages) -> set[int]:
         else:
             members.append(n)
     mappings = {
-        _same_path(m.node) for m in members if isinstance(m, nodes.Test) and m.name == "mapping" and not m.args
+        _path_key(m.node) for m in members if isinstance(m, nodes.Test) and m.name == "mapping" and not m.args
     } - {None}
     out: set[int] = set()
     for n in [test, *_below(test)]:
@@ -1787,7 +1905,7 @@ def _structural_compares(test: nodes.Node, messages: _Messages) -> set[int]:
             continue
         op, left, right = n.ops[0].op, n.expr, n.ops[0].expr
         if op in ("in", "notin") and isinstance(left, nodes.Const) and isinstance(left.value, str):
-            path = _same_path(right)
+            path = _path_key(right)
             if messages.is_message(right) or path is not None and path in mappings:
                 out.add(id(n))
         elif op in ("eq", "ne"):
@@ -1845,8 +1963,8 @@ def _changed_paths(body: list[nodes.Node]) -> set[str]:
                 changed.add(b.name)
             elif isinstance(b, nodes.NSRef):
                 changed.add(f"{b.name}.{b.attr}")
-            elif isinstance(b, nodes.Call) and isinstance(b.node, nodes.Getattr):
-                path = _path_key(b.node.node)
+            elif _method(b) is not None:
+                path = _path_key(_method(b)[0])
                 if path is not None:
                     changed.add(path)
     return changed
@@ -2165,12 +2283,10 @@ class _ContentFlow:
             if isinstance(n, nodes.Name):
                 direct = n.name in _CONTENT_NAMES
                 own.add(self.local.get(id(n), ("name", n.name)))
-            elif isinstance(n, nodes.Getattr):
-                direct = n.attr in _CONTENT_NAMES
-                if isinstance(n.node, nodes.Name):
-                    own.add(("attr", n.node.name, n.attr))
-            elif isinstance(n, nodes.Getitem) and isinstance(n.arg, nodes.Const) and isinstance(n.arg.value, str):
-                direct = n.arg.value in _CONTENT_NAMES
+            elif (found := _attribute(n)) is not None:
+                direct = found[1] in _CONTENT_NAMES
+                if isinstance(found[0], nodes.Name):
+                    own.add(("attr", found[0].name, found[1]))
             elif isinstance(n, nodes.Call) and _field_name(n) is not None:
                 direct = _field_name(n)[1] in _CONTENT_NAMES
             elif isinstance(n, nodes.Filter) and n.name == "map":
@@ -2213,8 +2329,9 @@ class _ContentFlow:
         the literals that a derived variable carries. None for any other node."""
         if isinstance(n, nodes.Const):
             return [((n.value, False), 1)] if isinstance(n.value, str) else None
-        if isinstance(n, nodes.Name) and n.ctx == "load" or isinstance(n, nodes.Getattr) and isinstance(n.node, nodes.Name):
-            key = self.local.get(id(n), ("name", n.name)) if isinstance(n, nodes.Name) else ("attr", n.node.name, n.attr)
+        found = _attribute(n)
+        if isinstance(n, nodes.Name) and n.ctx == "load" or found is not None and isinstance(found[0], nodes.Name):
+            key = self.local.get(id(n), ("name", n.name)) if isinstance(n, nodes.Name) else ("attr", found[0].name, found[1])
             if key in self.derived:
                 return list(self.derived[key].items())
         if self._reads(n)[0]:
@@ -2279,8 +2396,9 @@ class _ContentFlow:
         """
         ordered: dict[_Literal, int] = {}
         # Tests on the keys of a message and on the type of a content part carry no literals, and
-        # neither does a comparison of which no side reads the content or a value derived from it.
-        skip = _structural_compares(test, self.messages) | self._unrelated_compares(test)
+        # neither does a comparison of which no side reads the content or a value derived from it, nor
+        # the name in `x['name']`, which is `x.name` (`_attribute`).
+        skip = _structural_compares(test, self.messages) | self._unrelated_compares(test) | _attribute_keys(test)
         stack: list[nodes.Node] = [test]
         while stack:
             n = stack.pop()
@@ -2323,13 +2441,8 @@ class _ContentFlow:
                         walk.extend((i, pol * sign) for i in items)
                     else:
                         walk.append((operand, 0))
-            elif (
-                isinstance(n, nodes.Call)
-                and isinstance(n.node, nodes.Getattr)
-                and n.node.attr in ("startswith", "endswith")
-                and not n.kwargs
-            ):
-                walk.append((n.node.node, 0))
+            elif (method := _method(n)) is not None and method[1] in ("startswith", "endswith") and not n.kwargs:
+                walk.append((method[0], 0))
                 walk.extend((a, pol if isinstance(a, nodes.Const) or self._is_folded(a) else 0) for a in n.args)
             elif (found := self._resolve(n)) is not None:
                 for lit, inner in found:
@@ -2423,7 +2536,7 @@ class _ArmText:
         self.stopped = False
         self.printed: set[str] = set()
         for out in ast.find_all(nodes.Output):
-            for n in out.find_all((nodes.Name, nodes.Getattr)):
+            for n in out.find_all(_PATHS):
                 path = _path_key(n)
                 if path is not None:
                     self.printed.add(path)
@@ -2512,6 +2625,13 @@ class _ArmText:
             if isinstance(value, (str, int)):
                 out.append(str(value))
                 continue
+            items = self.folder.items(e)
+            if items is not None:
+                # The variable of a loop over a list of known values writes each item in turn, as the
+                # two values of a conditional expression. Jinja prints a list as Python writes it.
+                out.extend(x for item in items for x in (None, str(item)))
+                out.append(None)
+                continue
             parts: list[nodes.Node | None]
             if isinstance(e, nodes.Concat):
                 parts = list(e.nodes)
@@ -2525,9 +2645,9 @@ class _ArmText:
                 parts = [x for item in e.items for x in (None, item)] + [None]
             elif isinstance(e, nodes.Filter) and e.node is not None:
                 parts = [e.node, *self._added_text(e.name, e.args, True)]
-            elif isinstance(e, nodes.Call) and isinstance(e.node, nodes.Getattr):
+            elif (method := _method(e)) is not None:
                 # The value whose method is called, as the format string in `'{} x'.format(y)`.
-                parts = [e.node.node, *self._added_text(e.node.attr, e.args, False)]
+                parts = [method[0], *self._added_text(method[1], e.args, False)]
             elif isinstance(e, nodes.Call) and isinstance(e.node, nodes.Name) and e.node.name in self.macros:
                 out.append(self.part(self.macros[e.node.name].body))
                 continue
@@ -2875,9 +2995,10 @@ class _Reading:
             ]
         if isinstance(n, nodes.Macro):
             return [(a.name, None) for a in n.args]
-        if isinstance(n, nodes.Call) and isinstance(n.node, nodes.Getattr) and n.node.attr in _ADDING_METHODS:
+        method = _method(n)
+        if method is not None and method[1] in _ADDING_METHODS:
             # A list that the template changes with append or extend has values of its own.
-            key = _path_key(n.node.node)
+            key = _path_key(method[0])
             return [] if key is None else [(key, None)]
         return []
 
@@ -2892,7 +3013,7 @@ class _Reading:
         for x in [expr, *_below(expr)]:
             if isinstance(x, nodes.Call) and isinstance(x.node, nodes.Name) and x.node.name in self.clock_functions:
                 return True
-            key = _path_key(x) if isinstance(x, (nodes.Name, nodes.Getattr)) else None
+            key = _path_key(x) if isinstance(x, _PATHS) else None
             if key is not None and key in self.clock:
                 return True
         return False
@@ -2938,9 +3059,10 @@ class _Reading:
         message = _field_of(node, {"role"})
         if message is not None and self.messages.is_current(message):
             return frozenset([role])
-        if isinstance(node, nodes.Getattr) and self.messages.nature(node.node) == {_LOOP}:
-            return self._loop_attribute(node.attr, last) if inner else None
-        path = _path_key(node) if isinstance(node, (nodes.Name, nodes.Getattr)) else None
+        found = _attribute(node)
+        if found is not None and self.messages.nature(found[0]) == {_LOOP}:
+            return self._loop_attribute(found[1], last) if inner else None
+        path = _path_key(node) if isinstance(node, _PATHS) else None
         if path is not None and path in self.values_of:
             return self._path_values(path, case, inner)
         if isinstance(node, (nodes.Not, nodes.And, nodes.Or)):
@@ -2956,13 +3078,11 @@ class _Reading:
                     out |= got
             return frozenset(out)
         spelled = None
+        method = _method(node)
         if isinstance(node, nodes.Filter) and node.node is not None and node.name in _SPELLING_CALLS and not node.args:
             spelled, name = node.node, node.name
-        elif (
-            isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr) and node.node.attr in _SPELLING_CALLS
-            and not node.args and not node.kwargs
-        ):
-            spelled, name = node.node.node, node.node.attr
+        elif method is not None and method[1] in _SPELLING_CALLS and not node.args and not node.kwargs:
+            spelled, name = method
         if spelled is not None:
             got = self.values(spelled, case, inner)
             if got is None:
@@ -2979,17 +3099,14 @@ class _Reading:
             return frozenset(t for v in got for t in _value_test(node.name, v))
         if isinstance(node, (nodes.Add, nodes.Sub)):
             return self._shift(node, case, inner)
-        if (
-            isinstance(node, nodes.Call) and isinstance(node.node, nodes.Getattr)
-            and node.node.attr in ("startswith", "endswith") and len(node.args) == 1 and not node.kwargs
-        ):
-            base, args = self.values(node.node.node, case, inner), self._items(node.args[0], case, inner)
+        if method is not None and method[1] in ("startswith", "endswith") and len(node.args) == 1 and not node.kwargs:
+            base, args = self.values(method[0], case, inner), self._items(node.args[0], case, inner)
             if base is None or args is None:
                 return None
             # A tuple of prefixes matches when one of them matches, as in Python.
             out = set()
             for b in base:
-                out |= _any_of([[_affix(node.node.attr, b, x) for x in got] for got in args])
+                out |= _any_of([[_affix(method[1], b, x) for x in got] for got in args])
             return frozenset(out)
         return None
 
@@ -3103,9 +3220,9 @@ _PYTHON_OPS = {
     "eq": lambda x, y: x == y, "ne": lambda x, y: x != y, "lt": lambda x, y: x < y, "lteq": lambda x, y: x <= y,
     "gt": lambda x, y: x > y, "gteq": lambda x, y: x >= y, "in": lambda x, y: x in y,
     "notin": lambda x, y: x not in y,
-    # `sameas` is the identity of Python (jinja2/tests.py, test_sameas), which is known for True, False
-    # and None only.
-    "sameas": lambda x, y: x is y if all(v is None or isinstance(v, bool) for v in (x, y)) else _BOTH,
+    # `sameas` is the identity of Python (jinja2/tests.py, test_sameas), which is known only against
+    # None, True and False; `_compare_values` reads those as tests.
+    "sameas": lambda x, y: _BOTH,
 }
 # The comparison with its two sides swapped, as `a < b` for `b > a`.
 _SWAPPED = {"eq": "eq", "ne": "ne", "lt": "gt", "gt": "lt", "lteq": "gteq", "gteq": "lteq"}
@@ -3115,6 +3232,8 @@ _ADDING_METHODS = frozenset({"append", "extend", "insert"})
 
 # The tests of Jinja that look at a value alone (jinja2/tests.py, TESTS).
 _VALUE_TESTS = frozenset({"defined", "undefined", "none", "true", "false", "boolean"})
+# The test that `sameas` with each of these constants is.
+_SAMEAS_TESTS = {None: "none", True: "true", False: "false"}
 
 
 def _value_test(name: str, value: object) -> frozenset[bool]:
@@ -3166,6 +3285,12 @@ def _compare_values(op: str, x: object, y: object) -> frozenset[bool]:
     no author role and may be equal to any other string."""
     if x is _SOME_VALUE or y is _SOME_VALUE or op not in _PYTHON_OPS:
         return _BOTH
+    if op == "sameas":
+        # `x is sameas none`, `true` or `false` is the test of the same name (jinja2/tests.py,
+        # test_sameas, test_none, test_true and test_false), also on Undefined and on a message.
+        for a, b in ((x, y), (y, x)):
+            if b is None or isinstance(b, bool):
+                return _value_test(_SAMEAS_TESTS[b], a)
     if _UNDEFINED in (x, y) and op in ("eq", "ne"):
         # Undefined is equal only to another Undefined (jinja2/runtime.py, Undefined.__eq__).
         return frozenset([(x is y) == (op == "eq")])
@@ -3259,13 +3384,12 @@ def _first_turn(test: nodes.Node) -> bool:
         n = stack.pop()
         if isinstance(n, nodes.And):
             stack += [n.left, n.right]
-        elif isinstance(n, nodes.Getattr) and n.attr == "first" and _path_key(n.node) == "loop":
+        elif _path_key(n) == "loop.first":
             return True
         elif isinstance(n, nodes.Compare) and len(n.ops) == 1 and n.ops[0].op == "eq":
             for a, b in ((n.expr, n.ops[0].expr), (n.ops[0].expr, n.expr)):
                 if (
-                    isinstance(a, nodes.Getattr) and _path_key(a.node) == "loop" and isinstance(b, nodes.Const)
-                    and (a.attr, b.value) in (("index0", 0), ("index", 1))
+                    isinstance(b, nodes.Const) and (_path_key(a), b.value) in (("loop.index0", 0), ("loop.index", 1))
                 ):
                     return True
     return False
@@ -3321,7 +3445,7 @@ def _text_paths(expr: nodes.Node) -> set[str]:
             stack.extend(_leaves(e.node))
         elif isinstance(e, nodes.CondExpr):
             stack.extend(_leaves(e.expr1) + ([] if e.expr2 is None else _leaves(e.expr2)))
-        elif isinstance(e, (nodes.Name, nodes.Getattr)) and _path_key(e) is not None:
+        elif isinstance(e, _PATHS) and _path_key(e) is not None:
             out.add(_path_key(e))
     return out
 
@@ -3553,10 +3677,8 @@ class _TurnWriting:
                 # `{% set _ = parts.append('...') %}`, is written where the variable is printed.
                 stored = [n.node] if isinstance(n, nodes.Assign) and _target_key(n.target) in self.arm_text.printed else []
                 for call in n.find_all(nodes.Call):
-                    if (
-                        isinstance(call.node, nodes.Getattr) and call.node.attr in _ADDING_METHODS
-                        and _path_key(call.node.node) in self.arm_text.printed
-                    ):
+                    method = _method(call)
+                    if method is not None and method[1] in _ADDING_METHODS and _path_key(method[0]) in self.arm_text.printed:
                         stored.extend(call.args)
                 for value in stored:
                     if self._stored_here(where):
@@ -3889,6 +4011,10 @@ _LIMIT_TEXT = {
     "strings that the template computes after that point were not checked",
     "long": "A string that the template computes from constants was longer than the evaluator of constant strings "
     "keeps, so its text was not checked",
+    "items": f"A loop goes over more than {_MAX_LOOP_ITEMS} items that the template writes, so its variable was read "
+    f"as its first {_MAX_LOOP_ITEMS} items only",
+    "item text": "The variables of loops over items that the template writes are used more often than the check "
+    "reads, so the later uses were not read as the items",
     "flow": "The data flow of message content, or of the values that are messages, stopped at its limit of "
     "passes, so values that it would reach later were not followed",
     "chain": "A chain of elif parts was longer than the data flow of message content follows test by test, so a "
@@ -4040,7 +4166,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
         # they write, as the documented switches in official templates do, it is a note that does
         # not change the verdict. A missing else part writes nothing.
         names, attrs = _collect_names_and_attrs(test)
-        skip = _structural_compares(test, flow.messages) | flow._unrelated_compares(test)
+        skip = _structural_compares(test, flow.messages) | flow._unrelated_compares(test) | _attribute_keys(test)
         direct = (
             not expression
             and bool((names | attrs) & _CONTENT_NAMES)
@@ -4318,7 +4444,7 @@ def analyze_chat_template(template_str: str | None) -> TemplateForensicReport:
                 )
                 risk += 90
 
-    stopped = [_LIMIT_TEXT[k] for k in ("steps", "size", "long") if k in folder.stopped]
+    stopped = [_LIMIT_TEXT[k] for k in ("steps", "size", "long", "items", "item text") if k in folder.stopped]
     if flow.stopped or messages.stopped or arm_text.passes_stopped or writing.passes_stopped:
         stopped.append(_LIMIT_TEXT["flow"])
     if flow.chain_capped:
