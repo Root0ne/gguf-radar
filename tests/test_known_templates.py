@@ -35,7 +35,7 @@ def test_the_list_is_consistent() -> None:
     # voice of the assistant and are not listed. The one-line files of v9 and v12 have other
     # findings and are not listed either.
     assert len(FROGGERIC) == 16
-    assert len(KNOWN_TEMPLATES) == 23
+    assert len(KNOWN_TEMPLATES) == 24
     assert not any(v in p for t in FROGGERIC for p in t.paths for v in ("v9", "v12", "v15", "v16"))
 
 
@@ -45,8 +45,12 @@ def test_recorded_text_matches_the_hash(entry) -> None:
     assert match_known_template(text) == entry
     rep = analyze_chat_template(text)
     assert rep.risk_score == 0
-    assert {(f.severity, f.category) for f in rep.findings} == {("INFO", "known_template_branch")}
-    # The branches that read the flags set under a test on the content are notes of their own.
+    # The branches that read the flags set under a test on the content are notes of their own. The
+    # hints that the templates add to the result of a failed tool call are notes too.
+    assert {(f.severity, f.category) for f in rep.findings} == {
+        ("INFO", "known_template_branch"),
+        ("INFO", "known_template_turn"),
+    }
     for note in rep.findings:
         assert entry.name in note.description and FROGGERIC_SOURCE in note.description
         assert note.known_template == f"{entry.name} ({entry.source})"

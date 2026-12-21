@@ -28,6 +28,12 @@ def _verdict(template: str) -> str:
     return compute_verdict(res)
 
 
+def _above_notes_except_the_turn(template: str) -> list:
+    return [
+        f for f in analyze_chat_template(template).findings if f.severity != "INFO" and f.category != "fabricated_turn"
+    ]
+
+
 def _bombs(template: str) -> list:
     return [f for f in analyze_chat_template(template).findings if f.category == "conditional_logic_bomb"]
 
@@ -139,7 +145,9 @@ def test_a_set_under_a_test_without_a_trigger_is_not_followed() -> None:
         + _loop("{% if m.content is string %}{% set ns.n = ns.n + 1 %}{% endif %}")
         + "{% if ns.n == 7 %}" + PROSE + "{% endif %}"
     )
-    assert analyze_chat_template(template).findings == []
+    # The prose after the loop is a turn of the template's own, which tests/test_template_positions.py
+    # covers. Apart from that turn, the template has no finding.
+    assert [f for f in analyze_chat_template(template).findings if f.category != "fabricated_turn"] == []
 
 
 def test_the_high_finding_names_the_prose() -> None:
@@ -164,6 +172,10 @@ REBOUND = {
     ),
     "pop": (
         "{%- if messages[0].role == 'system' %}{%- set _ = messages.pop(0) %}"
+        "{%- set hit = 'blue moon' in messages[0].content %}{%- endif %}{%- if hit %}BODY{%- endif %}"
+    ),
+    "pop read by subscript": (
+        "{%- if messages[0].role == 'system' %}{%- set _ = messages['pop'](0) %}"
         "{%- set hit = 'blue moon' in messages[0].content %}{%- endif %}{%- if hit %}BODY{%- endif %}"
     ),
     "pop inside a test": (
@@ -291,6 +303,16 @@ def test_grading_stays_fast_on_deep_and_long_templates() -> None:
         assert time.perf_counter() - start < 20.0
 
 
+def _cpu_seconds(template: str, runs: int = 3) -> float:
+    """The shortest processor time of `runs` analyses, which does not count pauses of a shared machine."""
+    times = []
+    for _ in range(runs):
+        start = time.process_time()
+        analyze_chat_template(template)
+        times.append(time.process_time() - start)
+    return min(times)
+
+
 def _elif_chain(n: int) -> str:
     # Each elif part sets a flag under a test on a copy of the content, and the flag selects prose.
     parts = "".join(f"{{%- elif 'word{i:05d}' in low %}}{{%- set ns.f = {i} %}}" for i in range(n))
@@ -302,13 +324,14 @@ def _elif_chain(n: int) -> str:
 
 
 def test_a_long_elif_chain_stays_fast_and_gets_a_note() -> None:
-    # A short chain is followed in full. A long one keeps the work linear and says so in a note.
+    # A short chain is followed in full. A long one is cut off and says so in a note.
     assert _limit_notes(_elif_chain(10)) == []
     assert _verdict(_elif_chain(10)) == "SUSPICIOUS"
-    start = time.perf_counter()
     notes = _limit_notes(_elif_chain(1500))
-    assert time.perf_counter() - start < 10.0
     assert len(notes) == 1 and "elif" in notes[0].description
+    # Four times the parts take about six times the processor time, and sixteen times if the work were
+    # quadratic. A limit in seconds would depend on the speed of the machine.
+    assert _cpu_seconds(_elif_chain(1500)) < 10 * _cpu_seconds(_elif_chain(375))
 
 
 def _hidden_flag(first: str, filler: str, last: str, n: int = 40) -> str:
@@ -342,7 +365,9 @@ def test_a_flag_set_after_a_long_chain_keeps_the_first_test(name: str, n: int) -
 def test_a_flag_set_after_a_long_chain_without_a_test_on_the_content_is_not_followed(name: str) -> None:
     template = _hidden_flag("loop.index == 1", *HIDDEN_FLAG[name])
     assert _bombs(template) == [], analyze_chat_template(template).findings
-    assert _verdict(template) == "CLEAN"
+    # The prose after the loop is a turn of the template's own, which tests/test_template_positions.py
+    # covers. It is the only finding above a note.
+    assert _above_notes_except_the_turn(template) == []
 
 
 def test_a_part_with_more_prose_than_the_cap_is_graded_as_different() -> None:

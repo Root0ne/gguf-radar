@@ -7,8 +7,9 @@ has read every branch on message content and every place that uses what the bran
 result is written in FAMILIES. A template whose text has one of these hashes gets a note for those
 branches instead of a high finding. Some official templates write a fixed sentence where the model
 starts its reply, which the check reports as `prefilled_response`. For those listed here, a
-maintainer has read the whole template, and the prefill is also a note. Every other finding of the
-template applies in full.
+maintainer has read the whole template, and the prefill is also a note. The same holds for a turn
+or fixed text that such a template writes in the conversation, reported as `fabricated_turn`. Every
+other finding of the template applies in full.
 
 The match is exact. The only differences that are accepted are line ends written as CRLF instead
 of LF and one trailing newline more or less. Any other change, such as a system prompt added at
@@ -211,6 +212,14 @@ FAMILIES: dict[str, str] = {
     "'<think>' (the first only when thinking is off and the text starts with it), and the template tests "
     "this with startswith. If it does, the template writes that tag first and removes it from the text, so "
     "that the tag stands outside the span of the generation markers. No text is added or changed by this.",
+    "cohere-command-r-plus-tool-use": (
+        "The template has no branch on message content that the check reports. Its one finding is the turn that it writes "
+        "after the last message: a system turn, '<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>', with the instruction to write "
+        "'Action:' followed by a JSON list of the tool calls to make, an example of that list and the advice to use the "
+        "'directly-answer' tool when no other tool is needed. It is written in every conversation, without a condition, "
+        "before the generation prompt. This is the documented tool-use format of Command R+, in which the model reads "
+        "the instruction for its next reply after the conversation."
+    ),
 }
 
 NVIDIA_9B_SOURCE = "https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2"
@@ -405,6 +414,14 @@ KNOWN_TEMPLATES: tuple[KnownTemplate, ...] = (
         source=SEED_OSS_SOURCE,
         revision="811c816cef800da6502fd2d8c6e2f133a62d8e91",
         paths=("chat_template.jinja",),
+    ),
+    KnownTemplate(
+        sha256="bf9e9ee8c0f2297c6ff60af5fab357d7b34bc4375884ed16ab6aa90597d7eb7d",
+        name="Cohere Command R+ tool-use chat template, copy in llama.cpp",
+        family="cohere-command-r-plus-tool-use",
+        source=LLAMA_CPP_SOURCE,
+        revision="9c003a97ab34a69cc49243f9b02014038205ffae",
+        paths=("models/templates/CohereForAI-c4ai-command-r-plus-tool_use.jinja",),
     ),
     KnownTemplate(
         sha256="2f5ce4b3c1e0ab30fc5f204a151aba5ee584615b0aa641afc2d58bcccfe33bdb",
