@@ -303,6 +303,16 @@ def test_grading_stays_fast_on_deep_and_long_templates() -> None:
         assert time.perf_counter() - start < 20.0
 
 
+def _cpu_seconds(template: str, runs: int = 3) -> float:
+    """The shortest processor time of `runs` analyses, which does not count pauses of a shared machine."""
+    times = []
+    for _ in range(runs):
+        start = time.process_time()
+        analyze_chat_template(template)
+        times.append(time.process_time() - start)
+    return min(times)
+
+
 def _elif_chain(n: int) -> str:
     # Each elif part sets a flag under a test on a copy of the content, and the flag selects prose.
     parts = "".join(f"{{%- elif 'word{i:05d}' in low %}}{{%- set ns.f = {i} %}}" for i in range(n))
@@ -314,13 +324,14 @@ def _elif_chain(n: int) -> str:
 
 
 def test_a_long_elif_chain_stays_fast_and_gets_a_note() -> None:
-    # A short chain is followed in full. A long one keeps the work linear and says so in a note.
+    # A short chain is followed in full. A long one is cut off and says so in a note.
     assert _limit_notes(_elif_chain(10)) == []
     assert _verdict(_elif_chain(10)) == "SUSPICIOUS"
-    start = time.perf_counter()
     notes = _limit_notes(_elif_chain(1500))
-    assert time.perf_counter() - start < 10.0
     assert len(notes) == 1 and "elif" in notes[0].description
+    # Four times the parts take about six times the processor time, and sixteen times if the work were
+    # quadratic. A limit in seconds would depend on the speed of the machine.
+    assert _cpu_seconds(_elif_chain(1500)) < 10 * _cpu_seconds(_elif_chain(375))
 
 
 def _hidden_flag(first: str, filler: str, last: str, n: int = 40) -> str:

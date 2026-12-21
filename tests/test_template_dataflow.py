@@ -304,14 +304,30 @@ def test_many_quoting_characters_stay_fast_and_small() -> None:
     assert _peak("^a''" * 25000) < 64 * 1024 * 1024
 
 
+def _cpu_seconds(template: str, runs: int = 3) -> float:
+    """The shortest processor time of `runs` analyses, which does not count pauses of a shared machine."""
+    times = []
+    for _ in range(runs):
+        start = time.process_time()
+        analyze_chat_template(template)
+        times.append(time.process_time() - start)
+    return min(times)
+
+
 def test_long_chains_on_the_content_stay_linear() -> None:
     # Each part of a long chain such as `content + 'a' + 'a'` is a node of its own. What a node reads
-    # is computed once, so the work does not grow with the square of the length of the chain.
-    chain = "m.content" + " + 'a'" * 300
-    template = "".join(f"{{% set x{i} = {chain} %}}{{% if x{i} %}}y{{% endif %}}" for i in range(100))
-    numbers = "".join("{% if (m.content | length)" + " + 1" * 300 + " == 5 %}y{% endif %}" for _ in range(100))
-    assert _seconds(template) < 5.0
-    assert _seconds(numbers) < 5.0
+    # is computed once, so the work does not grow with the square of the length of the chain. Four times
+    # the template takes about four times the time when the work is linear and sixteen times when it is
+    # quadratic. A limit in seconds would depend on the speed of the machine.
+    def chains(length: int) -> str:
+        chain = "m.content" + " + 'a'" * length
+        return "".join(f"{{% set x{i} = {chain} %}}{{% if x{i} %}}y{{% endif %}}" for i in range(50))
+
+    def numbers(length: int) -> str:
+        return ("{% if (m.content | length)" + " + 1" * length + " == 5 %}y{% endif %}") * 50
+
+    for make in (chains, numbers):
+        assert _cpu_seconds(make(300)) < 10 * max(_cpu_seconds(make(75)), 0.02)
 
 
 _SYSTEM_FLAGS = (
