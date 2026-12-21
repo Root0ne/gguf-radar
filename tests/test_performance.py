@@ -349,3 +349,96 @@ def test_a_folder_with_many_files_without_the_extension_scans_quickly(tmp_path: 
     # Opening a file is much slower on Windows, and the bound was measured on Linux.
     if sys.platform != "win32":
         assert elapsed < 5.0, f"folder scan took {elapsed:.2f} s"
+
+
+def _many_sets_and_reads(sets: int, reads: int) -> str:
+    """A loop that sets one variable and one namespace attribute in `sets` parts that test the role,
+    then reads both in `reads` tests."""
+    body = "".join(
+        f"{{% if message.role == 'r{i}' %}}{{% set k = 'r{i}' %}}{{% set ns.k = 'r{i}' %}}{{% endif %}}" for i in range(sets)
+    )
+    body += "".join(
+        f"{{% if k == message.role %}}{{{{ 'Step {i} adds a line' }}}}{{% elif ns.k == message.role %}}{{{{ 'x' }}}}"
+        "{% endif %}"
+        for i in range(reads)
+    )
+    return "{% set k = '' %}{% set ns = namespace(k='') %}{% for message in messages %}" + body + "{% endfor %}"
+
+
+def _counted_values(monkeypatch: pytest.MonkeyPatch):
+    """Returns a function that analyzes a template and returns how many values of expressions the
+    check asked for."""
+    from gguf_radar import template_ast
+
+    calls = 0
+    original = template_ast._Reading.values
+
+    def counted(self, *args):
+        nonlocal calls
+        calls += 1
+        return original(self, *args)
+
+    monkeypatch.setattr(template_ast._Reading, "values", counted)
+
+    def count(template: str) -> int:
+        nonlocal calls
+        calls = 0
+        template_ast.analyze_chat_template(template)
+        return calls
+
+    return count
+
+
+def test_a_variable_set_and_read_many_times_is_read_in_linear_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The values of a variable are worked out once for each place in the conversation, not once for
+    # every expression that reads the variable. The work is counted in the values asked for, so the
+    # test does not depend on the speed of the machine: four times the size gives about four times
+    # the work, where reading every set again for every read gives sixteen times.
+    count = _counted_values(monkeypatch)
+    small, large = count(_many_sets_and_reads(100, 100)), count(_many_sets_and_reads(400, 400))
+    assert large < 6 * small
+    assert large < 400 * 200
+
+
+def test_a_variable_with_more_values_than_kept_is_read_in_bounded_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A variable with more values than the check keeps counts as unknown. The search for its values
+    # stops at that point, so one read of it costs the same for 40 sets as for 400.
+    count = _counted_values(monkeypatch)
+
+    def one_read(sets: int) -> int:
+        return count(_many_sets_and_reads(sets, 1)) - count(_many_sets_and_reads(sets, 0))
+
+    assert one_read(400) < 2 * one_read(40)
+
+
+def test_dotted_names_are_read_in_linear_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every place where an address can start is tried once, so four times the text gives about four
+    # times the work, also when every name ends in a top-level domain or none does.
+    from gguf_radar import template_ast
+
+    calls = 0
+    original = template_ast._AddressPattern._at
+
+    def counted(self, *args):
+        nonlocal calls
+        calls += 1
+        return original(self, *args)
+
+    monkeypatch.setattr(template_ast._AddressPattern, "_at", counted)
+    for unit in (" ab.cd/x", " a-a-a-a.b-b-b.cc", " a.b.c.d.e.f.g.h.i.notatld/x:80"):
+        counts = []
+        for n in (5000, 20000):
+            calls = 0
+            template_ast._scan_text_rules(unit * n, template_ast._RuleFindings([]))
+            counts.append(calls)
+        assert counts[1] < 5 * max(counts[0], 1)
+        assert counts[1] <= 4 * 20000 * 3
+
+
+def test_a_long_text_of_dotted_names_scans_quickly() -> None:
+    # About ten times the time measured on a development machine.
+    from gguf_radar import template_ast
+
+    start = time.perf_counter()
+    template_ast._scan_text_rules(" ab.cd/x" * 125000, template_ast._RuleFindings([]))
+    assert time.perf_counter() - start < 20.0
